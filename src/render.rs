@@ -55,11 +55,11 @@ pub fn server_conf(paths: &Paths, disable_dco: bool) -> String {
     line("management-hold".into());
     line("management-client-auth".into());
     line("auth-user-pass-optional".into());
-    line("push \"redirect-gateway def1\"".into());
+    // One push for IPv4 and IPv6. Two `redirect-gateway` pushes make the client warn.
+    line("push \"redirect-gateway def1 ipv6\"".into());
     line(format!("push \"dhcp-option DNS {TUN_SERVER_IP}\""));
     line("push \"block-outside-dns\"".into());
     line(format!("push \"ifconfig-ipv6 {CLIENT_IPV6}\""));
-    line("push \"redirect-gateway ipv6\"".into());
     line("push \"block-ipv6\"".into());
     line("block-ipv6".into());
     line("user nobody".into());
@@ -137,6 +137,7 @@ mod tests {
             "data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305\n",
             "management /run/tovpn/mgmt.sock unix\n",
             "auth-user-pass-optional\n",
+            "push \"redirect-gateway def1 ipv6\"\n",
             "push \"dhcp-option DNS 10.13.20.1\"\n",
             "push \"ifconfig-ipv6 fd00:7476:706e::2/64 fd00:7476:706e::1\"\n",
             "writepid /run/tovpn/openvpn.pid\n",
@@ -144,6 +145,7 @@ mod tests {
             assert!(conf.contains(expected), "missing: {expected}");
         }
         assert!(!conf.contains("server-ipv6"));
+        assert_eq!(conf.matches("redirect-gateway").count(), 1);
         assert!(!conf.contains("disable-dco"));
         assert!(server_conf(&paths, true).contains("\ndisable-dco\n"));
     }
