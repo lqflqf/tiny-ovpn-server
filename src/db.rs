@@ -1,0 +1,765 @@
+//! SQLite database: schema, migrations and queries.
+//!
+//! The DB contains all private keys in plain text. The DB file is a secret and
+//! is protected with file permissions only.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use zeroize::Zeroizing;
+
+use crate::settings::{self, SettingDef};
+
+/// Migrations. Index `i` moves the schema from version `i` to version `i + 1`.
+const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    default_value TEXT NOT NULL,
+    value_type TEXT NOT NULL CHECK (value_type IN ('string', 'int', 'bool', 'list')),
+    description TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE pki (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    ca_cert TEXT NOT NULL,
+    ca_key TEXT NOT NULL,
+    server_cert TEXT NOT NULL,
+    server_key TEXT NOT NULL,
+    server_not_after INTEGER NOT NULL,
+    tls_crypt_v2_server_key TEXT NOT NULL,
+    crl_number INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'deleted')),
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    note TEXT
+);
+CREATE UNIQUE INDEX profiles_name_live ON profiles (name) WHERE status != 'deleted';
+CREATE TABLE certs (
+    serial TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL UNIQUE,
+    profile_id TEXT NOT NULL REFERENCES profiles (id),
+    status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'revoked')),
+    cert TEXT NOT NULL,
+    key TEXT,
+    tls_crypt_v2_key TEXT,
+    not_after INTEGER NOT NULL,
+    revoked_at INTEGER
+);
+CREATE INDEX certs_profile ON certs (profile_id);
+CREATE TABLE sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id INTEGER NOT NULL,
+    mgmt_cid INTEGER NOT NULL,
+    profile_id TEXT NOT NULL REFERENCES profiles (id),
+    cert_serial TEXT NOT NULL,
+    real_addr TEXT,
+    vpn_ip TEXT,
+    bytes_in INTEGER NOT NULL DEFAULT 0,
+    bytes_out INTEGER NOT NULL DEFAULT 0,
+    connected_at INTEGER NOT NULL,
+    disconnected_at INTEGER,
+    UNIQUE (run_id, mgmt_cid)
+);
+CREATE INDEX sessions_open ON sessions (disconnected_at);
+CREATE TABLE state (
+    key TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
+"#];
+
+/// Open the DB, create the data directory, apply the migrations and seed the settings.
+///
+/// The caller must set the umask to 077 before it calls this function.
+pub fn open(path: &Path) -> Result<Connection> {
+    if let Some(dir) = path.parent() {
+        crate::fsutil::ensure_dir(dir, 0o700)?;
+    }
+    let conn =
+        Connection::open(path).with_context(|| format!("cannot open DB {}", path.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    migrate(&conn)?;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        crate::fsutil::chmod_if_exists(Path::new(&p), 0o600)?;
+    }
+    Ok(conn)
+}
+
+/// Open an in-memory DB with the full schema. Tests use this.
+pub fn open_in_memory() -> Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    migrate(&conn)?;
+    Ok(conn)
+}
+
+fn migrate(conn: &Connection) -> Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let version = usize::try_from(version).context("invalid user_version")?;
+    if version > MIGRATIONS.len() {
+        bail!("the DB schema version {version} is newer than this program supports");
+    }
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(sql)
+            .with_context(|| format!("migration {} failed", i + 1))?;
+        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        tx.commit()?;
+    }
+    seed_settings(conn)
+}
+
+fn seed_settings(conn: &Connection) -> Result<()> {
+    let now = crate::now();
+    for def in settings::SETTINGS {
+        conn.execute(
+            "INSERT INTO settings (key, value, default_value, value_type, description, updated_at)
+             VALUES (?1, ?2, ?2, ?3, ?4, ?5)
+             ON CONFLICT (key) DO UPDATE SET default_value = ?2, value_type = ?3, description = ?4",
+            params![
+                def.key,
+                def.default,
+                def.value_type.as_str(),
+                def.description,
+                now
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+/// One row of the `settings` table.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SettingRow {
+    pub key: String,
+    pub value: String,
+    pub default_value: String,
+    pub description: String,
+}
+
+/// Get a setting value. Return the default value if the row is missing.
+pub fn get_setting(conn: &Connection, key: &str) -> Result<String> {
+    let def: &SettingDef =
+        settings::find(key).with_context(|| format!("unknown setting '{key}'"))?;
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(value.unwrap_or_else(|| def.default.to_string()))
+}
+
+/// Check and store a setting value. Return the stored (normal form) value.
+pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<String> {
+    let value = settings::validate(key, value)?;
+    conn.execute(
+        "UPDATE settings SET value = ?2, updated_at = ?3 WHERE key = ?1",
+        params![key, value, crate::now()],
+    )?;
+    Ok(value)
+}
+
+/// Set a setting back to its default value.
+pub fn reset_setting(conn: &Connection, key: &str) -> Result<String> {
+    let def = settings::find(key).with_context(|| format!("unknown setting '{key}'"))?;
+    set_setting(conn, key, def.default)
+}
+
+/// All settings, in registry order.
+pub fn list_settings(conn: &Connection) -> Result<Vec<SettingRow>> {
+    let mut out = Vec::new();
+    for def in settings::SETTINGS {
+        out.push(SettingRow {
+            key: def.key.to_string(),
+            value: get_setting(conn, def.key)?,
+            default_value: def.default.to_string(),
+            description: def.description.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// State counters
+// ---------------------------------------------------------------------------
+
+/// Increment a counter in the `state` table and return the new value.
+pub fn next_counter(conn: &Connection, key: &str) -> Result<i64> {
+    Ok(conn.query_row(
+        "INSERT INTO state (key, value) VALUES (?1, 1)
+         ON CONFLICT (key) DO UPDATE SET value = value + 1
+         RETURNING value",
+        params![key],
+        |r| r.get(0),
+    )?)
+}
+
+// ---------------------------------------------------------------------------
+// PKI
+// ---------------------------------------------------------------------------
+
+/// The `pki` row.
+pub struct PkiRow {
+    pub ca_cert: String,
+    pub ca_key: Zeroizing<String>,
+    pub server_cert: String,
+    pub server_key: Zeroizing<String>,
+    pub server_not_after: i64,
+    pub tls_crypt_v2_server_key: Zeroizing<String>,
+    pub crl_number: i64,
+}
+
+pub fn pki_get(conn: &Connection) -> Result<Option<PkiRow>> {
+    Ok(conn
+        .query_row(
+            "SELECT ca_cert, ca_key, server_cert, server_key, server_not_after,
+                    tls_crypt_v2_server_key, crl_number FROM pki WHERE id = 1",
+            [],
+            |r| {
+                Ok(PkiRow {
+                    ca_cert: r.get(0)?,
+                    ca_key: Zeroizing::new(r.get(1)?),
+                    server_cert: r.get(2)?,
+                    server_key: Zeroizing::new(r.get(3)?),
+                    server_not_after: r.get(4)?,
+                    tls_crypt_v2_server_key: Zeroizing::new(r.get(5)?),
+                    crl_number: r.get(6)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+pub fn pki_insert(conn: &Connection, row: &PkiRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO pki (id, ca_cert, ca_key, server_cert, server_key, server_not_after,
+                          tls_crypt_v2_server_key, crl_number)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            row.ca_cert,
+            row.ca_key.as_str(),
+            row.server_cert,
+            row.server_key.as_str(),
+            row.server_not_after,
+            row.tls_crypt_v2_server_key.as_str(),
+            row.crl_number
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn pki_update_server(conn: &Connection, cert: &str, key: &str, not_after: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE pki SET server_cert = ?1, server_key = ?2, server_not_after = ?3 WHERE id = 1",
+        params![cert, key, not_after],
+    )?;
+    checkpoint(conn)
+}
+
+/// Increment the CRL number and return the new value.
+pub fn next_crl_number(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
+        "UPDATE pki SET crl_number = crl_number + 1 WHERE id = 1 RETURNING crl_number",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+// ---------------------------------------------------------------------------
+// Profiles and certificates
+// ---------------------------------------------------------------------------
+
+/// A row of the `profiles` table.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub revoked_at: Option<i64>,
+    pub note: Option<String>,
+}
+
+const PROFILE_COLS: &str = "id, name, status, created_at, expires_at, revoked_at, note";
+
+fn profile_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
+    Ok(Profile {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        status: r.get(2)?,
+        created_at: r.get(3)?,
+        expires_at: r.get(4)?,
+        revoked_at: r.get(5)?,
+        note: r.get(6)?,
+    })
+}
+
+pub fn profile_insert(conn: &Connection, p: &Profile) -> Result<()> {
+    conn.execute(
+        "INSERT INTO profiles (id, name, status, created_at, expires_at, revoked_at, note)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            p.id,
+            p.name,
+            p.status,
+            p.created_at,
+            p.expires_at,
+            p.revoked_at,
+            p.note
+        ],
+    )?;
+    Ok(())
+}
+
+/// Find a profile that is not deleted, by name.
+pub fn profile_by_name(conn: &Connection, name: &str) -> Result<Option<Profile>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {PROFILE_COLS} FROM profiles WHERE name = ?1 AND status != 'deleted'"),
+            params![name],
+            profile_from_row,
+        )
+        .optional()?)
+}
+
+pub fn profile_by_id(conn: &Connection, id: &str) -> Result<Option<Profile>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {PROFILE_COLS} FROM profiles WHERE id = ?1"),
+            params![id],
+            profile_from_row,
+        )
+        .optional()?)
+}
+
+/// All profiles that are not deleted, sorted by name.
+pub fn profile_list(conn: &Connection) -> Result<Vec<Profile>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PROFILE_COLS} FROM profiles WHERE status != 'deleted' ORDER BY name"
+    ))?;
+    let rows = stmt.query_map([], profile_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn profile_set_status(
+    conn: &Connection,
+    id: &str,
+    status: &str,
+    revoked_at: Option<i64>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE profiles SET status = ?2, revoked_at = COALESCE(?3, revoked_at) WHERE id = ?1",
+        params![id, status, revoked_at],
+    )?;
+    Ok(())
+}
+
+pub fn profile_set_expiry(conn: &Connection, id: &str, expires_at: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE profiles SET expires_at = ?2 WHERE id = ?1",
+        params![id, expires_at],
+    )?;
+    Ok(())
+}
+
+/// A row of the `certs` table, without the private keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertRow {
+    pub serial: String,
+    pub fingerprint: String,
+    pub profile_id: String,
+    pub status: String,
+    pub cert: String,
+    pub not_after: i64,
+    pub revoked_at: Option<i64>,
+}
+
+/// A new client certificate with its keys.
+pub struct NewCert<'a> {
+    pub serial: &'a str,
+    pub fingerprint: &'a str,
+    pub profile_id: &'a str,
+    pub cert: &'a str,
+    pub key: &'a str,
+    pub tls_crypt_v2_key: &'a str,
+    pub not_after: i64,
+}
+
+pub fn cert_insert(conn: &Connection, c: &NewCert<'_>) -> Result<()> {
+    conn.execute(
+        "INSERT INTO certs (serial, fingerprint, profile_id, status, cert, key, tls_crypt_v2_key, not_after)
+         VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7)",
+        params![
+            c.serial,
+            c.fingerprint,
+            c.profile_id,
+            c.cert,
+            c.key,
+            c.tls_crypt_v2_key,
+            c.not_after
+        ],
+    )?;
+    Ok(())
+}
+
+const CERT_COLS: &str = "serial, fingerprint, profile_id, status, cert, not_after, revoked_at";
+
+fn cert_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CertRow> {
+    Ok(CertRow {
+        serial: r.get(0)?,
+        fingerprint: r.get(1)?,
+        profile_id: r.get(2)?,
+        status: r.get(3)?,
+        cert: r.get(4)?,
+        not_after: r.get(5)?,
+        revoked_at: r.get(6)?,
+    })
+}
+
+/// Find a certificate by serial or by fingerprint (both in normal form).
+pub fn cert_lookup(conn: &Connection, serial: &str, fingerprint: &str) -> Result<Option<CertRow>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {CERT_COLS} FROM certs WHERE serial = ?1 OR fingerprint = ?2"),
+            params![serial, fingerprint],
+            cert_from_row,
+        )
+        .optional()?)
+}
+
+/// Active certificates of a profile.
+pub fn certs_active(conn: &Connection, profile_id: &str) -> Result<Vec<CertRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {CERT_COLS} FROM certs WHERE profile_id = ?1 AND status = 'active'"
+    ))?;
+    let rows = stmt.query_map(params![profile_id], cert_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// An active certificate with its private key and tls-crypt-v2 client key.
+pub struct ActiveKeys {
+    pub cert: CertRow,
+    pub key: Zeroizing<String>,
+    pub tls_crypt_v2_key: Zeroizing<String>,
+}
+
+/// Private keys of the active certificate of a profile (for export).
+pub fn cert_active_keys(conn: &Connection, profile_id: &str) -> Result<Option<ActiveKeys>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {CERT_COLS}, key, tls_crypt_v2_key FROM certs
+                 WHERE profile_id = ?1 AND status = 'active' AND key IS NOT NULL"
+            ),
+            params![profile_id],
+            |r| {
+                Ok(ActiveKeys {
+                    cert: cert_from_row(r)?,
+                    key: Zeroizing::new(r.get::<_, String>(7)?),
+                    tls_crypt_v2_key: Zeroizing::new(r.get::<_, String>(8)?),
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Mark a certificate as superseded or revoked and delete its private keys.
+pub fn cert_retire(conn: &Connection, serial: &str, status: &str, at: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE certs SET status = ?2, revoked_at = ?3, key = NULL, tls_crypt_v2_key = NULL
+         WHERE serial = ?1",
+        params![serial, status, at],
+    )?;
+    Ok(())
+}
+
+/// Certificates for the CRL: revoked or superseded and not yet expired.
+pub fn certs_for_crl(conn: &Connection, now: i64) -> Result<Vec<CertRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {CERT_COLS} FROM certs
+         WHERE status IN ('revoked', 'superseded') AND not_after > ?1 ORDER BY serial"
+    ))?;
+    let rows = stmt.query_map(params![now], cert_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Move deleted key data out of the WAL file.
+pub fn checkpoint(conn: &Connection) -> Result<()> {
+    // In-memory DBs have no WAL. The pragma then returns an error row, which is harmless.
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+/// A row of the `sessions` table, with the profile name.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Session {
+    pub id: i64,
+    pub run_id: i64,
+    pub mgmt_cid: u64,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub cert_serial: String,
+    pub real_addr: Option<String>,
+    pub vpn_ip: Option<String>,
+    pub bytes_in: i64,
+    pub bytes_out: i64,
+    pub connected_at: i64,
+    pub disconnected_at: Option<i64>,
+}
+
+const SESSION_SELECT: &str =
+    "SELECT s.id, s.run_id, s.mgmt_cid, s.profile_id, p.name, s.cert_serial,
+        s.real_addr, s.vpn_ip, s.bytes_in, s.bytes_out, s.connected_at, s.disconnected_at
+     FROM sessions s JOIN profiles p ON p.id = s.profile_id";
+
+fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: r.get(0)?,
+        run_id: r.get(1)?,
+        mgmt_cid: r.get::<_, i64>(2)? as u64,
+        profile_id: r.get(3)?,
+        profile_name: r.get(4)?,
+        cert_serial: r.get(5)?,
+        real_addr: r.get(6)?,
+        vpn_ip: r.get(7)?,
+        bytes_in: r.get(8)?,
+        bytes_out: r.get(9)?,
+        connected_at: r.get(10)?,
+        disconnected_at: r.get(11)?,
+    })
+}
+
+pub fn session_open(
+    conn: &Connection,
+    run_id: i64,
+    cid: u64,
+    profile_id: &str,
+    cert_serial: &str,
+    real_addr: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sessions (run_id, mgmt_cid, profile_id, cert_serial, real_addr, connected_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (run_id, mgmt_cid) DO NOTHING",
+        params![run_id, cid as i64, profile_id, cert_serial, real_addr, now],
+    )?;
+    Ok(())
+}
+
+pub fn session_established(
+    conn: &Connection,
+    run_id: i64,
+    cid: u64,
+    vpn_ip: Option<&str>,
+    real_addr: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE sessions SET vpn_ip = COALESCE(?3, vpn_ip), real_addr = COALESCE(?4, real_addr)
+         WHERE run_id = ?1 AND mgmt_cid = ?2",
+        params![run_id, cid as i64, vpn_ip, real_addr],
+    )?;
+    Ok(())
+}
+
+pub fn session_bytes(
+    conn: &Connection,
+    run_id: i64,
+    cid: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE sessions SET bytes_in = ?3, bytes_out = ?4
+         WHERE run_id = ?1 AND mgmt_cid = ?2 AND disconnected_at IS NULL",
+        params![run_id, cid as i64, bytes_in as i64, bytes_out as i64],
+    )?;
+    Ok(())
+}
+
+/// Close a session. Return false if there is no open session for this CID.
+pub fn session_close(
+    conn: &Connection,
+    run_id: i64,
+    cid: u64,
+    now: i64,
+    bytes: Option<(u64, u64)>,
+) -> Result<bool> {
+    let n = conn.execute(
+        "UPDATE sessions SET disconnected_at = ?3,
+             bytes_in = COALESCE(?4, bytes_in), bytes_out = COALESCE(?5, bytes_out)
+         WHERE run_id = ?1 AND mgmt_cid = ?2 AND disconnected_at IS NULL",
+        params![
+            run_id,
+            cid as i64,
+            now,
+            bytes.map(|b| b.0 as i64),
+            bytes.map(|b| b.1 as i64)
+        ],
+    )?;
+    Ok(n > 0)
+}
+
+/// Close all open sessions (at each OpenVPN start).
+pub fn sessions_close_all(conn: &Connection, now: i64) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE sessions SET disconnected_at = ?1 WHERE disconnected_at IS NULL",
+        params![now],
+    )?)
+}
+
+/// Open sessions. Optional filters: profile ID, certificate serial.
+pub fn sessions_open(
+    conn: &Connection,
+    profile_id: Option<&str>,
+    cert_serial: Option<&str>,
+) -> Result<Vec<Session>> {
+    let mut stmt = conn.prepare(&format!(
+        "{SESSION_SELECT} WHERE s.disconnected_at IS NULL
+           AND (?1 IS NULL OR s.profile_id = ?1)
+           AND (?2 IS NULL OR s.cert_serial = ?2)
+         ORDER BY s.id"
+    ))?;
+    let rows = stmt.query_map(params![profile_id, cert_serial], session_from_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub fn session_by_id(conn: &Connection, id: i64) -> Result<Option<Session>> {
+    Ok(conn
+        .query_row(
+            &format!("{SESSION_SELECT} WHERE s.id = ?1"),
+            params![id],
+            session_from_row,
+        )
+        .optional()?)
+}
+
+/// Delete closed sessions that ended before `before`.
+pub fn sessions_purge(conn: &Connection, before: i64) -> Result<usize> {
+    Ok(conn.execute(
+        "DELETE FROM sessions WHERE disconnected_at IS NOT NULL AND disconnected_at < ?1",
+        params![before],
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(id: &str, name: &str) -> Profile {
+        Profile {
+            id: id.into(),
+            name: name.into(),
+            status: "active".into(),
+            created_at: 1,
+            expires_at: 100,
+            revoked_at: None,
+            note: None,
+        }
+    }
+
+    #[test]
+    fn settings_are_seeded_and_validated() {
+        let conn = open_in_memory().unwrap();
+        assert_eq!(get_setting(&conn, settings::TCP_PORT).unwrap(), "443");
+        assert_eq!(
+            set_setting(&conn, settings::DNS_UPSTREAMS, "9.9.9.9 ,8.8.8.8").unwrap(),
+            "9.9.9.9,8.8.8.8"
+        );
+        assert!(set_setting(&conn, settings::UDP_PORT, "0").is_err());
+        assert_eq!(
+            reset_setting(&conn, settings::DNS_UPSTREAMS).unwrap(),
+            "1.1.1.1,1.0.0.1"
+        );
+        assert_eq!(
+            list_settings(&conn).unwrap().len(),
+            settings::SETTINGS.len()
+        );
+    }
+
+    #[test]
+    fn deleted_profile_name_can_be_used_again() {
+        let conn = open_in_memory().unwrap();
+        profile_insert(&conn, &profile("a", "alice")).unwrap();
+        assert!(profile_insert(&conn, &profile("b", "alice")).is_err());
+        profile_set_status(&conn, "a", "deleted", None).unwrap();
+        profile_insert(&conn, &profile("b", "alice")).unwrap();
+        assert_eq!(profile_by_name(&conn, "alice").unwrap().unwrap().id, "b");
+    }
+
+    #[test]
+    fn retired_cert_loses_keys_and_enters_crl() {
+        let conn = open_in_memory().unwrap();
+        profile_insert(&conn, &profile("a", "alice")).unwrap();
+        cert_insert(
+            &conn,
+            &NewCert {
+                serial: "01",
+                fingerprint: "ff",
+                profile_id: "a",
+                cert: "C",
+                key: "K",
+                tls_crypt_v2_key: "T",
+                not_after: 50,
+            },
+        )
+        .unwrap();
+        assert!(cert_active_keys(&conn, "a").unwrap().is_some());
+        cert_retire(&conn, "01", "superseded", 10).unwrap();
+        assert!(cert_active_keys(&conn, "a").unwrap().is_none());
+        assert_eq!(certs_for_crl(&conn, 20).unwrap().len(), 1);
+        // Expired certificates leave the CRL.
+        assert!(certs_for_crl(&conn, 60).unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_lifecycle() {
+        let conn = open_in_memory().unwrap();
+        profile_insert(&conn, &profile("a", "alice")).unwrap();
+        session_open(&conn, 1, 7, "a", "01", Some("198.51.100.1:5000"), 10).unwrap();
+        session_established(&conn, 1, 7, Some("10.13.20.2"), None).unwrap();
+        session_bytes(&conn, 1, 7, 100, 200).unwrap();
+        let open = sessions_open(&conn, Some("a"), None).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].vpn_ip.as_deref(), Some("10.13.20.2"));
+        assert_eq!(open[0].profile_name, "alice");
+        // A disconnect for an unknown CID (a denied client) does nothing.
+        assert!(!session_close(&conn, 1, 8, 20, None).unwrap());
+        assert!(session_close(&conn, 1, 7, 20, Some((300, 400))).unwrap());
+        assert!(sessions_open(&conn, None, None).unwrap().is_empty());
+        assert_eq!(
+            session_by_id(&conn, open[0].id).unwrap().unwrap().bytes_in,
+            300
+        );
+        assert_eq!(sessions_purge(&conn, 30).unwrap(), 1);
+    }
+
+    #[test]
+    fn counters_increment() {
+        let conn = open_in_memory().unwrap();
+        assert_eq!(next_counter(&conn, "run_id").unwrap(), 1);
+        assert_eq!(next_counter(&conn, "run_id").unwrap(), 2);
+    }
+}
