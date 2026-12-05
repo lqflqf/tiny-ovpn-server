@@ -1,1 +1,9 @@
 /target
+# Never commit keys, certificates, client profiles or databases.
+*.db
+*.db-wal
+*.db-shm
+*.ovpn
+*.key
+*.pem
+*.crt

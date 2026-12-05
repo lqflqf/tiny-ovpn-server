@@ -1,0 +1,202 @@
+//! Control socket (`/run/tovpn/ctl.sock`).
+//!
+//! The CLI sends one JSON request line and receives one JSON response line.
+//! The requests use the external tag form, for example
+//! `"status"`, `{"setting_changed": "dns.upstreams"}` or
+//! `{"profile_add": {"name": "alice"}}`.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot};
+
+/// Maximum size of a request line.
+const MAX_REQUEST: u64 = 64 * 1024;
+
+/// A request from the CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Request {
+    Status,
+    DcoStatus,
+    ServerRestart,
+    SettingChanged(String),
+    ProfileAdd {
+        name: String,
+        #[serde(default)]
+        expires_days: Option<i64>,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    ProfileRenew {
+        name: String,
+    },
+    ProfileRevoke {
+        name: String,
+    },
+    ProfileDelete {
+        name: String,
+    },
+    SessionList {
+        #[serde(default)]
+        profile: Option<String>,
+    },
+    SessionKill {
+        id: i64,
+    },
+}
+
+/// A response to the CLI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Response {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Response {
+    pub fn ok(data: impl Serialize) -> Self {
+        match serde_json::to_value(data) {
+            Ok(v) => Self {
+                ok: true,
+                data: Some(v),
+                error: None,
+            },
+            Err(e) => Self::err(format!("cannot encode the response: {e}")),
+        }
+    }
+
+    pub fn err(msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            data: None,
+            error: Some(msg.into()),
+        }
+    }
+}
+
+/// A request with the channel for its response.
+pub struct Incoming {
+    pub request: Request,
+    pub reply: oneshot::Sender<Response>,
+}
+
+/// Bind the control socket. A stale socket file is deleted first.
+pub fn listen(path: &Path) -> Result<UnixListener> {
+    crate::fsutil::remove_if_exists(path)?;
+    let listener =
+        UnixListener::bind(path).with_context(|| format!("cannot bind {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Accept connections and send each request to `tx`.
+pub fn serve(listener: UnixListener, tx: mpsc::Sender<Incoming>) {
+    tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                Ok((stream, _)) => {
+                    let tx = tx.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = handle(stream, tx).await {
+                            tracing::debug!("control connection error: {e:#}");
+                        }
+                    });
+                }
+                Err(e) => {
+                    tracing::warn!("control socket accept error: {e}");
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            }
+        }
+    });
+}
+
+async fn handle(stream: UnixStream, tx: mpsc::Sender<Incoming>) -> Result<()> {
+    let (read, mut write) = stream.into_split();
+    let mut line = String::new();
+    BufReader::new(read.take(MAX_REQUEST))
+        .read_line(&mut line)
+        .await?;
+    let response = match serde_json::from_str::<Request>(line.trim()) {
+        Ok(request) => {
+            let (reply, rx) = oneshot::channel();
+            if tx.send(Incoming { request, reply }).await.is_err() {
+                Response::err("the daemon is stopping")
+            } else {
+                rx.await
+                    .unwrap_or_else(|_| Response::err("the daemon did not answer"))
+            }
+        }
+        Err(e) => Response::err(format!("invalid request: {e}")),
+    };
+    let mut out = serde_json::to_vec(&response)?;
+    out.push(b'\n');
+    write.write_all(&out).await?;
+    write.shutdown().await?;
+    Ok(())
+}
+
+/// Send a request to the daemon and wait for the response.
+pub async fn request(path: &Path, req: &Request) -> Result<Response> {
+    let stream = UnixStream::connect(path).await.with_context(|| {
+        format!(
+            "cannot connect to the daemon at {} (is `tovpn serve` running?)",
+            path.display()
+        )
+    })?;
+    let (read, mut write) = stream.into_split();
+    let mut out = serde_json::to_vec(req)?;
+    out.push(b'\n');
+    write.write_all(&out).await?;
+    let mut line = String::new();
+    BufReader::new(read).read_line(&mut line).await?;
+    serde_json::from_str(line.trim()).context("invalid response from the daemon")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_wire_format() {
+        assert_eq!(
+            serde_json::to_string(&Request::Status).unwrap(),
+            "\"status\""
+        );
+        let r: Request = serde_json::from_str(r#"{"setting_changed": "dns.upstreams"}"#).unwrap();
+        assert_eq!(r, Request::SettingChanged("dns.upstreams".into()));
+        let r: Request = serde_json::from_str(r#"{"profile_add": {"name": "alice"}}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::ProfileAdd {
+                name: "alice".into(),
+                expires_days: None,
+                note: None
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn round_trip_over_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ctl.sock");
+        let listener = listen(&path).unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        serve(listener, tx);
+        tokio::spawn(async move {
+            while let Some(inc) = rx.recv().await {
+                let _ = inc.reply.send(Response::ok(format!("{:?}", inc.request)));
+            }
+        });
+        let resp = request(&path, &Request::DcoStatus).await.unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.data.unwrap(), "DcoStatus");
+    }
+}
