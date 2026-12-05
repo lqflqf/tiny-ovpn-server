@@ -113,3 +113,7 @@ TOVPN_TEST_OPENVPN=/path/to/openvpn cargo test -- --ignored tls_crypt_v2
 # nftables syntax check, in a private network namespace
 sudo unshare -n env "PATH=$PATH" TOVPN_TEST_NFT=1 cargo test -- --ignored nft_syntax
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

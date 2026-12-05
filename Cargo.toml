@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Small OpenVPN Community server with a CLI"
+license = "MIT"
 publish = false
 
 [[bin]]
