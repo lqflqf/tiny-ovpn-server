@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "hooks": {
+    "postToolUse": [
+      {
+        "type": "command",
+        "matcher": "edit|create|apply_patch",
+        "bash": "bash \"$COPILOT_HOOK_DIR/rust-fmt-edit.sh\"",
+        "timeoutSec": 30
+      }
+    ],
+    "agentStop": [
+      {
+        "type": "command",
+        "bash": "bash \"$COPILOT_HOOK_DIR/rust-stop-check.sh\"",
+        "timeoutSec": 200
+      }
+    ]
+  }
+}
