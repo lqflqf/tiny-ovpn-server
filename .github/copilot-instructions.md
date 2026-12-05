@@ -15,3 +15,4 @@ Rust service that manages an OpenVPN Community Edition server.
 - Never log keys or secrets.
 - Before committing, run `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test`.
 - Never commit keys, certs, `.ovpn` files or `*.db` files.
+- Write docs, comments and messages in ASD-STE100 Simplified Technical English.
