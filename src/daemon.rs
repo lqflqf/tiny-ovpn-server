@@ -97,6 +97,7 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, bin: &str) 
         disable_dco: false,
         running_server_not_after: None,
         last_crl: Instant::now(),
+        crl_failed: false,
         last_purge: Instant::now() - DAY,
     };
     let result = daemon.main_loop(ctl_rx).await;
@@ -216,7 +217,7 @@ async fn apply_nft() -> Result<()> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
     Allow {
-        profile_id: String,
+        profile_id: i64,
         profile_name: String,
         serial: String,
     },
@@ -244,7 +245,7 @@ pub fn auth_decision(
     if cert.not_after <= now {
         return Ok(Decision::Deny("certificate has expired".into()));
     }
-    let Some(profile) = db::profile_by_id(conn, &cert.profile_id)? else {
+    let Some(profile) = db::profile_by_id(conn, cert.profile_id)? else {
         return Ok(Decision::Deny("unknown profile".into()));
     };
     if profile.status != "active" {
@@ -254,7 +255,7 @@ pub fn auth_decision(
         return Ok(Decision::Deny("profile has expired".into()));
     }
     let cn = get("common_name");
-    if !cn.is_empty() && cn != profile.id {
+    if !cn.is_empty() && cn != profile.id.to_string() {
         return Ok(Decision::Deny(
             "common name does not match the profile".into(),
         ));
@@ -293,6 +294,9 @@ struct Daemon {
     /// Expiry of the server certificate that the running OpenVPN uses.
     running_server_not_after: Option<i64>,
     last_crl: Instant,
+    /// True if the last CRL write after a profile change failed. The hourly
+    /// maintenance then writes the CRL again.
+    crl_failed: bool,
     last_purge: Instant,
 }
 
@@ -546,6 +550,11 @@ impl Daemon {
         self.mgmt = None;
         self.dco = DcoState::default();
         remove_key_files(&self.paths);
+        match lock(&self.db).and_then(|c| db::sessions_close_all(&c, crate::now())) {
+            Ok(0) => {}
+            Ok(n) => debug!(closed = n, "closed the sessions of the stopped OpenVPN"),
+            Err(e) => warn!("cannot close the sessions: {e:#}"),
+        }
     }
 
     async fn send(&mut self, cmd: &str) {
@@ -614,7 +623,7 @@ impl Daemon {
                         &c,
                         self.run_id,
                         ev.cid,
-                        &profile_id,
+                        profile_id,
                         &serial,
                         real.as_deref(),
                         crate::now(),
@@ -700,12 +709,16 @@ impl Daemon {
         }
     }
 
-    async fn kill_sessions(&mut self, sessions: Vec<Session>, halt: bool) {
+    /// Send `client-kill` to the sessions of the current OpenVPN run. Return their number.
+    async fn kill_sessions(&mut self, sessions: Vec<Session>, halt: bool) -> usize {
+        let mut n = 0;
         for s in sessions {
             if s.run_id == self.run_id {
                 self.send(&mgmt::cmd_client_kill(s.mgmt_cid, halt)).await;
+                n += 1;
             }
         }
+        n
     }
 
     /// Answer a control request. Return true if OpenVPN must restart.
@@ -735,60 +748,59 @@ impl Daemon {
             Request::ProfileAdd {
                 name,
                 expires_days,
+                cipher,
                 note,
             } => {
-                let p = profiles::add(
-                    &self.db,
-                    &self.paths,
-                    &self.bin,
-                    &name,
-                    expires_days,
-                    note.as_deref(),
-                )
-                .await?;
-                info!(profile = %p.name, "profile added");
+                let req = profiles::AddRequest {
+                    name,
+                    days: expires_days,
+                    cipher,
+                    note,
+                };
+                let p = profiles::add(&self.db, &self.paths, &self.bin, &req).await?;
+                info!(id = p.id, profile = %p.name, cipher = %p.data_cipher, "profile added");
                 Response::ok(&p)
             }
-            Request::ProfileRenew { name } => {
-                let (p, old) = profiles::renew(&self.db, &self.paths, &self.bin, &name).await?;
-                info!(profile = %p.name, "profile renewed");
-                self.after_revoke(|conn| {
-                    let mut out = Vec::new();
-                    for serial in &old {
-                        out.extend(db::sessions_open(conn, None, Some(serial))?);
-                    }
-                    Ok(out)
-                })
-                .await?;
-                Response::ok(&p)
-            }
-            Request::ProfileRevoke { name } => {
-                let p = profiles::revoke(&*lock(&self.db)?, &name)?;
-                info!(profile = %p.name, "profile revoked");
-                let id = p.id.clone();
-                self.after_revoke(|conn| db::sessions_open(conn, Some(&id), None))
+            Request::ProfileRenew { id } => {
+                let (p, old) = profiles::renew(&self.db, &self.paths, &self.bin, id).await?;
+                info!(id, profile = %p.name, "profile renewed");
+                let n = self
+                    .after_crl_change(|conn| {
+                        let mut out = Vec::new();
+                        for serial in &old {
+                            out.extend(db::sessions_open(conn, None, Some(serial))?);
+                        }
+                        Ok(out)
+                    })
                     .await?;
-                Response::ok(&p)
+                Response::ok(json!({"profile": p, "disconnected": n}))
             }
-            Request::ProfileDelete { name } => {
-                let p = profiles::delete(&*lock(&self.db)?, &name)?;
-                info!(profile = %p.name, "profile deleted");
-                let id = p.id.clone();
-                self.after_revoke(|conn| db::sessions_open(conn, Some(&id), None))
+            Request::ProfileDeactivate { id } => {
+                let p = profiles::deactivate(&*lock(&self.db)?, id)?;
+                info!(id, profile = %p.name, "profile deactivated");
+                let n = self
+                    .after_crl_change(|conn| db::sessions_open(conn, Some(id), None))
                     .await?;
-                Response::ok(&p)
+                Response::ok(json!({"profile": p, "disconnected": n}))
+            }
+            Request::ProfileActivate { id } => {
+                let p = profiles::activate(&*lock(&self.db)?, id)?;
+                info!(id, profile = %p.name, "profile activated");
+                self.after_crl_change(|_| Ok(Vec::new())).await?;
+                Response::ok(json!({"profile": p, "disconnected": 0}))
+            }
+            Request::ProfileDelete { id } => {
+                let p = profiles::delete(&*lock(&self.db)?, id)?;
+                info!(id, profile = %p.name, "profile deleted");
+                self.after_crl_change(|_| Ok(Vec::new())).await?;
+                Response::ok(json!({"profile": p, "disconnected": 0}))
             }
             Request::SessionList { profile } => {
                 let conn = lock(&self.db)?;
-                let id = match profile {
-                    Some(name) => Some(
-                        db::profile_by_name(&conn, &name)?
-                            .with_context(|| format!("no profile '{name}'"))?
-                            .id,
-                    ),
-                    None => None,
-                };
-                Response::ok(db::sessions_open(&conn, id.as_deref(), None)?)
+                if let Some(id) = profile {
+                    profiles::get(&conn, id)?;
+                }
+                Response::ok(db::sessions_open(&conn, profile, None)?)
             }
             Request::SessionKill { id } => {
                 let s = db::session_by_id(&*lock(&self.db)?, id)?
@@ -803,20 +815,38 @@ impl Daemon {
         })
     }
 
-    /// After a DB change that revokes certificates: write the CRL, then
-    /// disconnect the affected sessions with HALT.
-    async fn after_revoke(
+    /// After a DB change that changes the CRL: write the CRL, then disconnect
+    /// the affected sessions with HALT. Return the number of disconnected sessions.
+    ///
+    /// The sessions are disconnected also if the CRL write fails, because the
+    /// DB change is committed and the client-auth check uses the DB.
+    async fn after_crl_change(
         &mut self,
         sessions: impl FnOnce(&Connection) -> Result<Vec<Session>>,
-    ) -> Result<()> {
-        let list = {
+    ) -> Result<usize> {
+        let (crl, list) = {
             let conn = lock(&self.db)?;
-            profiles::rebuild_crl(&conn, &self.paths).context("cannot write the CRL")?;
-            self.last_crl = Instant::now();
-            sessions(&conn)?
+            let crl = profiles::rebuild_crl(&conn, &self.paths);
+            match &crl {
+                Ok(()) => {
+                    self.last_crl = Instant::now();
+                    self.crl_failed = false;
+                }
+                Err(e) => {
+                    error!("cannot write the CRL: {e:#}; the daemon tries again in one hour");
+                    self.crl_failed = true;
+                }
+            }
+            (crl, sessions(&conn)?)
         };
-        self.kill_sessions(list, true).await;
-        Ok(())
+        let n = self.kill_sessions(list, true).await;
+        crl.with_context(|| {
+            format!(
+                "the change is saved and {n} session(s) are disconnected, but the daemon \
+                 cannot write the CRL. It tries again in one hour"
+            )
+        })?;
+        Ok(n)
     }
 
     async fn setting_changed(&mut self, key: &str) -> Result<()> {
@@ -879,9 +909,10 @@ impl Daemon {
     fn maintenance_inner(&mut self) -> Result<bool> {
         let conn = lock(&self.db)?;
         let now = crate::now();
-        if self.last_crl.elapsed() >= DAY {
+        if self.crl_failed || self.last_crl.elapsed() >= DAY {
             profiles::rebuild_crl(&conn, &self.paths)?;
             self.last_crl = Instant::now();
+            self.crl_failed = false;
             debug!("signed a new CRL");
         }
         if self.last_purge.elapsed() >= DAY {
@@ -915,39 +946,16 @@ fn addr(ev: &ClientEvent, ip: &str, port: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{NewCert, Profile};
+    use crate::db::CertRow;
+    use crate::profiles::tests::{add_req, test_keys};
 
-    fn setup() -> (Connection, pki::Issued) {
+    /// A DB with profile 1 (`alice`). Return its active certificate.
+    fn setup() -> (Connection, CertRow) {
         let conn = db::open_in_memory().unwrap();
-        let ca = pki::generate_ca().unwrap();
-        let cli = pki::issue_client(&ca.cert_pem, &ca.key_pem, "pid1", 30).unwrap();
-        db::profile_insert(
-            &conn,
-            &Profile {
-                id: "pid1".into(),
-                name: "alice".into(),
-                status: "active".into(),
-                created_at: 0,
-                expires_at: cli.not_after,
-                revoked_at: None,
-                note: None,
-            },
-        )
-        .unwrap();
-        db::cert_insert(
-            &conn,
-            &NewCert {
-                serial: &cli.serial,
-                fingerprint: &cli.fingerprint,
-                profile_id: "pid1",
-                cert: &cli.cert_pem,
-                key: &cli.key_pem,
-                tls_crypt_v2_key: "T",
-                not_after: cli.not_after,
-            },
-        )
-        .unwrap();
-        (conn, cli)
+        let p = profiles::add_with_key(&conn, &test_keys(), &add_req("alice"), "T").unwrap();
+        assert_eq!(p.id, 1);
+        let cert = db::certs_active(&conn, 1).unwrap().remove(0);
+        (conn, cert)
     }
 
     /// Format a hex string like OpenVPN: bytes separated by ':'.
@@ -976,9 +984,9 @@ mod tests {
         let (conn, cli) = setup();
         let now = crate::now();
         assert_eq!(
-            auth_decision(&conn, &env(&cli.serial, "pid1"), now).unwrap(),
+            auth_decision(&conn, &env(&cli.serial, "1"), now).unwrap(),
             Decision::Allow {
-                profile_id: "pid1".into(),
+                profile_id: 1,
                 profile_name: "alice".into(),
                 serial: cli.serial.clone()
             }
@@ -1004,20 +1012,27 @@ mod tests {
             Decision::Allow { .. } => panic!("allowed"),
         };
         assert_eq!(deny(&HashMap::new(), now), "no client certificate");
-        assert_eq!(deny(&env("abcd", "pid1"), now), "unknown certificate");
+        assert_eq!(deny(&env("abcd", "1"), now), "unknown certificate");
         assert_eq!(
-            deny(&env(&cli.serial, "other"), now),
+            deny(&env(&cli.serial, "2"), now),
             "common name does not match the profile"
         );
         assert_eq!(
-            deny(&env(&cli.serial, "pid1"), cli.not_after + 1),
+            deny(&env(&cli.serial, "1"), cli.not_after + 1),
             "certificate has expired"
         );
-        profiles::revoke(&conn, "alice").unwrap();
+        profiles::deactivate(&conn, 1).unwrap();
+        assert_eq!(deny(&env(&cli.serial, "1"), now), "profile is inactive");
+        profiles::activate(&conn, 1).unwrap();
+        let (_, old) = profiles::renew_with_key(&conn, &test_keys(), 1, "T2").unwrap();
+        assert_eq!(old, vec![cli.serial.clone()]);
         assert_eq!(
-            deny(&env(&cli.serial, "pid1"), now),
-            "certificate is revoked"
+            deny(&env(&cli.serial, "1"), now),
+            "certificate is superseded"
         );
+        profiles::deactivate(&conn, 1).unwrap();
+        profiles::delete(&conn, 1).unwrap();
+        assert_eq!(deny(&env(&cli.serial, "1"), now), "unknown certificate");
     }
 
     #[test]

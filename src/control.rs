@@ -29,20 +29,25 @@ pub enum Request {
         #[serde(default)]
         expires_days: Option<i64>,
         #[serde(default)]
+        cipher: Option<String>,
+        #[serde(default)]
         note: Option<String>,
     },
     ProfileRenew {
-        name: String,
+        id: i64,
     },
-    ProfileRevoke {
-        name: String,
+    ProfileDeactivate {
+        id: i64,
+    },
+    ProfileActivate {
+        id: i64,
     },
     ProfileDelete {
-        name: String,
+        id: i64,
     },
     SessionList {
         #[serde(default)]
-        profile: Option<String>,
+        profile: Option<i64>,
     },
     SessionKill {
         id: i64,
@@ -177,9 +182,12 @@ mod tests {
             Request::ProfileAdd {
                 name: "alice".into(),
                 expires_days: None,
+                cipher: None,
                 note: None
             }
         );
+        let r: Request = serde_json::from_str(r#"{"profile_deactivate": {"id": 7}}"#).unwrap();
+        assert_eq!(r, Request::ProfileDeactivate { id: 7 });
     }
 
     #[tokio::test]

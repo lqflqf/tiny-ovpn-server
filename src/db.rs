@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 use crate::settings::{self, SettingDef};
 
 /// The value of `user_version` after the schema is written. Version 0 is an empty DB.
-const SCHEMA_VERSION: usize = 1;
+const SCHEMA_VERSION: usize = 2;
 
 /// The DB schema. The tables do not change, so there are no migrations.
 const SCHEMA: &str = r#"
@@ -35,20 +35,20 @@ CREATE TABLE pki (
     crl_number INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE profiles (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('active', 'revoked', 'deleted')),
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL CHECK (status IN ('active', 'inactive')),
+    data_cipher TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
-    revoked_at INTEGER,
+    deactivated_at INTEGER,
     note TEXT
 );
-CREATE UNIQUE INDEX profiles_name_live ON profiles (name) WHERE status != 'deleted';
 CREATE TABLE certs (
     serial TEXT PRIMARY KEY,
     fingerprint TEXT NOT NULL UNIQUE,
-    profile_id TEXT NOT NULL REFERENCES profiles (id),
-    status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'revoked')),
+    profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK (status IN ('active', 'superseded')),
     cert TEXT NOT NULL,
     key TEXT,
     tls_crypt_v2_key TEXT,
@@ -60,7 +60,7 @@ CREATE TABLE sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id INTEGER NOT NULL,
     mgmt_cid INTEGER NOT NULL,
-    profile_id TEXT NOT NULL REFERENCES profiles (id),
+    profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
     cert_serial TEXT NOT NULL,
     real_addr TEXT,
     vpn_ip TEXT,
@@ -71,6 +71,7 @@ CREATE TABLE sessions (
     UNIQUE (run_id, mgmt_cid)
 );
 CREATE INDEX sessions_open ON sessions (disconnected_at);
+CREATE INDEX sessions_profile ON sessions (profile_id);
 CREATE TABLE state (
     key TEXT PRIMARY KEY,
     value INTEGER NOT NULL
@@ -378,61 +379,70 @@ pub fn next_crl_number(conn: &Connection) -> Result<i64> {
 // Profiles and certificates
 // ---------------------------------------------------------------------------
 
+/// Status of an active profile.
+pub const ACTIVE: &str = "active";
+/// Status of an inactive profile.
+pub const INACTIVE: &str = "inactive";
+
 /// A row of the `profiles` table.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Profile {
-    pub id: String,
+    pub id: i64,
     pub name: String,
     pub status: String,
+    pub data_cipher: String,
     pub created_at: i64,
     pub expires_at: i64,
-    pub revoked_at: Option<i64>,
+    pub deactivated_at: Option<i64>,
     pub note: Option<String>,
 }
 
-const PROFILE_COLS: &str = "id, name, status, created_at, expires_at, revoked_at, note";
+/// Data for a new profile. The DB gives the ID.
+pub struct NewProfile<'a> {
+    pub name: &'a str,
+    pub data_cipher: &'a str,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub note: Option<&'a str>,
+}
+
+const PROFILE_COLS: &str =
+    "id, name, status, data_cipher, created_at, expires_at, deactivated_at, note";
 
 fn profile_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
     Ok(Profile {
         id: r.get(0)?,
         name: r.get(1)?,
         status: r.get(2)?,
-        created_at: r.get(3)?,
-        expires_at: r.get(4)?,
-        revoked_at: r.get(5)?,
-        note: r.get(6)?,
+        data_cipher: r.get(3)?,
+        created_at: r.get(4)?,
+        expires_at: r.get(5)?,
+        deactivated_at: r.get(6)?,
+        note: r.get(7)?,
     })
 }
 
-pub fn profile_insert(conn: &Connection, p: &Profile) -> Result<()> {
+/// Insert an active profile. Return its ID.
+pub fn profile_insert(conn: &Connection, p: &NewProfile<'_>) -> Result<i64> {
     conn.execute(
-        "INSERT INTO profiles (id, name, status, created_at, expires_at, revoked_at, note)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            p.id,
-            p.name,
-            p.status,
-            p.created_at,
-            p.expires_at,
-            p.revoked_at,
-            p.note
-        ],
+        "INSERT INTO profiles (name, status, data_cipher, created_at, expires_at, note)
+         VALUES (?1, 'active', ?2, ?3, ?4, ?5)",
+        params![p.name, p.data_cipher, p.created_at, p.expires_at, p.note],
     )?;
-    Ok(())
+    Ok(conn.last_insert_rowid())
 }
 
-/// Find a profile that is not deleted, by name.
 pub fn profile_by_name(conn: &Connection, name: &str) -> Result<Option<Profile>> {
     Ok(conn
         .query_row(
-            &format!("SELECT {PROFILE_COLS} FROM profiles WHERE name = ?1 AND status != 'deleted'"),
+            &format!("SELECT {PROFILE_COLS} FROM profiles WHERE name = ?1"),
             params![name],
             profile_from_row,
         )
         .optional()?)
 }
 
-pub fn profile_by_id(conn: &Connection, id: &str) -> Result<Option<Profile>> {
+pub fn profile_by_id(conn: &Connection, id: i64) -> Result<Option<Profile>> {
     Ok(conn
         .query_row(
             &format!("SELECT {PROFILE_COLS} FROM profiles WHERE id = ?1"),
@@ -442,33 +452,35 @@ pub fn profile_by_id(conn: &Connection, id: &str) -> Result<Option<Profile>> {
         .optional()?)
 }
 
-/// All profiles that are not deleted, sorted by name.
+/// All profiles, sorted by ID.
 pub fn profile_list(conn: &Connection) -> Result<Vec<Profile>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {PROFILE_COLS} FROM profiles WHERE status != 'deleted' ORDER BY name"
-    ))?;
+    let mut stmt = conn.prepare(&format!("SELECT {PROFILE_COLS} FROM profiles ORDER BY id"))?;
     let rows = stmt.query_map([], profile_from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-pub fn profile_set_status(
-    conn: &Connection,
-    id: &str,
-    status: &str,
-    revoked_at: Option<i64>,
-) -> Result<()> {
+/// Set the status. `inactive` records the time in `deactivated_at`, `active` clears it.
+pub fn profile_set_status(conn: &Connection, id: i64, status: &str, now: i64) -> Result<()> {
     conn.execute(
-        "UPDATE profiles SET status = ?2, revoked_at = COALESCE(?3, revoked_at) WHERE id = ?1",
-        params![id, status, revoked_at],
+        "UPDATE profiles SET status = ?2,
+             deactivated_at = CASE WHEN ?2 = 'inactive' THEN ?3 ELSE NULL END
+         WHERE id = ?1",
+        params![id, status, now],
     )?;
     Ok(())
 }
 
-pub fn profile_set_expiry(conn: &Connection, id: &str, expires_at: i64) -> Result<()> {
+pub fn profile_set_expiry(conn: &Connection, id: i64, expires_at: i64) -> Result<()> {
     conn.execute(
         "UPDATE profiles SET expires_at = ?2 WHERE id = ?1",
         params![id, expires_at],
     )?;
+    Ok(())
+}
+
+/// Delete a profile. The foreign keys delete its certificates and sessions.
+pub fn profile_delete(conn: &Connection, id: i64) -> Result<()> {
+    conn.execute("DELETE FROM profiles WHERE id = ?1", params![id])?;
     Ok(())
 }
 
@@ -477,7 +489,7 @@ pub fn profile_set_expiry(conn: &Connection, id: &str, expires_at: i64) -> Resul
 pub struct CertRow {
     pub serial: String,
     pub fingerprint: String,
-    pub profile_id: String,
+    pub profile_id: i64,
     pub status: String,
     pub cert: String,
     pub not_after: i64,
@@ -488,7 +500,7 @@ pub struct CertRow {
 pub struct NewCert<'a> {
     pub serial: &'a str,
     pub fingerprint: &'a str,
-    pub profile_id: &'a str,
+    pub profile_id: i64,
     pub cert: &'a str,
     pub key: &'a str,
     pub tls_crypt_v2_key: &'a str,
@@ -538,7 +550,7 @@ pub fn cert_lookup(conn: &Connection, serial: &str, fingerprint: &str) -> Result
 }
 
 /// Active certificates of a profile.
-pub fn certs_active(conn: &Connection, profile_id: &str) -> Result<Vec<CertRow>> {
+pub fn certs_active(conn: &Connection, profile_id: i64) -> Result<Vec<CertRow>> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {CERT_COLS} FROM certs WHERE profile_id = ?1 AND status = 'active'"
     ))?;
@@ -554,12 +566,14 @@ pub struct ActiveKeys {
 }
 
 /// Private keys of the active certificate of a profile (for export).
-pub fn cert_active_keys(conn: &Connection, profile_id: &str) -> Result<Option<ActiveKeys>> {
+pub fn cert_active_keys(conn: &Connection, profile_id: i64) -> Result<Option<ActiveKeys>> {
     Ok(conn
         .query_row(
             &format!(
                 "SELECT {CERT_COLS}, key, tls_crypt_v2_key FROM certs
-                 WHERE profile_id = ?1 AND status = 'active' AND key IS NOT NULL"
+                 WHERE profile_id = ?1 AND status = 'active' AND key IS NOT NULL
+                   AND tls_crypt_v2_key IS NOT NULL
+                 ORDER BY not_after DESC LIMIT 1"
             ),
             params![profile_id],
             |r| {
@@ -573,23 +587,43 @@ pub fn cert_active_keys(conn: &Connection, profile_id: &str) -> Result<Option<Ac
         .optional()?)
 }
 
-/// Mark a certificate as superseded or revoked and delete its private keys.
-pub fn cert_retire(conn: &Connection, serial: &str, status: &str, at: i64) -> Result<()> {
+/// Mark a certificate as superseded and delete its private keys.
+pub fn cert_supersede(conn: &Connection, serial: &str, at: i64) -> Result<()> {
     conn.execute(
-        "UPDATE certs SET status = ?2, revoked_at = ?3, key = NULL, tls_crypt_v2_key = NULL
+        "UPDATE certs SET status = 'superseded', revoked_at = ?2, key = NULL, tls_crypt_v2_key = NULL
          WHERE serial = ?1",
-        params![serial, status, at],
+        params![serial, at],
     )?;
     Ok(())
 }
 
-/// Certificates for the CRL: revoked or superseded and not yet expired.
-pub fn certs_for_crl(conn: &Connection, now: i64) -> Result<Vec<CertRow>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {CERT_COLS} FROM certs
-         WHERE status IN ('revoked', 'superseded') AND not_after > ?1 ORDER BY serial"
-    ))?;
-    let rows = stmt.query_map(params![now], cert_from_row)?;
+/// A certificate for the CRL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrlCert {
+    pub serial: String,
+    /// Time of `renew` (superseded) or `deactivate` (on hold).
+    pub revoked_at: i64,
+    /// True for an active certificate of an inactive profile.
+    pub on_hold: bool,
+}
+
+/// Certificates for the CRL, before their `not_after`: superseded
+/// certificates, and active certificates of inactive profiles.
+pub fn certs_for_crl(conn: &Connection, now: i64) -> Result<Vec<CrlCert>> {
+    let mut stmt = conn.prepare(
+        "SELECT c.serial, c.status = 'active', COALESCE(c.revoked_at, p.deactivated_at, ?1)
+         FROM certs c JOIN profiles p ON p.id = c.profile_id
+         WHERE c.not_after > ?1
+           AND (c.status = 'superseded' OR (c.status = 'active' AND p.status = 'inactive'))
+         ORDER BY c.serial",
+    )?;
+    let rows = stmt.query_map(params![now], |r| {
+        Ok(CrlCert {
+            serial: r.get(0)?,
+            on_hold: r.get(1)?,
+            revoked_at: r.get(2)?,
+        })
+    })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -605,12 +639,12 @@ pub fn checkpoint(conn: &Connection) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// A row of the `sessions` table, with the profile name.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Session {
     pub id: i64,
     pub run_id: i64,
     pub mgmt_cid: u64,
-    pub profile_id: String,
+    pub profile_id: i64,
     pub profile_name: String,
     pub cert_serial: String,
     pub real_addr: Option<String>,
@@ -647,7 +681,7 @@ pub fn session_open(
     conn: &Connection,
     run_id: i64,
     cid: u64,
-    profile_id: &str,
+    profile_id: i64,
     cert_serial: &str,
     real_addr: Option<&str>,
     now: i64,
@@ -725,7 +759,7 @@ pub fn sessions_close_all(conn: &Connection, now: i64) -> Result<usize> {
 /// Open sessions. Optional filters: profile ID, certificate serial.
 pub fn sessions_open(
     conn: &Connection,
-    profile_id: Option<&str>,
+    profile_id: Option<i64>,
     cert_serial: Option<&str>,
 ) -> Result<Vec<Session>> {
     let mut stmt = conn.prepare(&format!(
@@ -736,6 +770,15 @@ pub fn sessions_open(
     ))?;
     let rows = stmt.query_map(params![profile_id, cert_serial], session_from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Number of open sessions for each profile ID.
+pub fn sessions_open_count(conn: &Connection) -> Result<std::collections::HashMap<i64, i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT profile_id, COUNT(*) FROM sessions WHERE disconnected_at IS NULL GROUP BY profile_id",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub fn session_by_id(conn: &Connection, id: i64) -> Result<Option<Session>> {
@@ -760,16 +803,34 @@ pub fn sessions_purge(conn: &Connection, before: i64) -> Result<usize> {
 mod tests {
     use super::*;
 
-    fn profile(id: &str, name: &str) -> Profile {
-        Profile {
-            id: id.into(),
-            name: name.into(),
-            status: "active".into(),
-            created_at: 1,
-            expires_at: 100,
-            revoked_at: None,
-            note: None,
-        }
+    fn add_profile(conn: &Connection, name: &str) -> i64 {
+        profile_insert(
+            conn,
+            &NewProfile {
+                name,
+                data_cipher: "AES-128-GCM",
+                created_at: 1,
+                expires_at: 100,
+                note: None,
+            },
+        )
+        .unwrap()
+    }
+
+    fn add_cert(conn: &Connection, profile_id: i64, serial: &str) {
+        cert_insert(
+            conn,
+            &NewCert {
+                serial,
+                fingerprint: &format!("fp{serial}"),
+                profile_id,
+                cert: "C",
+                key: "K",
+                tls_crypt_v2_key: "T",
+                not_after: 50,
+            },
+        )
+        .unwrap();
     }
 
     #[test]
@@ -843,7 +904,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tovpn.db");
         let conn = Connection::open(&path).unwrap();
-        conn.pragma_update(None, "user_version", 2).unwrap();
+        conn.pragma_update(None, "user_version", 99).unwrap();
         drop(conn);
 
         let err = open_with(&path, || None).unwrap_err().to_string();
@@ -880,55 +941,116 @@ mod tests {
     }
 
     #[test]
-    fn deleted_profile_name_can_be_used_again() {
+    fn profile_ids_are_not_used_again() {
         let conn = open_in_memory().unwrap();
-        profile_insert(&conn, &profile("a", "alice")).unwrap();
-        assert!(profile_insert(&conn, &profile("b", "alice")).is_err());
-        profile_set_status(&conn, "a", "deleted", None).unwrap();
-        profile_insert(&conn, &profile("b", "alice")).unwrap();
-        assert_eq!(profile_by_name(&conn, "alice").unwrap().unwrap().id, "b");
+        let a = add_profile(&conn, "alice");
+        assert!(
+            profile_insert(
+                &conn,
+                &NewProfile {
+                    name: "alice",
+                    data_cipher: "AES-128-GCM",
+                    created_at: 1,
+                    expires_at: 100,
+                    note: None,
+                }
+            )
+            .is_err()
+        );
+        profile_delete(&conn, a).unwrap();
+        let b = add_profile(&conn, "alice");
+        assert!(b > a);
+        assert_eq!(profile_by_name(&conn, "alice").unwrap().unwrap().id, b);
     }
 
     #[test]
-    fn retired_cert_loses_keys_and_enters_crl() {
+    fn delete_removes_certs_and_sessions() {
         let conn = open_in_memory().unwrap();
-        profile_insert(&conn, &profile("a", "alice")).unwrap();
-        cert_insert(
-            &conn,
-            &NewCert {
-                serial: "01",
-                fingerprint: "ff",
-                profile_id: "a",
-                cert: "C",
-                key: "K",
-                tls_crypt_v2_key: "T",
-                not_after: 50,
-            },
-        )
-        .unwrap();
-        assert!(cert_active_keys(&conn, "a").unwrap().is_some());
-        cert_retire(&conn, "01", "superseded", 10).unwrap();
-        assert!(cert_active_keys(&conn, "a").unwrap().is_none());
+        let a = add_profile(&conn, "alice");
+        let b = add_profile(&conn, "bob");
+        add_cert(&conn, a, "01");
+        add_cert(&conn, b, "02");
+        session_open(&conn, 1, 7, a, "01", None, 10).unwrap();
+        session_open(&conn, 1, 8, b, "02", None, 10).unwrap();
+        profile_delete(&conn, a).unwrap();
+        assert!(profile_by_id(&conn, a).unwrap().is_none());
+        assert!(cert_lookup(&conn, "01", "").unwrap().is_none());
+        assert!(cert_lookup(&conn, "02", "").unwrap().is_some());
+        let open = sessions_open(&conn, None, None).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].profile_id, b);
+    }
+
+    #[test]
+    fn crl_has_superseded_and_on_hold_certs() {
+        let conn = open_in_memory().unwrap();
+        let a = add_profile(&conn, "alice");
+        let b = add_profile(&conn, "bob");
+        add_cert(&conn, a, "01");
+        add_cert(&conn, a, "02");
+        add_cert(&conn, b, "03");
+        assert!(cert_active_keys(&conn, a).unwrap().is_some());
+        cert_supersede(&conn, "01", 10).unwrap();
+        assert_eq!(
+            certs_for_crl(&conn, 20).unwrap(),
+            vec![CrlCert {
+                serial: "01".into(),
+                revoked_at: 10,
+                on_hold: false
+            }]
+        );
+        profile_set_status(&conn, b, INACTIVE, 15).unwrap();
+        assert_eq!(
+            profile_by_id(&conn, b).unwrap().unwrap().deactivated_at,
+            Some(15)
+        );
+        let crl = certs_for_crl(&conn, 20).unwrap();
+        assert_eq!(crl.len(), 2);
+        assert_eq!(
+            crl[1],
+            CrlCert {
+                serial: "03".into(),
+                revoked_at: 15,
+                on_hold: true
+            }
+        );
+        profile_set_status(&conn, b, ACTIVE, 30).unwrap();
+        assert_eq!(
+            profile_by_id(&conn, b).unwrap().unwrap().deactivated_at,
+            None
+        );
         assert_eq!(certs_for_crl(&conn, 20).unwrap().len(), 1);
         // Expired certificates leave the CRL.
         assert!(certs_for_crl(&conn, 60).unwrap().is_empty());
     }
 
     #[test]
+    fn superseded_cert_loses_keys() {
+        let conn = open_in_memory().unwrap();
+        let a = add_profile(&conn, "alice");
+        add_cert(&conn, a, "01");
+        cert_supersede(&conn, "01", 10).unwrap();
+        assert!(cert_active_keys(&conn, a).unwrap().is_none());
+        assert!(certs_active(&conn, a).unwrap().is_empty());
+    }
+
+    #[test]
     fn session_lifecycle() {
         let conn = open_in_memory().unwrap();
-        profile_insert(&conn, &profile("a", "alice")).unwrap();
-        session_open(&conn, 1, 7, "a", "01", Some("198.51.100.1:5000"), 10).unwrap();
+        let a = add_profile(&conn, "alice");
+        session_open(&conn, 1, 7, a, "01", Some("198.51.100.1:5000"), 10).unwrap();
         session_established(&conn, 1, 7, Some("10.13.20.2"), None).unwrap();
         session_bytes(&conn, 1, 7, 100, 200).unwrap();
-        let open = sessions_open(&conn, Some("a"), None).unwrap();
+        let open = sessions_open(&conn, Some(a), None).unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].vpn_ip.as_deref(), Some("10.13.20.2"));
         assert_eq!(open[0].profile_name, "alice");
+        assert_eq!(sessions_open_count(&conn).unwrap().get(&a), Some(&1));
         // A disconnect for an unknown CID (a denied client) does nothing.
         assert!(!session_close(&conn, 1, 8, 20, None).unwrap());
         assert!(session_close(&conn, 1, 7, 20, Some((300, 400))).unwrap());
         assert!(sessions_open(&conn, None, None).unwrap().is_empty());
+        assert!(sessions_open_count(&conn).unwrap().is_empty());
         assert_eq!(
             session_by_id(&conn, open[0].id).unwrap().unwrap().bytes_in,
             300

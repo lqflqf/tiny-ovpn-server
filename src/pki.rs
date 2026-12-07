@@ -12,12 +12,12 @@ use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 use zeroize::Zeroizing;
 
-/// CA certificate lifetime.
-pub const CA_DAYS: i64 = 3650;
+/// CA certificate lifetime (20 years).
+pub const CA_DAYS: i64 = 7300;
 /// Server certificate lifetime.
 pub const SERVER_CERT_DAYS: i64 = 1825;
-/// Default client certificate lifetime.
-pub const CLIENT_CERT_DAYS: i64 = 365;
+/// Default client certificate lifetime (10 years).
+pub const CLIENT_CERT_DAYS: i64 = 3650;
 /// CRL lifetime. The daemon signs a new CRL each day.
 pub const CRL_DAYS: i64 = 180;
 /// Make a new server certificate this many days before the old one expires.
@@ -175,8 +175,9 @@ pub struct CrlEntry {
     pub serial: String,
     /// Revocation time (Unix seconds).
     pub revoked_at: i64,
-    /// True if the certificate was replaced by `renew`.
-    pub superseded: bool,
+    /// True for a certificate of an inactive profile (reason `certificateHold`).
+    /// False for a certificate that `renew` replaced (reason `superseded`).
+    pub on_hold: bool,
 }
 
 /// Sign a CRL with the CA.
@@ -195,7 +196,11 @@ pub fn build_crl(
         revoked.push(RevokedCertParams {
             serial_number: SerialNumber::from(serial),
             revocation_time: OffsetDateTime::from_unix_timestamp(e.revoked_at)?,
-            reason_code: e.superseded.then_some(RevocationReason::Superseded),
+            reason_code: Some(if e.on_hold {
+                RevocationReason::CertificateHold
+            } else {
+                RevocationReason::Superseded
+            }),
             invalidity_date: None,
         });
     }
@@ -358,7 +363,7 @@ mod tests {
             &[CrlEntry {
                 serial: cli.serial.clone(),
                 revoked_at: 1_700_000_000,
-                superseded: true,
+                on_hold: true,
             }],
         )
         .unwrap();
@@ -366,11 +371,14 @@ mod tests {
         let (_, crl) =
             x509_parser::revocation_list::CertificateRevocationList::from_der(der.contents())
                 .unwrap();
-        let serials: Vec<String> = crl
-            .iter_revoked_certificates()
-            .map(|r| normalize_hex(&hex::encode(r.raw_serial())))
-            .collect();
-        assert_eq!(serials, vec![cli.serial]);
+        let revoked: Vec<_> = crl.iter_revoked_certificates().collect();
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(
+            normalize_hex(&hex::encode(revoked[0].raw_serial())),
+            cli.serial
+        );
+        let reason = revoked[0].reason_code().unwrap().1;
+        assert_eq!(reason, x509_parser::x509::ReasonCode::CertificateHold);
         assert_eq!(crl.crl_number().unwrap().to_string(), "7");
     }
 }

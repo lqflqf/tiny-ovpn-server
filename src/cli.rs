@@ -1,22 +1,29 @@
-//! CLI commands for the settings (`tovpn config`) and the server operation
-//! (`tovpn server`).
+//! CLI commands for the settings (`tovpn config`), the server operation
+//! (`tovpn server`), the profiles (`tovpn profile`) and the sessions
+//! (`tovpn session`).
 //!
 //! The `config` commands read and write the `settings` table directly. After a
 //! change, they tell the daemon through the control socket. If the daemon does
 //! not run, the value stays in the DB and applies at the next start.
+//!
+//! `profile list`, `profile show` and `profile export` read the DB directly.
+//! All other profile and session commands send a request to the daemon.
 //!
 //! Only the daemon makes the DB, so the CLI does not make a new DB.
 
 use std::io;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::control::{self, Request};
-use crate::db;
+use crate::db::{self, Profile, Session};
 use crate::paths::Paths;
+use crate::profiles;
+use crate::render::{self, ClientConf};
 use crate::settings::{self, SettingDef};
 
 /// Maximum time to wait for an answer from the daemon.
@@ -279,6 +286,313 @@ pub fn format_status(data: Option<&Value>) -> Result<Status> {
     Ok(Status { text, healthy })
 }
 
+/// Send a request that needs the daemon. Return the response data.
+async fn daemon_request(paths: &Paths, req: &Request) -> Result<Value> {
+    match send(paths, req).await? {
+        Reply::Done(v) => Ok(v),
+        Reply::DaemonDown => Err(anyhow!("the daemon does not run. Start the server first")),
+    }
+}
+
+/// Parse `--expires`: a number of days, with an optional `d` suffix (`365d`).
+pub fn parse_days(value: &str) -> Result<i64, String> {
+    let digits = value.strip_suffix('d').unwrap_or(value);
+    let days: i64 = digits
+        .parse()
+        .map_err(|_| format!("'{value}' is not a number of days, for example 365d"))?;
+    if !(1..=profiles::MAX_DAYS).contains(&days) {
+        return Err(format!(
+            "the lifetime must be from 1 to {} days",
+            profiles::MAX_DAYS
+        ));
+    }
+    Ok(days)
+}
+
+fn plural(n: u64, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
+/// Make a table. All columns except the last are padded.
+fn table(rows: &[Vec<String>]) -> String {
+    let cols = rows.first().map_or(0, Vec::len);
+    let mut width = vec![0usize; cols];
+    for row in rows {
+        for (w, cell) in width.iter_mut().zip(row) {
+            *w = (*w).max(cell.chars().count());
+        }
+    }
+    let mut out = String::new();
+    for row in rows {
+        let mut line = String::new();
+        for (i, cell) in row.iter().enumerate() {
+            if i + 1 == row.len() {
+                line.push_str(cell);
+            } else {
+                line.push_str(&format!("{cell:w$}  ", w = width[i]));
+            }
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn expiry(p: &Profile, now: i64) -> String {
+    let date = crate::format_date(p.expires_at);
+    if p.expires_at <= now {
+        format!("{date} (expired)")
+    } else {
+        date
+    }
+}
+
+/// Add a profile through the daemon. Return the output text.
+pub async fn profile_add(
+    paths: &Paths,
+    name: &str,
+    expires_days: Option<i64>,
+    cipher: Option<&str>,
+    note: Option<&str>,
+) -> Result<String> {
+    let data = daemon_request(
+        paths,
+        &Request::ProfileAdd {
+            name: name.to_string(),
+            expires_days,
+            cipher: cipher.map(str::to_string),
+            note: note.map(str::to_string),
+        },
+    )
+    .await?;
+    let p: Profile = serde_json::from_value(data).context("invalid response from the daemon")?;
+    Ok(format!(
+        "Profile {id} ({name}) added. Data cipher: {cipher}. It expires on {date}.\n\
+         Export it with: tovpn profile export {id} -o {name}.ovpn\n",
+        id = p.id,
+        name = p.name,
+        cipher = p.data_cipher,
+        date = crate::format_date(p.expires_at),
+    ))
+}
+
+/// Output of `profile list`.
+pub fn profile_list(conn: &Connection, now: i64) -> Result<String> {
+    let profiles = db::profile_list(conn)?;
+    if profiles.is_empty() {
+        return Ok("No profiles. Add one with: tovpn profile add <name>\n".into());
+    }
+    let counts = db::sessions_open_count(conn)?;
+    let mut rows = vec![
+        [
+            "ID", "NAME", "STATUS", "EXPIRES", "CIPHER", "SESSIONS", "NOTE",
+        ]
+        .map(String::from)
+        .to_vec(),
+    ];
+    for p in &profiles {
+        rows.push(vec![
+            p.id.to_string(),
+            p.name.clone(),
+            p.status.clone(),
+            expiry(p, now),
+            p.data_cipher.clone(),
+            counts.get(&p.id).copied().unwrap_or(0).to_string(),
+            p.note.clone().unwrap_or_else(|| "-".into()),
+        ]);
+    }
+    Ok(table(&rows))
+}
+
+/// Output of `profile show`.
+pub fn profile_show(conn: &Connection, id: i64, now: i64) -> Result<String> {
+    let p = profiles::get(conn, id)?;
+    let sessions = db::sessions_open_count(conn)?
+        .get(&p.id)
+        .copied()
+        .unwrap_or(0);
+    let mut lines = vec![
+        ("id", p.id.to_string()),
+        ("name", p.name.clone()),
+        ("status", p.status.clone()),
+    ];
+    if let Some(at) = p.deactivated_at {
+        lines.push(("deactivated", crate::format_date(at)));
+    }
+    lines.extend([
+        ("created", crate::format_date(p.created_at)),
+        ("expires", expiry(&p, now)),
+        ("cipher", p.data_cipher.clone()),
+        ("sessions", sessions.to_string()),
+        ("note", p.note.clone().unwrap_or_else(|| "-".into())),
+    ]);
+    let width = lines.iter().map(|(l, _)| l.len()).max().unwrap_or(0) + 1;
+    Ok(lines
+        .iter()
+        .map(|(label, value)| format!("{:width$} {value}\n", format!("{label}:")))
+        .collect())
+}
+
+/// Make the `.ovpn` file of a profile. Return the profile and the file contents.
+pub fn profile_export(conn: &Connection, id: i64) -> Result<(Profile, Zeroizing<String>)> {
+    let p = profiles::get(conn, id)?;
+    let host = db::get_setting(conn, settings::PUBLIC_HOST)?;
+    if host.is_empty() {
+        bail!(
+            "{} is not set. Set it with: tovpn config set {} HOST",
+            settings::PUBLIC_HOST,
+            settings::PUBLIC_HOST
+        );
+    }
+    let port = |key: &str| -> Result<u16> {
+        db::get_setting(conn, key)?
+            .parse()
+            .with_context(|| format!("invalid value of {key}"))
+    };
+    let udp_port = port(settings::UDP_PORT)?;
+    let tcp_port = port(settings::TCP_PORT)?;
+    let keys = db::cert_active_keys(conn, id)?
+        .with_context(|| format!("profile {id} has no active certificate"))?;
+    let pki = db::pki_get(conn)?.context("the PKI is not initialized")?;
+    let conf = render::client_conf(&ClientConf {
+        profile_id: p.id,
+        profile_name: &p.name,
+        host: &host,
+        udp_port,
+        tcp_port,
+        data_cipher: &p.data_cipher,
+        ca_cert: &pki.ca_cert,
+        cert: &keys.cert.cert,
+        key: &keys.key,
+        tls_crypt_v2_key: &keys.tls_crypt_v2_key,
+    });
+    Ok((p, conf))
+}
+
+/// A profile change through the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileChange {
+    Renew,
+    Deactivate,
+    Activate,
+    Delete,
+}
+
+/// Run `renew`, `deactivate`, `activate` or `delete`. Return the output text.
+pub async fn profile_change(paths: &Paths, change: ProfileChange, id: i64) -> Result<String> {
+    let req = match change {
+        ProfileChange::Renew => Request::ProfileRenew { id },
+        ProfileChange::Deactivate => Request::ProfileDeactivate { id },
+        ProfileChange::Activate => Request::ProfileActivate { id },
+        ProfileChange::Delete => Request::ProfileDelete { id },
+    };
+    format_change(change, &daemon_request(paths, &req).await?)
+}
+
+fn format_change(change: ProfileChange, data: &Value) -> Result<String> {
+    let p: Profile = serde_json::from_value(
+        data.get("profile")
+            .cloned()
+            .context("field 'profile' is missing")?,
+    )
+    .context("invalid response from the daemon")?;
+    let n = data
+        .get("disconnected")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let who = format!("Profile {} ({})", p.id, p.name);
+    let disconnected = format!("{} disconnected.", plural(n, "session"));
+    Ok(match change {
+        ProfileChange::Renew => format!(
+            "{who} renewed. It expires on {}. {disconnected}\n\
+             Export the profile again and import it on all devices: the old file cannot connect now.\n",
+            crate::format_date(p.expires_at)
+        ),
+        ProfileChange::Deactivate => format!(
+            "{who} deactivated. {disconnected}\n\
+             The profile cannot connect until you run: tovpn profile activate {}\n",
+            p.id
+        ),
+        ProfileChange::Activate => {
+            format!("{who} activated. The same .ovpn file can connect again.\n")
+        }
+        ProfileChange::Delete => format!("{who} deleted.\n"),
+    })
+}
+
+/// Output of `session list`.
+pub async fn session_list(paths: &Paths, profile: Option<i64>) -> Result<String> {
+    let data = daemon_request(paths, &Request::SessionList { profile }).await?;
+    let sessions: Vec<Session> =
+        serde_json::from_value(data).context("invalid response from the daemon")?;
+    Ok(format_sessions(&sessions))
+}
+
+fn format_sessions(sessions: &[Session]) -> String {
+    if sessions.is_empty() {
+        return "No active sessions.\n".into();
+    }
+    let mut rows = vec![
+        [
+            "ID",
+            "PROFILE",
+            "NAME",
+            "REAL ADDRESS",
+            "VPN IP",
+            "IN",
+            "OUT",
+            "CONNECTED",
+        ]
+        .map(String::from)
+        .to_vec(),
+    ];
+    let dash = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
+    for s in sessions {
+        rows.push(vec![
+            s.id.to_string(),
+            s.profile_id.to_string(),
+            s.profile_name.clone(),
+            dash(&s.real_addr),
+            dash(&s.vpn_ip),
+            format_bytes(s.bytes_in),
+            format_bytes(s.bytes_out),
+            format_time(s.connected_at),
+        ]);
+    }
+    table(&rows)
+}
+
+/// Format a byte count with a binary unit (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
+fn format_bytes(n: i64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut unit = UNITS[0];
+    for u in &UNITS[1..] {
+        if v < 1024.0 {
+            break;
+        }
+        v /= 1024.0;
+        unit = u;
+    }
+    format!("{v:.1} {unit}")
+}
+
+/// Kick a session through the daemon. Return the output text.
+pub async fn session_kill(paths: &Paths, id: i64) -> Result<String> {
+    daemon_request(paths, &Request::SessionKill { id }).await?;
+    Ok(format!(
+        "Session {id} is disconnected. The client connects again in a few seconds.\n\
+         To stop a profile, use: tovpn profile deactivate <id>\n"
+    ))
+}
+
 /// Format a Unix time as `YYYY-MM-DD HH:MM UTC`.
 fn format_time(ts: i64) -> String {
     match time::OffsetDateTime::from_unix_timestamp(ts) {
@@ -460,6 +774,194 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("s6-svc -h failed"));
         server_restart(&paths).await.unwrap();
+    }
+
+    /// A DB with a PKI and two profiles: 1 (`alice`, active) and 2 (`bob`, inactive).
+    fn profile_db() -> Connection {
+        use crate::profiles::tests::{add_req, test_keys};
+        let c = conn();
+        let keys = test_keys();
+        let srv = crate::pki::issue_server(&keys.ca_cert, &keys.ca_key).unwrap();
+        db::pki_insert(
+            &c,
+            &db::PkiRow {
+                ca_cert: keys.ca_cert.clone(),
+                ca_key: keys.ca_key.clone(),
+                server_cert: srv.cert_pem,
+                server_key: srv.key_pem,
+                server_not_after: srv.not_after,
+                tls_crypt_v2_server_key: Zeroizing::new("S".into()),
+                crl_number: 0,
+            },
+        )
+        .unwrap();
+        let req = profiles::AddRequest {
+            note: Some("Alice, sales".into()),
+            ..add_req("alice")
+        };
+        profiles::add_with_key(&c, &keys, &req, "TC2 KEY").unwrap();
+        profiles::add_with_key(&c, &keys, &add_req("bob"), "T").unwrap();
+        profiles::deactivate(&c, 2).unwrap();
+        db::session_open(&c, 1, 5, 1, "01", None, 0).unwrap();
+        c
+    }
+
+    #[test]
+    fn expires_argument() {
+        assert_eq!(parse_days("365d").unwrap(), 365);
+        assert_eq!(parse_days("30").unwrap(), 30);
+        assert_eq!(parse_days("3650d").unwrap(), 3650);
+        assert!(parse_days("0d").unwrap_err().contains("1 to 3650"));
+        assert!(parse_days("3651d").unwrap_err().contains("1 to 3650"));
+        assert!(parse_days("1y").unwrap_err().contains("number of days"));
+        assert!(parse_days("-5d").is_err());
+    }
+
+    #[test]
+    fn profile_list_and_show() {
+        let c = profile_db();
+        let now = crate::now();
+        let text = profile_list(&c, now).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(
+            lines[0].starts_with("ID  NAME   STATUS    EXPIRES"),
+            "{text}"
+        );
+        assert!(lines[1].starts_with("1   alice  active"), "{text}");
+        assert!(
+            lines[1].contains("AES-128-GCM  1         Alice, sales"),
+            "{text}"
+        );
+        assert!(lines[2].starts_with("2   bob    inactive"), "{text}");
+        assert!(lines[2].ends_with("0         -"), "{text}");
+
+        let show = profile_show(&c, 2, now).unwrap();
+        assert!(show.contains("status:      inactive\n"), "{show}");
+        assert!(show.contains("deactivated: "), "{show}");
+        let show = profile_show(&c, 1, now).unwrap();
+        assert!(show.contains("sessions: 1\n"), "{show}");
+        assert!(!show.contains("deactivated"), "{show}");
+        let later = crate::now() + 4000 * 86_400;
+        assert!(profile_show(&c, 1, later).unwrap().contains("(expired)"));
+        assert_eq!(
+            profile_show(&c, 9, now).unwrap_err().to_string(),
+            "no profile 9"
+        );
+        // No command output except export has a private key.
+        for out in [
+            profile_list(&c, now).unwrap(),
+            profile_show(&c, 1, now).unwrap(),
+        ] {
+            assert!(!out.contains("PRIVATE KEY") && !out.contains("TC2 KEY"));
+        }
+
+        let empty = conn();
+        assert!(
+            profile_list(&empty, now)
+                .unwrap()
+                .starts_with("No profiles.")
+        );
+    }
+
+    #[test]
+    fn export() {
+        let c = profile_db();
+        let err = profile_export(&c, 1).unwrap_err().to_string();
+        assert!(err.contains("server.public_host is not set"), "{err}");
+        config_set(&c, settings::PUBLIC_HOST, "vpn.example.com").unwrap();
+        config_set(&c, settings::UDP_PORT, "51820").unwrap();
+        let (p, conf) = profile_export(&c, 1).unwrap();
+        assert_eq!(p.name, "alice");
+        assert!(conf.contains("remote vpn.example.com 51820 udp4\n"));
+        assert!(conf.contains("remote vpn.example.com 443 tcp4-client\n"));
+        assert!(conf.contains("data-ciphers AES-128-GCM\n"));
+        assert!(conf.contains("<tls-crypt-v2>\nTC2 KEY\n</tls-crypt-v2>"));
+        assert!(conf.contains("PRIVATE KEY-----\n</key>"));
+        let ca = db::pki_get(&c).unwrap().unwrap().ca_cert;
+        assert!(conf.contains(ca.trim()));
+        // An inactive profile can be exported.
+        assert_eq!(profile_export(&c, 2).unwrap().0.status, "inactive");
+        assert_eq!(
+            profile_export(&c, 9).unwrap_err().to_string(),
+            "no profile 9"
+        );
+    }
+
+    #[test]
+    fn change_output() {
+        let p = json!({
+            "id": 7, "name": "alice", "status": "active", "data_cipher": "AES-128-GCM",
+            "created_at": 0, "expires_at": 2_082_758_400, "deactivated_at": null, "note": null,
+        });
+        let data = json!({"profile": p, "disconnected": 2});
+        let text = format_change(ProfileChange::Renew, &data).unwrap();
+        assert!(
+            text.starts_with(
+                "Profile 7 (alice) renewed. It expires on 2036-01-01. 2 sessions disconnected."
+            ),
+            "{text}"
+        );
+        let data = json!({"profile": p, "disconnected": 1});
+        let text = format_change(ProfileChange::Deactivate, &data).unwrap();
+        assert!(
+            text.contains("deactivated. 1 session disconnected."),
+            "{text}"
+        );
+        assert!(text.contains("tovpn profile activate 7"), "{text}");
+        let text = format_change(ProfileChange::Delete, &data).unwrap();
+        assert_eq!(text, "Profile 7 (alice) deleted.\n");
+        assert!(format_change(ProfileChange::Activate, &json!({})).is_err());
+    }
+
+    #[test]
+    fn session_output() {
+        assert_eq!(format_sessions(&[]), "No active sessions.\n");
+        let s = Session {
+            id: 42,
+            run_id: 1,
+            mgmt_cid: 3,
+            profile_id: 7,
+            profile_name: "alice".into(),
+            cert_serial: "01".into(),
+            real_addr: Some("203.0.113.7:51820".into()),
+            vpn_ip: None,
+            bytes_in: 1536,
+            bytes_out: 5 * 1024 * 1024 * 1024,
+            connected_at: 1_798_761_600,
+            disconnected_at: None,
+        };
+        let text = format_sessions(&[s]);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[0].starts_with("ID  PROFILE  NAME   REAL ADDRESS"),
+            "{text}"
+        );
+        assert_eq!(
+            lines[1],
+            "42  7        alice  203.0.113.7:51820  -       1.5 KiB  5.0 GiB  2027-01-01 00:00 UTC"
+        );
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MiB");
+    }
+
+    #[tokio::test]
+    async fn profile_commands_need_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        for err in [
+            profile_add(&paths, "alice", None, None, None)
+                .await
+                .unwrap_err(),
+            profile_change(&paths, ProfileChange::Deactivate, 1)
+                .await
+                .unwrap_err(),
+            session_list(&paths, None).await.unwrap_err(),
+            session_kill(&paths, 1).await.unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("the daemon does not run"), "{err}");
+        }
     }
 
     fn status_data(openvpn: &str, healthy: bool) -> Value {
