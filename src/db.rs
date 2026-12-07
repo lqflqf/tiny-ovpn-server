@@ -1,4 +1,4 @@
-//! SQLite database: schema, migrations and queries.
+//! SQLite database: schema and queries.
 //!
 //! The DB contains all private keys in plain text. The DB file is a secret and
 //! is protected with file permissions only.
@@ -11,8 +11,11 @@ use zeroize::Zeroizing;
 
 use crate::settings::{self, SettingDef};
 
-/// Migrations. Index `i` moves the schema from version `i` to version `i + 1`.
-const MIGRATIONS: &[&str] = &[r#"
+/// The value of `user_version` after the schema is written. Version 0 is an empty DB.
+const SCHEMA_VERSION: usize = 1;
+
+/// The DB schema. The tables do not change, so there are no migrations.
+const SCHEMA: &str = r#"
 CREATE TABLE settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -72,9 +75,9 @@ CREATE TABLE state (
     key TEXT PRIMARY KEY,
     value INTEGER NOT NULL
 );
-"#];
+"#;
 
-/// Open the DB, create the data directory, apply the migrations and seed the settings.
+/// Open the DB, create the data directory, write the schema and seed the settings.
 ///
 /// If the DB is new, set `server.public_host` to the public IPv4 address from
 /// ifconfig.me. This can take some seconds and blocks the thread.
@@ -111,7 +114,7 @@ pub fn open_with(path: &Path, detect: impl FnOnce() -> Option<String>) -> Result
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    migrate(&conn, detect)?;
+    init(&conn, detect)?;
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.as_os_str().to_owned();
         p.push(suffix);
@@ -120,7 +123,7 @@ pub fn open_with(path: &Path, detect: impl FnOnce() -> Option<String>) -> Result
     Ok(conn)
 }
 
-/// Open a DB that the daemon made. Do not create, migrate or seed it.
+/// Open a DB that the daemon made. Do not create or seed it.
 /// The CLI uses this.
 pub fn open_existing(path: &Path) -> Result<Connection> {
     let not_ready = || {
@@ -136,13 +139,8 @@ pub fn open_existing(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     match schema_version(&conn)? {
         0 => Err(not_ready()),
-        v if v < MIGRATIONS.len() => {
-            bail!("the DB schema version {v} is old. Start the server to update it")
-        }
-        v if v > MIGRATIONS.len() => {
-            bail!("the DB schema version {v} is newer than this program supports")
-        }
-        _ => Ok(conn),
+        SCHEMA_VERSION => Ok(conn),
+        v => bail!("the DB schema version {v} is not supported"),
     }
 }
 
@@ -150,7 +148,7 @@ pub fn open_existing(path: &Path) -> Result<Connection> {
 pub fn open_in_memory() -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    migrate(&conn, || None)?;
+    init(&conn, || None)?;
     Ok(conn)
 }
 
@@ -159,22 +157,24 @@ fn schema_version(conn: &Connection) -> Result<usize> {
     usize::try_from(version).context("invalid user_version")
 }
 
-/// Apply the migrations and seed the settings in one transaction.
+/// Write the schema to a new DB and seed the settings in one transaction.
 ///
 /// For a new DB, call `detect` before the transaction, and store the public
 /// host in the same transaction. If the process stops before the commit, the
 /// DB stays at version 0 and the next start tries again.
-fn migrate(conn: &Connection, detect: impl FnOnce() -> Option<String>) -> Result<()> {
+fn init(conn: &Connection, detect: impl FnOnce() -> Option<String>) -> Result<()> {
     let version = schema_version(conn)?;
-    if version > MIGRATIONS.len() {
-        bail!("the DB schema version {version} is newer than this program supports");
-    }
-    let host = if version == 0 { detect() } else { None };
+    let is_new = match version {
+        0 => true,
+        SCHEMA_VERSION => false,
+        v => bail!("the DB schema version {v} is not supported"),
+    };
+    let host = if is_new { detect() } else { None };
     let tx = conn.unchecked_transaction()?;
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
-        tx.execute_batch(sql)
-            .with_context(|| format!("migration {} failed", i + 1))?;
-        tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+    if is_new {
+        tx.execute_batch(SCHEMA)
+            .context("cannot write the DB schema")?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION as i64)?;
     }
     seed_settings(&tx)?;
     if let Some(host) = host {
@@ -836,6 +836,20 @@ mod tests {
             get_setting(&conn, settings::PUBLIC_HOST).unwrap(),
             "203.0.113.7"
         );
+    }
+
+    #[test]
+    fn unknown_schema_version_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tovpn.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        drop(conn);
+
+        let err = open_with(&path, || None).unwrap_err().to_string();
+        assert!(err.contains("not supported"), "{err}");
+        let err = open_existing(&path).unwrap_err().to_string();
+        assert!(err.contains("not supported"), "{err}");
     }
 
     #[test]
