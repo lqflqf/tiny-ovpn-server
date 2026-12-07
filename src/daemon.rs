@@ -61,7 +61,13 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, bin: &str) 
     check_run_dir(&paths)?;
     fsutil::ensure_dir(&paths.crl_dir, 0o755).map_err(|e| fatal(format!("{e:#}")))?;
     fsutil::ensure_dir(&paths.dnsmasq_dir, 0o755).map_err(|e| fatal(format!("{e:#}")))?;
-    let conn = db::open(&paths.db()).map_err(|e| fatal(format!("cannot open the DB: {e:#}")))?;
+    // A new DB asks ifconfig.me for the public address, so do not block the runtime.
+    let db_path = paths.db();
+    let conn = tokio::task::spawn_blocking(move || db::open(&db_path))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r)
+        .map_err(|e| fatal(format!("cannot open the DB: {e:#}")))?;
     let level = db::get_setting(&conn, settings::LOG_LEVEL)?;
     if let Err(e) = log.set_level(&level) {
         warn!("{e:#}");
@@ -717,7 +723,6 @@ impl Daemon {
     async fn handle(&mut self, req: Request) -> Result<Response> {
         Ok(match req {
             Request::Status => Response::ok(self.status().await?),
-            Request::DcoStatus => Response::ok(&self.dco),
             Request::ServerRestart => {
                 self.disable_dco = false;
                 self.dco_failures = 0;

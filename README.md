@@ -4,9 +4,9 @@ A small OpenVPN Community server in a container. The `tovpn` program
 configures and supervises OpenVPN 2.7 and dnsmasq. You manage it with a CLI.
 There is no web page.
 
-> Status: the daemon (`tovpn serve`) and its core are done (#1).
-> The CLI commands for profiles (#2) and settings (#3), and the container
-> image (#4), are not done yet.
+> Status: the daemon (`tovpn serve`) and its core (#1), and the CLI commands
+> for settings and server operation (#3), are done. The CLI commands for
+> profiles (#2) and the container image (#4) are not done yet.
 
 ## What the daemon does
 
@@ -38,14 +38,65 @@ All other configuration is in the `settings` table of the database:
 
 | Key | Default | Use |
 |---|---|---|
-| `server.public_host` | *(empty)* | Public host name or IPv4 address. Exported profiles use it. |
+| `server.public_host` | public IPv4 address from ifconfig.me | Public host name or IPv4 address. Exported profiles use it. |
 | `server.udp_port` | `1194` | Public UDP port (compose port map). Exported profiles use it. |
 | `server.tcp_port` | `443` | Public TCP port (compose port map). Exported profiles use it. |
 | `dns.upstreams` | `1.1.1.1,1.0.0.1` | IPv4 addresses of the upstream DNS servers. |
 | `log.level` | `info` | Daemon log level: `error`, `warn`, `info`, `debug` or `trace`. |
 
-On the first start, the daemon makes the CA, the server certificate and the
-tls-crypt-v2 server key.
+On the first start, the daemon makes the database, the CA, the server
+certificate and the tls-crypt-v2 server key. It also gets the public IPv4
+address of the host from `https://ifconfig.me/ip` (through IPv4 only). It uses
+this address as the value and the default value of `server.public_host`. If the
+request fails, `server.public_host` stays empty and the log shows a warning.
+
+### Settings commands
+
+Run the commands in the container, for example
+`docker compose exec tiny-ovpn-server tovpn config list`.
+
+```sh
+tovpn config list                # key, value, default and description
+tovpn config get <key>
+tovpn config set <key> <value>
+tovpn config reset <key>         # set the default value again
+```
+
+Check `server.public_host` after the first start. To use a host name, or if
+the daemon did not find the address, set it:
+
+```sh
+tovpn config set server.public_host vpn.example.com
+```
+
+- `config set` checks the value. If the value is not valid, the command stops
+  and shows the permitted values. An unknown key is an error.
+- `dns.upstreams` is a comma-separated list of 1 to 8 IPv4 addresses.
+- No setting needs a server restart. A change to `dns.upstreams` or
+  `log.level` applies at once. VPN sessions stay connected.
+- A change to `server.public_host`, `server.udp_port` or `server.tcp_port`
+  applies to the next profile export. Export the profiles again.
+- The container always listens on `1194/udp` and `1194/tcp`.
+  `server.udp_port` and `server.tcp_port` are only the public ports. If you
+  change one of them, also change the port map in `docker-compose.yml`, for
+  example `"51820:1194/udp"`.
+- If the daemon does not run, the value is saved and applies at the next start.
+- The CLI does not make the database. Start the server first.
+
+## Server operation
+
+```sh
+tovpn server status
+tovpn server restart
+```
+
+- `server status` shows the daemon state, the OpenVPN state, the DCO state and
+  its reason, the dnsmasq state, the number of sessions and the expiry dates of
+  the server and CA certificates. The exit code is 0 only if the server is
+  healthy: OpenVPN and dnsmasq run. The Docker `HEALTHCHECK` uses this exit code.
+- `server restart` restarts OpenVPN. All sessions are disconnected. Use it to
+  try DCO again after a fallback to userspace mode, for example after you
+  installed the `ovpn` module on the host.
 
 ## Security of the database
 
@@ -69,7 +120,8 @@ DCO needs the `ovpn` kernel module on the host:
 - Do not drop the `SETPCAP` capability from the container. OpenVPN needs it to
   keep `NET_ADMIN` after it changes to the user `nobody`.
 
-Without the module, the server works in userspace mode.
+Without the module, the server works in userspace mode. `tovpn server status`
+shows the DCO state and the reason.
 
 ## Supported clients
 

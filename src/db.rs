@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use zeroize::Zeroizing;
 
 use crate::settings::{self, SettingDef};
@@ -76,8 +76,32 @@ CREATE TABLE state (
 
 /// Open the DB, create the data directory, apply the migrations and seed the settings.
 ///
+/// If the DB is new, set `server.public_host` to the public IPv4 address from
+/// ifconfig.me. This can take some seconds and blocks the thread.
+///
 /// The caller must set the umask to 077 before it calls this function.
 pub fn open(path: &Path) -> Result<Connection> {
+    open_with(path, detect_public_host)
+}
+
+fn detect_public_host() -> Option<String> {
+    match crate::publicip::detect() {
+        Ok(ip) => {
+            tracing::info!(%ip, "public IPv4 address found");
+            Some(ip.to_string())
+        }
+        Err(e) => {
+            tracing::warn!(
+                "cannot find the public IPv4 address: {e:#}. \
+                 Set it with `tovpn config set server.public_host HOST`"
+            );
+            None
+        }
+    }
+}
+
+/// Like [`open`], but `detect` gives the public host for a new DB.
+pub fn open_with(path: &Path, detect: impl FnOnce() -> Option<String>) -> Result<Connection> {
     if let Some(dir) = path.parent() {
         crate::fsutil::ensure_dir(dir, 0o700)?;
     }
@@ -87,7 +111,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    migrate(&conn)?;
+    migrate(&conn, detect)?;
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.as_os_str().to_owned();
         p.push(suffix);
@@ -96,28 +120,68 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+/// Open a DB that the daemon made. Do not create, migrate or seed it.
+/// The CLI uses this.
+pub fn open_existing(path: &Path) -> Result<Connection> {
+    let not_ready = || {
+        anyhow::anyhow!(
+            "the database {} is not ready. Start the server first: the daemon makes it",
+            path.display()
+        )
+    };
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags).map_err(|_| not_ready())?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    match schema_version(&conn)? {
+        0 => Err(not_ready()),
+        v if v < MIGRATIONS.len() => {
+            bail!("the DB schema version {v} is old. Start the server to update it")
+        }
+        v if v > MIGRATIONS.len() => {
+            bail!("the DB schema version {v} is newer than this program supports")
+        }
+        _ => Ok(conn),
+    }
+}
+
 /// Open an in-memory DB with the full schema. Tests use this.
 pub fn open_in_memory() -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    migrate(&conn)?;
+    migrate(&conn, || None)?;
     Ok(conn)
 }
 
-fn migrate(conn: &Connection) -> Result<()> {
+fn schema_version(conn: &Connection) -> Result<usize> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    let version = usize::try_from(version).context("invalid user_version")?;
+    usize::try_from(version).context("invalid user_version")
+}
+
+/// Apply the migrations and seed the settings in one transaction.
+///
+/// For a new DB, call `detect` before the transaction, and store the public
+/// host in the same transaction. If the process stops before the commit, the
+/// DB stays at version 0 and the next start tries again.
+fn migrate(conn: &Connection, detect: impl FnOnce() -> Option<String>) -> Result<()> {
+    let version = schema_version(conn)?;
     if version > MIGRATIONS.len() {
         bail!("the DB schema version {version} is newer than this program supports");
     }
+    let host = if version == 0 { detect() } else { None };
+    let tx = conn.unchecked_transaction()?;
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
-        let tx = conn.unchecked_transaction()?;
         tx.execute_batch(sql)
             .with_context(|| format!("migration {} failed", i + 1))?;
         tx.pragma_update(None, "user_version", (i + 1) as i64)?;
-        tx.commit()?;
     }
-    seed_settings(conn)
+    seed_settings(&tx)?;
+    if let Some(host) = host {
+        init_public_host(&tx, &host)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn seed_settings(conn: &Connection) -> Result<()> {
@@ -126,13 +190,17 @@ fn seed_settings(conn: &Connection) -> Result<()> {
         conn.execute(
             "INSERT INTO settings (key, value, default_value, value_type, description, updated_at)
              VALUES (?1, ?2, ?2, ?3, ?4, ?5)
-             ON CONFLICT (key) DO UPDATE SET default_value = ?2, value_type = ?3, description = ?4",
+             ON CONFLICT (key) DO UPDATE SET
+                 default_value = CASE WHEN key = ?6 THEN default_value ELSE ?2 END,
+                 value_type = ?3, description = ?4",
             params![
                 def.key,
                 def.default,
                 def.value_type.as_str(),
                 def.description,
-                now
+                now,
+                // The default of the public host is the address found when the DB was made.
+                settings::PUBLIC_HOST,
             ],
         )?;
     }
@@ -176,10 +244,34 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<String> 
     Ok(value)
 }
 
+/// Get the default value of a setting from the DB. Return the registry
+/// default if the row is missing.
+pub fn default_setting(conn: &Connection, key: &str) -> Result<String> {
+    let def = settings::find(key).with_context(|| format!("unknown setting '{key}'"))?;
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT default_value FROM settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(value.unwrap_or_else(|| def.default.to_string()))
+}
+
 /// Set a setting back to its default value.
 pub fn reset_setting(conn: &Connection, key: &str) -> Result<String> {
-    let def = settings::find(key).with_context(|| format!("unknown setting '{key}'"))?;
-    set_setting(conn, key, def.default)
+    let default = default_setting(conn, key)?;
+    set_setting(conn, key, &default)
+}
+
+/// Set the value and the default value of `server.public_host`.
+fn init_public_host(conn: &Connection, host: &str) -> Result<()> {
+    let host = settings::validate(settings::PUBLIC_HOST, host)?;
+    conn.execute(
+        "UPDATE settings SET value = ?2, default_value = ?2, updated_at = ?3 WHERE key = ?1",
+        params![settings::PUBLIC_HOST, host, crate::now()],
+    )?;
+    Ok(())
 }
 
 /// All settings, in registry order.
@@ -189,7 +281,7 @@ pub fn list_settings(conn: &Connection) -> Result<Vec<SettingRow>> {
         out.push(SettingRow {
             key: def.key.to_string(),
             value: get_setting(conn, def.key)?,
-            default_value: def.default.to_string(),
+            default_value: default_setting(conn, def.key)?,
             description: def.description.to_string(),
         });
     }
@@ -697,6 +789,80 @@ mod tests {
             list_settings(&conn).unwrap().len(),
             settings::SETTINGS.len()
         );
+    }
+
+    #[test]
+    fn new_db_gets_the_public_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data").join("tovpn.db");
+        let conn = open_with(&path, || Some("203.0.113.7".into())).unwrap();
+        set_setting(&conn, settings::PUBLIC_HOST, "vpn.example.com").unwrap();
+        drop(conn);
+
+        // An existing DB does not ask again and keeps the found default.
+        let conn = open_with(&path, || panic!("detect called for an existing DB")).unwrap();
+        assert_eq!(
+            get_setting(&conn, settings::PUBLIC_HOST).unwrap(),
+            "vpn.example.com"
+        );
+        assert_eq!(
+            default_setting(&conn, settings::PUBLIC_HOST).unwrap(),
+            "203.0.113.7"
+        );
+        assert_eq!(
+            reset_setting(&conn, settings::PUBLIC_HOST).unwrap(),
+            "203.0.113.7"
+        );
+        let row = list_settings(&conn)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.key == settings::PUBLIC_HOST)
+            .unwrap();
+        assert_eq!(row.default_value, "203.0.113.7");
+    }
+
+    #[test]
+    fn public_host_is_found_before_the_schema_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tovpn.db");
+        let conn = open_with(&path, || {
+            // Another connection sees no schema yet, so a stop here leaves version 0.
+            let other = Connection::open(&path).unwrap();
+            assert_eq!(schema_version(&other).unwrap(), 0);
+            Some("203.0.113.7".into())
+        })
+        .unwrap();
+        assert_eq!(
+            get_setting(&conn, settings::PUBLIC_HOST).unwrap(),
+            "203.0.113.7"
+        );
+    }
+
+    #[test]
+    fn open_existing_does_not_make_the_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.db");
+        assert!(open_existing(&missing).is_err());
+        assert!(!missing.exists());
+
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        let err = open_existing(&empty).unwrap_err().to_string();
+        assert!(err.contains("not ready"), "{err}");
+        assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+
+        let made = dir.path().join("tovpn.db");
+        drop(open_with(&made, || None).unwrap());
+        let conn = open_existing(&made).unwrap();
+        assert_eq!(get_setting(&conn, settings::TCP_PORT).unwrap(), "443");
+    }
+
+    #[test]
+    fn new_db_without_public_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_with(&dir.path().join("tovpn.db"), || None).unwrap();
+        assert_eq!(get_setting(&conn, settings::PUBLIC_HOST).unwrap(), "");
+        assert_eq!(reset_setting(&conn, settings::PUBLIC_HOST).unwrap(), "");
     }
 
     #[test]
