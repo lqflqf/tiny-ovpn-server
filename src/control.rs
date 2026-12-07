@@ -22,7 +22,6 @@ const MAX_REQUEST: u64 = 64 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum Request {
     Status,
-    DcoStatus,
     ServerRestart,
     SettingChanged(String),
     ProfileAdd {
@@ -195,8 +194,8 @@ mod tests {
                 let _ = inc.reply.send(Response::ok(format!("{:?}", inc.request)));
             }
         });
-        let resp = request(&path, &Request::DcoStatus).await.unwrap();
+        let resp = request(&path, &Request::Status).await.unwrap();
         assert!(resp.ok);
-        assert_eq!(resp.data.unwrap(), "DcoStatus");
+        assert_eq!(resp.data.unwrap(), "Status");
     }
 }
