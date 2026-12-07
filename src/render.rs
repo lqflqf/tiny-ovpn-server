@@ -1,12 +1,14 @@
-//! Rendering of the files that the daemon writes: `server.conf`, the nftables
-//! ruleset and the dnsmasq `servers` file. All values are fixed.
+//! Rendering of the files that the daemon writes (`server.conf`, the nftables
+//! ruleset and the dnsmasq `servers` file), and of the exported client profile.
 
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
+use zeroize::Zeroizing;
+
 use crate::paths::Paths;
 use crate::{
-    DATA_CIPHERS, LISTEN_PORT, MAX_CLIENTS, TUN_CIDR, TUN_DEV, TUN_NETMASK, TUN_NETWORK,
+    DATA_CIPHERS, LISTEN_PORT, MAX_CLIENTS, SERVER_CN, TUN_CIDR, TUN_DEV, TUN_NETMASK, TUN_NETWORK,
     TUN_SERVER_IP,
 };
 
@@ -116,10 +118,111 @@ pub fn dnsmasq_servers(upstreams: &[Ipv4Addr]) -> String {
         .collect()
 }
 
+/// Values for a client profile (`.ovpn` file).
+pub struct ClientConf<'a> {
+    pub profile_id: i64,
+    pub profile_name: &'a str,
+    pub host: &'a str,
+    pub udp_port: u16,
+    pub tcp_port: u16,
+    pub data_cipher: &'a str,
+    pub ca_cert: &'a str,
+    pub cert: &'a str,
+    pub key: &'a str,
+    pub tls_crypt_v2_key: &'a str,
+}
+
+/// Render a client profile. The client tries UDP first, then TCP.
+///
+/// The inline keys come before the `<connection>` blocks. OpenVPN does not
+/// apply a `tls-crypt-v2` key that comes after them to these blocks, and
+/// writes a warning.
+///
+/// The result contains the private key of the client.
+pub fn client_conf(c: &ClientConf<'_>) -> Zeroizing<String> {
+    let mut s = Zeroizing::new(String::new());
+    let mut line = |l: &str| {
+        s.push_str(l);
+        s.push('\n');
+    };
+    line(&format!(
+        "# tiny-ovpn-server profile {} (ID {})",
+        c.profile_name, c.profile_id
+    ));
+    line("client");
+    line("dev tun");
+    line("nobind");
+    line("remote-cert-tls server");
+    line(&format!("verify-x509-name {SERVER_CN} name"));
+    line("tls-version-min 1.3");
+    line(&format!("data-ciphers {}", c.data_cipher));
+    for (tag, pem) in [
+        ("ca", c.ca_cert),
+        ("cert", c.cert),
+        ("key", c.key),
+        ("tls-crypt-v2", c.tls_crypt_v2_key),
+    ] {
+        line(&format!("<{tag}>"));
+        line(pem.trim());
+        line(&format!("</{tag}>"));
+    }
+    line("<connection>");
+    line(&format!("remote {} {} udp4", c.host, c.udp_port));
+    line("explicit-exit-notify");
+    line("server-poll-timeout 10");
+    line("</connection>");
+    line("<connection>");
+    line(&format!("remote {} {} tcp4-client", c.host, c.tcp_port));
+    line("</connection>");
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn client_conf_template() {
+        let conf = client_conf(&ClientConf {
+            profile_id: 7,
+            profile_name: "alice",
+            host: "vpn.example.com",
+            udp_port: 1194,
+            tcp_port: 443,
+            data_cipher: "AES-128-GCM",
+            ca_cert: "CA\n",
+            cert: "CERT",
+            key: "KEY\n",
+            tls_crypt_v2_key: "TC2",
+        });
+        assert_eq!(
+            conf.as_str(),
+            concat!(
+                "# tiny-ovpn-server profile alice (ID 7)\n",
+                "client\n",
+                "dev tun\n",
+                "nobind\n",
+                "remote-cert-tls server\n",
+                "verify-x509-name tiny-ovpn-server name\n",
+                "tls-version-min 1.3\n",
+                "data-ciphers AES-128-GCM\n",
+                "<ca>\nCA\n</ca>\n",
+                "<cert>\nCERT\n</cert>\n",
+                "<key>\nKEY\n</key>\n",
+                "<tls-crypt-v2>\nTC2\n</tls-crypt-v2>\n",
+                "<connection>\n",
+                "remote vpn.example.com 1194 udp4\n",
+                "explicit-exit-notify\n",
+                "server-poll-timeout 10\n",
+                "</connection>\n",
+                "<connection>\n",
+                "remote vpn.example.com 443 tcp4-client\n",
+                "</connection>\n",
+            )
+        );
+        assert!(!conf.contains("\ncipher "));
+    }
 
     #[test]
     fn server_conf_has_fixed_security_options() {

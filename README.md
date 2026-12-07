@@ -4,9 +4,9 @@ A small OpenVPN Community server in a container. The `tovpn` program
 configures and supervises OpenVPN 2.7 and dnsmasq. You manage it with a CLI.
 There is no web page.
 
-> Status: the daemon (`tovpn serve`) and its core (#1), and the CLI commands
-> for settings and server operation (#3), are done. The CLI commands for
-> profiles (#2) and the container image (#4) are not done yet.
+> Status: the daemon (`tovpn serve`) and its core (#1), the CLI commands for
+> settings and server operation (#3), and the CLI commands for profiles and
+> sessions (#2) are done. The container image (#4) is not done yet.
 
 ## What the daemon does
 
@@ -97,6 +97,131 @@ tovpn server restart
 - `server restart` restarts OpenVPN. All sessions are disconnected. Use it to
   try DCO again after a fallback to userspace mode, for example after you
   installed the `ovpn` module on the host.
+
+## Profiles
+
+A profile gives access to the VPN. Each profile has its own certificate and
+its own tls-crypt-v2 key. One profile can connect from many devices at the
+same time.
+
+```sh
+tovpn profile add <name> [--expires 3650d] [--cipher AES-128-GCM] [--note TEXT]
+tovpn profile list
+tovpn profile show <id>
+tovpn profile export <id> [-o [FILE]]
+tovpn profile renew <id>
+tovpn profile deactivate <id>
+tovpn profile activate <id>
+tovpn profile delete <id>
+```
+
+- Each profile has a number (ID). `add` shows it. All other commands use the
+  ID. An ID is never used again, also after `delete`.
+- The name is a label. It must have 1 to 64 characters `a-z`, `0-9`, `.`,
+  `_` or `-`, and start with `a-z` or `0-9`. Two profiles cannot have the same name.
+- `add`, `renew`, `deactivate`, `activate` and `delete` need the daemon,
+  because the daemon makes the keys, writes the CRL and disconnects the
+  sessions. `list`, `show` and `export` read the database. They also work
+  when the daemon does not run.
+- `list` and `show` never show keys. Only `export` writes a private key.
+
+### Example
+
+```console
+$ tovpn profile add alice --note "Alice, laptop and phone"
+Profile 1 (alice) added. Data cipher: AES-128-GCM. It expires on 2036-12-05.
+Export it with: tovpn profile export 1 -o alice.ovpn
+
+$ tovpn profile add bob --cipher CHACHA20-POLY1305 --expires 365d
+Profile 2 (bob) added. Data cipher: CHACHA20-POLY1305. It expires on 2027-12-07.
+Export it with: tovpn profile export 2 -o bob.ovpn
+
+$ tovpn profile list
+ID  NAME   STATUS  EXPIRES     CIPHER             SESSIONS  NOTE
+1   alice  active  2036-12-05  AES-128-GCM        2         Alice, laptop and phone
+2   bob    active  2027-12-07  CHACHA20-POLY1305  0         -
+```
+
+### Lifetime and data cipher
+
+- `--expires` sets the lifetime of the certificate: 1 to 3650 days, for
+  example `365d` or `365`. The default is 3650 days (10 years).
+- The CA is valid for 20 years from the first start. A client certificate
+  cannot expire after the CA. If it would, `add` and `renew` stop and show the
+  last permitted date.
+- `--cipher` sets the data cipher: `AES-128-GCM` (default), `AES-256-GCM` or
+  `CHACHA20-POLY1305`. Upper case and lower case are both permitted.
+  `CHACHA20-POLY1305` is faster on devices without AES hardware support.
+- The exported file contains only this cipher, so the session uses it. The
+  server accepts all three ciphers, so a user who edits the file can use
+  another one. To change the cipher of a profile, delete it and add a new one.
+
+### Export a profile
+
+```sh
+# From the host. Use -T, so that Docker does not change the line endings.
+docker compose exec -T tiny-ovpn-server tovpn profile export 1 > alice.ovpn
+
+# In the container: -o FILE writes the file with mode 0600.
+tovpn profile export 1 -o /data/alice.ovpn
+tovpn profile export 1 -o            # writes alice.ovpn in the current directory
+```
+
+- The file contains the private key of the profile. Send it to the user
+  through a safe channel. Do not commit `.ovpn` files.
+- Set `server.public_host` before you export. If it is empty, `export` stops
+  with an error.
+- The file uses the public host and the public ports from the settings. The
+  client tries UDP first (`server.udp_port`). If it gets no answer in 10 s, it
+  uses TCP (`server.tcp_port`). This helps in networks that block UDP.
+- Export the profiles again after you change `server.public_host`,
+  `server.udp_port` or `server.tcp_port`.
+
+### Import the file on a client
+
+- **OpenVPN 2.5 or later** (Linux, macOS, BSD):
+  `sudo openvpn --config alice.ovpn`. On Windows, put the file in
+  `C:\Users\<user>\OpenVPN\config` and connect from the OpenVPN GUI.
+- **OpenVPN Connect 3.x** (Windows, macOS, Android, iOS): select
+  *Import Profile*, then *Upload File*, and select the `.ovpn` file.
+
+### Stop, start, replace and delete
+
+| You want to | Command | What happens |
+|---|---|---|
+| Stop a profile for a time | `profile deactivate <id>` | All sessions of the profile are disconnected in some seconds and do not connect again. |
+| Let it connect again | `profile activate <id>` | The same `.ovpn` file connects again. |
+| Replace the keys (for example, a lost device) | `profile renew <id>` | The profile gets a new certificate and key. Sessions with the old file are disconnected, and the old file cannot connect. Export the profile again and import it on all devices. |
+| Remove a profile | `profile deactivate <id>`, then `profile delete <id>` | The profile, its certificates, its keys and its sessions are deleted. The name can be used again. |
+
+- `delete` works only for an inactive profile.
+- `deactivate` puts the certificate in the CRL (reason `certificateHold`) and
+  `activate` removes it. The daemon also checks the profile status at each
+  connection.
+- `renew` puts the old certificate in the CRL (reason `superseded`). The new
+  certificate has the default lifetime. The profile keeps its data cipher.
+
+## Sessions
+
+```sh
+tovpn session list [--profile <id>]
+tovpn session kill <session-id>
+```
+
+```console
+$ tovpn session list
+ID  PROFILE  NAME   REAL ADDRESS       VPN IP      IN        OUT        CONNECTED
+41  1        alice  203.0.113.7:51820  10.13.20.2  1.2 MiB   340.5 MiB  2026-12-07 09:12 UTC
+42  1        alice  198.51.100.4:443   10.13.20.3  64.0 KiB  2.0 MiB    2026-12-07 10:30 UTC
+
+$ tovpn session kill 42
+Session 42 is disconnected. The client connects again in a few seconds.
+```
+
+- `session list` needs the daemon. `IN` is the data from the client, `OUT` is
+  the data to the client. The values change each 60 s.
+- `session kill` disconnects one session, but the client connects again after
+  some seconds. To stop a profile, use `profile deactivate`.
 
 ## Security of the database
 

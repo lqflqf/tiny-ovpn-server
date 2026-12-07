@@ -1,9 +1,12 @@
 //! `tovpn`: command line entry point.
 
+use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use tiny_ovpn_server::{cli, daemon, error, logging, paths::Paths};
+use tiny_ovpn_server::cli::ProfileChange;
+use tiny_ovpn_server::{cli, daemon, db, error, fsutil, logging, paths::Paths, profiles};
 
 #[derive(Parser)]
 #[command(name = "tovpn", version = tiny_ovpn_server::version(), about = "Small OpenVPN Community server")]
@@ -34,6 +37,16 @@ enum Command {
         #[command(subcommand)]
         command: ServerCommand,
     },
+    /// Manage the connection profiles.
+    Profile {
+        #[command(subcommand)]
+        command: ProfileCommand,
+    },
+    /// Show and disconnect the VPN sessions.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -56,6 +69,87 @@ enum ServerCommand {
     Status,
 }
 
+#[derive(Subcommand)]
+enum ProfileCommand {
+    /// Add a profile. The command shows the ID of the new profile.
+    Add {
+        /// Name of the profile: 1 to 64 characters a-z, 0-9, '.', '_' or '-'.
+        #[arg(value_parser = parse_name)]
+        name: String,
+        /// Lifetime of the certificate, 1 to 3650 days [default: 3650d].
+        #[arg(long, value_name = "DAYS", value_parser = cli::parse_days)]
+        expires: Option<i64>,
+        /// Data cipher: AES-128-GCM, AES-256-GCM or CHACHA20-POLY1305 [default: AES-128-GCM].
+        #[arg(long, value_parser = parse_cipher)]
+        cipher: Option<String>,
+        /// A note about the profile, for example the user.
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Show all profiles.
+    List,
+    /// Show one profile.
+    Show {
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+        id: i64,
+    },
+    /// Write the .ovpn file of a profile. The file contains the private key.
+    Export {
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+        id: i64,
+        /// Write to FILE (mode 0600), not to stdout. Without FILE: <name>.ovpn.
+        #[arg(short = 'o', long = "output", value_name = "FILE", num_args = 0..=1)]
+        output: Option<Option<PathBuf>>,
+    },
+    /// Make a new certificate and key. Devices with the old file are disconnected.
+    Renew {
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+        id: i64,
+    },
+    /// Stop a profile. Its sessions are disconnected and cannot connect again.
+    Deactivate {
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+        id: i64,
+    },
+    /// Let an inactive profile connect again with the same .ovpn file.
+    Activate {
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+        id: i64,
+    },
+    /// Delete an inactive profile, its certificates and its sessions.
+    Delete {
+        #[arg(value_parser = clap::value_parser!(i64).range(1..))]
+        id: i64,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionCommand {
+    /// Show the active sessions.
+    List {
+        /// Show only the sessions of this profile ID.
+        #[arg(long, value_name = "ID", value_parser = clap::value_parser!(i64).range(1..))]
+        profile: Option<i64>,
+    },
+    /// Disconnect a session. The client connects again after some seconds.
+    Kill {
+        #[arg(value_name = "SESSION_ID", value_parser = clap::value_parser!(i64).range(1..))]
+        id: i64,
+    },
+}
+
+fn parse_name(value: &str) -> Result<String, String> {
+    profiles::validate_name(value)
+        .map(|()| value.to_string())
+        .map_err(|e| e.to_string())
+}
+
+fn parse_cipher(value: &str) -> Result<String, String> {
+    profiles::parse_cipher(value)
+        .map(str::to_string)
+        .map_err(|e| e.to_string())
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -74,6 +168,8 @@ fn main() -> ExitCode {
         }
         Command::Config { command } => client(config(command)),
         Command::Server { command } => client(server(command)),
+        Command::Profile { command } => client(profile(command)),
+        Command::Session { command } => client(session(command)),
     }
 }
 
@@ -150,6 +246,71 @@ async fn server(command: ServerCommand) -> anyhow::Result<ExitCode> {
     }
 }
 
+async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
+    let paths = Paths::from_env();
+    let text = match command {
+        ProfileCommand::Add {
+            name,
+            expires,
+            cipher,
+            note,
+        } => cli::profile_add(&paths, &name, expires, cipher.as_deref(), note.as_deref()).await?,
+        ProfileCommand::List => cli::profile_list(&cli::open_db(&paths)?, now())?,
+        ProfileCommand::Show { id } => cli::profile_show(&cli::open_db(&paths)?, id, now())?,
+        ProfileCommand::Export { id, output } => {
+            let (p, conf) = cli::profile_export(&cli::open_db(&paths)?, id)?;
+            if p.status != db::ACTIVE {
+                eprintln!(
+                    "warning: profile {id} is {}. The file cannot connect until you run: tovpn profile activate {id}",
+                    p.status
+                );
+            }
+            match output {
+                None => {
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(conf.as_bytes())?;
+                    out.flush()?;
+                    return Ok(ExitCode::SUCCESS);
+                }
+                Some(path) => {
+                    let path = path.unwrap_or_else(|| PathBuf::from(format!("{}.ovpn", p.name)));
+                    fsutil::set_umask(0o077);
+                    fsutil::atomic_write(&path, conf.as_bytes(), 0o600)?;
+                    format!("Profile {id} ({}) written to {}\n", p.name, path.display())
+                }
+            }
+        }
+        ProfileCommand::Renew { id } => {
+            cli::profile_change(&paths, ProfileChange::Renew, id).await?
+        }
+        ProfileCommand::Deactivate { id } => {
+            cli::profile_change(&paths, ProfileChange::Deactivate, id).await?
+        }
+        ProfileCommand::Activate { id } => {
+            cli::profile_change(&paths, ProfileChange::Activate, id).await?
+        }
+        ProfileCommand::Delete { id } => {
+            cli::profile_change(&paths, ProfileChange::Delete, id).await?
+        }
+    };
+    print!("{text}");
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn session(command: SessionCommand) -> anyhow::Result<ExitCode> {
+    let paths = Paths::from_env();
+    let text = match command {
+        SessionCommand::List { profile } => cli::session_list(&paths, profile).await?,
+        SessionCommand::Kill { id } => cli::session_kill(&paths, id).await?,
+    };
+    print!("{text}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn now() -> i64 {
+    tiny_ovpn_server::now()
+}
+
 fn serve(notify_fd: Option<i32>, log: logging::Handle) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -187,4 +348,123 @@ fn default_notify_fd() -> Option<i32> {
     // SAFETY: fstat returned 0, so `st` is initialized.
     let st = unsafe { st.assume_init() };
     (st.st_mode & libc::S_IFMT == libc::S_IFIFO).then_some(3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("tovpn").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn profile_add_arguments() {
+        let cli = parse(&[
+            "profile",
+            "add",
+            "alice",
+            "--expires",
+            "30d",
+            "--cipher",
+            "aes-256-gcm",
+            "--note",
+            "Alice",
+        ])
+        .unwrap();
+        let Command::Profile {
+            command:
+                ProfileCommand::Add {
+                    name,
+                    expires,
+                    cipher,
+                    note,
+                },
+        } = cli.command
+        else {
+            panic!("not profile add");
+        };
+        assert_eq!(name, "alice");
+        assert_eq!(expires, Some(30));
+        assert_eq!(cipher.as_deref(), Some("AES-256-GCM"));
+        assert_eq!(note.as_deref(), Some("Alice"));
+
+        let Command::Profile {
+            command: ProfileCommand::Add {
+                expires, cipher, ..
+            },
+        } = parse(&["profile", "add", "bob"]).unwrap().command
+        else {
+            panic!("not profile add");
+        };
+        assert_eq!((expires, cipher), (None, None));
+
+        for bad in [
+            &["profile", "add", "Alice"][..],
+            &["profile", "add", "a", "--cipher", "BF-CBC"],
+            &["profile", "add", "a", "--expires", "0d"],
+            &["profile", "add", "a", "--expires", "3651d"],
+            &["profile", "add"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn profile_ids_must_be_positive_integers() {
+        for cmd in [
+            "show",
+            "export",
+            "renew",
+            "deactivate",
+            "activate",
+            "delete",
+        ] {
+            assert!(parse(&["profile", cmd, "7"]).is_ok(), "{cmd}");
+            for bad in ["0", "-1", "alice", "1.5"] {
+                assert!(parse(&["profile", cmd, bad]).is_err(), "{cmd} {bad}");
+            }
+        }
+        assert!(parse(&["profile", "revoke", "7"]).is_err());
+        assert!(parse(&["profile", "list", "--json"]).is_err());
+    }
+
+    #[test]
+    fn export_output_argument() {
+        let output = |args: &[&str]| match parse(args).unwrap().command {
+            Command::Profile {
+                command: ProfileCommand::Export { output, .. },
+            } => output,
+            _ => panic!("not profile export"),
+        };
+        assert_eq!(output(&["profile", "export", "7"]), None);
+        assert_eq!(output(&["profile", "export", "7", "-o"]), Some(None));
+        assert_eq!(
+            output(&["profile", "export", "7", "-o", "a.ovpn"]),
+            Some(Some(PathBuf::from("a.ovpn")))
+        );
+    }
+
+    #[test]
+    fn session_arguments() {
+        let Command::Session {
+            command: SessionCommand::List { profile },
+        } = parse(&["session", "list", "--profile", "7"])
+            .unwrap()
+            .command
+        else {
+            panic!("not session list");
+        };
+        assert_eq!(profile, Some(7));
+        assert!(parse(&["session", "list", "--profile", "alice"]).is_err());
+        assert!(parse(&["session", "list", "--json"]).is_err());
+        assert!(parse(&["session", "kill", "42"]).is_ok());
+        assert!(parse(&["session", "kill", "x"]).is_err());
+    }
+
+    #[test]
+    fn cli_definition_is_valid() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
 }

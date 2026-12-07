@@ -42,6 +42,14 @@ pub fn version() -> &'static str {
     option_env!("TOVPN_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
+/// Format a Unix time as a UTC date `YYYY-MM-DD`.
+pub fn format_date(ts: i64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(ts) {
+        Ok(t) => t.date().to_string(),
+        Err(_) => ts.to_string(),
+    }
+}
+
 /// Current time in seconds since the Unix epoch.
 pub fn now() -> i64 {
     std::time::SystemTime::now()
