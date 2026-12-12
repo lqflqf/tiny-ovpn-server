@@ -145,7 +145,9 @@ docker exec tovpn-c1 nslookup -type=a github.com 10.13.20.1
 begin "Block UDP. A client connects over TCP. A UDP client connects at the same time."
 start_client tovpn-c2 "$bob" -e BLOCK_UDP="$server_ip"
 wait_for 90 has_tun_ip tovpn-c2 || fail "client 2 did not connect over TCP"
-docker logs tovpn-c2 2>&1 | grep -q 'TCP' || fail "client 2 did not use TCP"
+# Read the log first: with pipefail, `grep -q` can make `docker logs` fail.
+c2_log=$(docker logs tovpn-c2 2>&1)
+grep -q 'TCP connection established' <<<"$c2_log" || fail "client 2 did not use TCP"
 echo "client 2 (TCP): $(tun_ip tovpn-c2)"
 wait_for 30 docker exec tovpn-c2 nslookup -type=a github.com 10.13.20.1 ||
     fail "client 2 cannot resolve a name through 10.13.20.1"
@@ -207,7 +209,8 @@ docker run -d --name tovpn-bad --network "$net" \
 code=$(timeout 90 docker wait tovpn-bad) || fail "the container did not stop"
 echo "exit code: $code"
 [[ $code -eq 100 ]] || fail "the exit code is $code, not 100"
-starts=$(docker logs tovpn-bad 2>&1 | grep -c 'mount a tmpfs there' || true)
+bad_log=$(docker logs tovpn-bad 2>&1)
+starts=$(grep -c 'mount a tmpfs there' <<<"$bad_log" || true)
 ((starts == 1)) || fail "the daemon started $starts times"
 
 echo "e2e test: PASS ($step steps)"

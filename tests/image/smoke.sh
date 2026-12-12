@@ -20,7 +20,7 @@ run() {
 
 # openvpn --version exits with status 1, so read only the output.
 openvpn_out=$(run openvpn --version || true)
-first=$(printf '%s\n' "$openvpn_out" | head -n 1)
+first=${openvpn_out%%$'\n'*}
 echo "openvpn: $first"
 [[ $first == "OpenVPN $openvpn_version "* ]] || fail "openvpn is not version $openvpn_version"
 [[ $first == *"[DCO]"* ]] || fail "openvpn has no DCO support"
@@ -29,7 +29,8 @@ tovpn_out=$(run tovpn --version)
 echo "tovpn: $tovpn_out"
 [[ $tovpn_out == "tovpn $version" ]] || fail "tovpn --version is not 'tovpn $version'"
 
-dnsmasq_out=$(run dnsmasq --version | head -n 1)
+dnsmasq_out=$(run dnsmasq --version)
+dnsmasq_out=${dnsmasq_out%%$'\n'*}
 echo "dnsmasq: $dnsmasq_out"
 [[ $dnsmasq_out == "Dnsmasq version "* ]] || fail "dnsmasq does not start"
 
