@@ -1,0 +1,63 @@
+# Build and test the image on amd64 and arm64.
+# Test mode builds and tests the image and pushes nothing.
+name: image
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Value of `tovpn --version`. The default is test-<short SHA>.
+        type: string
+        default: ""
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: e2e (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      IMAGE: tovpn-test:${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find the versions
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          echo "tovpn=${INPUT_VERSION:-test-${GITHUB_SHA::7}}" >> "$GITHUB_OUTPUT"
+          openvpn=$(sed -n 's/^ARG OPENVPN_VERSION=//p' Dockerfile)
+          test -n "$openvpn"
+          echo "openvpn=$openvpn" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}
+          build-args: TOVPN_VERSION=${{ steps.version.outputs.tovpn }}
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-to: type=gha,scope=image-${{ matrix.arch }},mode=max
+      - name: Smoke test
+        env:
+          TOVPN_VERSION: ${{ steps.version.outputs.tovpn }}
+          OPENVPN_VERSION: ${{ steps.version.outputs.openvpn }}
+        run: tests/image/smoke.sh "$IMAGE" "$TOVPN_VERSION" "$OPENVPN_VERSION"
+      - name: End-to-end test
+        run: tests/image/e2e.sh "$IMAGE"

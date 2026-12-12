@@ -6,7 +6,8 @@ There is no web page.
 
 > Status: the daemon (`tovpn serve`) and its core (#1), the CLI commands for
 > settings and server operation (#3), and the CLI commands for profiles and
-> sessions (#2) are done. The container image (#4) is not done yet.
+> sessions (#2) are done. The container image and its tests (#4) are done.
+> The release process (#4) is not done yet.
 
 ## What the daemon does
 
@@ -25,6 +26,37 @@ There is no web page.
   ciphers `AES-256-GCM`, `AES-128-GCM` and `CHACHA20-POLY1305`.
 
 The full design is in issue #1.
+
+## Run with Docker Compose
+
+The image is `ghcr.io/lqflqf/tiny-ovpn-server`, for `linux/amd64` and
+`linux/arm64`. Copy [`docker-compose.yml`](docker-compose.yml) to the host and
+start the container:
+
+```sh
+docker compose up -d
+docker compose exec tiny-ovpn-server tovpn server status
+```
+
+- The database is in `./data` on the host. Make a backup of it: it contains
+  the CA key and all client keys.
+- The container needs `NET_ADMIN`, `/dev/net/tun` and
+  `net.ipv4.ip_forward=1`. Use the bridge network. Host networking is not
+  supported.
+- `/run/tovpn` must be a tmpfs with mode 0700. If not, the container stops
+  with exit code 100.
+- To build the image from the source, use `build: .` in the compose file.
+
+### Image tags
+
+| Tag | Content |
+|---|---|
+| `<OpenVPN version>-r<N>`, for example `2.7.10-r1` | One release. The tag does not change. |
+| `latest` | The newest release. |
+| `sha-<short commit>` | The release of that commit on `main`. |
+
+`N` starts at 1 for each OpenVPN version and increases by 1 for each new
+image on the same OpenVPN version.
 
 ## Configuration
 
@@ -326,11 +358,35 @@ a branch. Open a draft pull request to get CI.
 
 | Workflow | Trigger | Jobs |
 |---|---|---|
-| `pr.yml` | Pull request to `main` | `ci / rust`, `ci / ohmyrust` |
-| `main.yml` | Push to `main` | The same jobs. Code scanning uses this result. |
+| `pr.yml` | Pull request to `main` | `ci / rust`, `ci / ohmyrust`, `image-ok` |
+| `main.yml` | Push to `main` | The `ci` jobs. Code scanning uses this result. |
+| `image.yml` | Called by `pr.yml`, or manual | Image build, smoke test and end-to-end test on amd64 and arm64 |
 
 `ci.yml` contains the jobs. The `ohmyrust` job uploads its SARIF file to code
 scanning, also when the audit fails.
+
+### Image tests
+
+`pr.yml` builds and tests the image only if the pull request changes an input
+of the image: `Dockerfile`, `docker/`, `src/`, `Cargo.toml`, `Cargo.lock`,
+`docker-compose.yml`, `tests/image/` or `image.yml`. The `image-ok` check
+passes if the image tests passed or were not necessary. The tests push no
+image.
+
+To test the image locally (the test needs `/dev/net/tun` and internet access):
+
+```sh
+docker build --build-arg TOVPN_VERSION=test -t tovpn-test .
+tests/image/smoke.sh tovpn-test test 2.7.10
+tests/image/e2e.sh tovpn-test
+```
+
+The end-to-end test starts a server and OpenVPN clients in containers. It
+checks UDP and TCP clients at the same time, DNS through the tunnel, no DNS
+answer from outside the tunnel, a restart after `kill -9` of the daemon, a
+container with IPv6 turned off, the stop time and the stop with exit code 100
+without the tmpfs. GitHub-hosted runners have no `ovpn` module, so do the DCO
+test manually on a host that has the module.
 
 ## License
 

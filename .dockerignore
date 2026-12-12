@@ -1,0 +1,6 @@
+# Send only the files that the build needs.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+!docker/rootfs/

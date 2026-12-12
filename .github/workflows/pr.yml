@@ -19,3 +19,60 @@ jobs:
     permissions:
       contents: read
       security-events: write
+
+  # Find if the pull request changes an input of the image.
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.diff.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          # Keep this list the same as the paths of the release in main.yml.
+          IMAGE_INPUTS: '^(Dockerfile|\.dockerignore|docker-compose\.yml|Cargo\.toml|Cargo\.lock|src/|docker/|tests/image/|\.github/workflows/image\.yml$)'
+        run: |
+          # A failed diff stops the job. It does not mean "no change".
+          files=$(git diff --name-only "$BASE...$HEAD")
+          printf '%s\n' "$files"
+          if printf '%s\n' "$files" | grep -qE "$IMAGE_INPUTS"; then
+            echo "image=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "image=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  image:
+    needs: changes
+    if: needs.changes.outputs.image == 'true'
+    uses: ./.github/workflows/image.yml
+    permissions:
+      contents: read
+
+  # One stable check for the ruleset. A skipped matrix gives no check names.
+  image-ok:
+    if: always()
+    needs: [changes, image]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          NEEDED: ${{ needs.changes.outputs.image }}
+          IMAGE: ${{ needs.image.result }}
+        run: |
+          echo "changes=$CHANGES needed=$NEEDED image=$IMAGE"
+          if [ "$CHANGES" != success ]; then
+            echo "::error::The change detection failed."
+            exit 1
+          fi
+          if [ "$NEEDED" = true ] && [ "$IMAGE" != success ]; then
+            echo "::error::The image build or test failed."
+            exit 1
+          fi

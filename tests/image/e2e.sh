@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# End-to-end test of the image on one architecture (issue #4).
+# Usage: e2e.sh IMAGE
+#
+# The test needs Docker, /dev/net/tun and network access to the internet (for
+# the DNS test). GitHub-hosted runners have no `ovpn` kernel module, so OpenVPN
+# uses userspace mode. Do the DCO test manually (see README).
+set -euo pipefail
+
+image=$1
+net=tovpn-e2e
+subnet=172.30.0.0/24
+server_ip=172.30.0.10
+work=$(mktemp -d)
+step=0
+
+containers=(tovpn-server tovpn-server6 tovpn-bad tovpn-c1 tovpn-c2 tovpn-c3 tovpn-out)
+volume=tovpn-e2e-data
+
+cleanup() {
+    local rc=$?
+    if [[ $rc -ne 0 ]]; then
+        for c in "${containers[@]}"; do
+            if docker container inspect "$c" >/dev/null 2>&1; then
+                echo "::group::docker logs $c"
+                docker logs --tail 80 "$c" 2>&1 || true
+                echo "::endgroup::"
+            fi
+        done
+    fi
+    docker rm -f "${containers[@]}" >/dev/null 2>&1 || true
+    docker network rm "$net" >/dev/null 2>&1 || true
+    docker volume rm "$volume" >/dev/null 2>&1 || true
+    rm -rf "$work"
+    exit "$rc"
+}
+trap cleanup EXIT
+
+begin() {
+    step=$((step + 1))
+    echo "=== $step. $*"
+}
+
+fail() {
+    echo "FAIL: $*" >&2
+    exit 1
+}
+
+# Run CMD until it succeeds, at most SECONDS seconds.
+wait_for() {
+    local seconds=$1
+    shift
+    local end=$((SECONDS + seconds))
+    until "$@" >/dev/null 2>&1; do
+        ((SECONDS < end)) || return 1
+        sleep 2
+    done
+}
+
+# Start a server container. Extra arguments go to `docker run`.
+start_server() {
+    local name=$1 ip=$2
+    shift 2
+    docker run -d --name "$name" --network "$net" --ip "$ip" \
+        --cap-add NET_ADMIN --device /dev/net/tun \
+        --sysctl net.ipv4.ip_forward=1 \
+        --tmpfs /run/tovpn:mode=0700 \
+        --stop-timeout 30 \
+        "$@" "$image" >/dev/null
+}
+
+healthy() {
+    docker exec "$1" tovpn server status
+}
+
+svc_up() {
+    [[ $(docker exec "$1" s6-svstat -o up "/run/service/$2") == true ]]
+}
+
+# Start an OpenVPN client container with the profile FILE.
+start_client() {
+    local name=$1 file=$2
+    shift 2
+    docker run -d --name "$name" --network "$net" \
+        --cap-add NET_ADMIN --device /dev/net/tun \
+        -v "$file:/client.ovpn:ro" \
+        "$@" --entrypoint sh "$image" -c '
+            if [ -n "${BLOCK_UDP:-}" ]; then
+                nft add table inet block
+                nft add chain inet block out "{ type filter hook output priority 0; }"
+                nft add rule inet block out ip daddr "$BLOCK_UDP" udp dport 1194 drop
+            fi
+            exec openvpn --config /client.ovpn --verb 3' >/dev/null
+}
+
+# Tunnel IPv4 address of a client.
+tun_ip() {
+    docker exec "$1" ip -4 -o addr show dev tun0 2>/dev/null |
+        awk '{ split($4, a, "/"); print a[1] }'
+}
+
+has_tun_ip() {
+    [[ $(tun_ip "$1") == 10.13.20.* ]]
+}
+
+# Export profile ID from SERVER to a file. Print the file name.
+export_profile() {
+    local server=$1 id=$2
+    local file="$work/profile-$id.ovpn"
+    docker exec "$server" tovpn profile export "$id" >"$file"
+    chmod 0644 "$file"
+    grep -q '^remote ' "$file" || fail "profile $id has no remote line"
+    echo "$file"
+}
+
+docker network create --subnet "$subnet" "$net" >/dev/null
+
+begin "Start the server. tovpn and dnsmasq are up."
+start_server tovpn-server "$server_ip" -v "$volume:/data"
+wait_for 120 healthy tovpn-server || fail "the server is not healthy"
+svc_up tovpn-server tovpn || fail "the tovpn service is not up"
+svc_up tovpn-server dnsmasq || fail "the dnsmasq service is not up"
+docker exec tovpn-server tovpn server status
+
+begin "Set the public host, add profiles and export them."
+docker exec tovpn-server tovpn config set server.public_host "$server_ip"
+# The container listens on 1194/tcp. The compose file maps 443 to it.
+docker exec tovpn-server tovpn config set server.tcp_port 1194
+docker exec tovpn-server tovpn profile add alice
+docker exec tovpn-server tovpn profile add bob
+alice=$(export_profile tovpn-server 1)
+bob=$(export_profile tovpn-server 2)
+
+begin "Connect a client over UDP and ping through the tunnel."
+start_client tovpn-c1 "$alice"
+wait_for 60 has_tun_ip tovpn-c1 || fail "client 1 got no tunnel address"
+echo "client 1: $(tun_ip tovpn-c1)"
+docker exec tovpn-c1 ping -c 3 -W 2 10.13.20.1
+
+begin "Resolve a public name through 10.13.20.1."
+wait_for 30 docker exec tovpn-c1 nslookup -type=a github.com 10.13.20.1 ||
+    fail "client 1 cannot resolve a name through 10.13.20.1"
+docker exec tovpn-c1 nslookup -type=a github.com 10.13.20.1
+
+begin "Block UDP. A client connects over TCP. A UDP client connects at the same time."
+start_client tovpn-c2 "$bob" -e BLOCK_UDP="$server_ip"
+wait_for 90 has_tun_ip tovpn-c2 || fail "client 2 did not connect over TCP"
+docker logs tovpn-c2 2>&1 | grep -q 'TCP' || fail "client 2 did not use TCP"
+echo "client 2 (TCP): $(tun_ip tovpn-c2)"
+wait_for 30 docker exec tovpn-c2 nslookup -type=a github.com 10.13.20.1 ||
+    fail "client 2 cannot resolve a name through 10.13.20.1"
+has_tun_ip tovpn-c1 || fail "client 1 lost its tunnel address"
+for c in tovpn-c1 tovpn-c2; do
+    docker exec "$c" ping -c 3 -W 2 10.13.20.1
+    docker exec tovpn-server ping -c 3 -W 2 "$(tun_ip "$c")"
+done
+
+begin "DNS from outside the tunnel gets no answer."
+docker run -d --name tovpn-out --network "$net" --cap-add NET_ADMIN \
+    --entrypoint sleep "$image" 600 >/dev/null
+docker exec tovpn-out ip route add 10.13.20.0/24 via "$server_ip"
+for target in 10.13.20.1 "$server_ip"; do
+    if docker exec tovpn-out timeout 10 nslookup -timeout=3 -type=a github.com "$target" \
+        >/dev/null 2>&1; then
+        fail "DNS to $target from outside the tunnel got an answer"
+    fi
+done
+
+begin "kill -9 of the daemon. s6 starts it again, and OpenVPN restarts."
+old_pid=$(docker exec tovpn-server cat /run/tovpn/openvpn.pid)
+docker exec tovpn-server sh -c 'kill -9 "$(pidof tovpn)"'
+sleep 2
+restarted() {
+    local pid
+    pid=$(docker exec tovpn-server cat /run/tovpn/openvpn.pid) &&
+        [[ $pid != "$old_pid" ]] && healthy tovpn-server
+}
+wait_for 90 restarted || fail "OpenVPN did not restart after kill -9 of the daemon"
+[[ $(docker exec tovpn-server pidof openvpn | wc -w) -eq 1 ]] ||
+    fail "more than one OpenVPN process runs"
+wait_for 120 docker exec tovpn-c1 ping -c 1 -W 2 10.13.20.1 ||
+    fail "client 1 did not connect again"
+
+begin "IPv6 turned off in the container. The server starts and a client connects."
+start_server tovpn-server6 172.30.0.11 --sysctl net.ipv6.conf.all.disable_ipv6=1
+wait_for 120 healthy tovpn-server6 || fail "the server with IPv6 off is not healthy"
+docker exec tovpn-server6 tovpn config set server.public_host 172.30.0.11
+docker exec tovpn-server6 tovpn config set server.tcp_port 1194
+docker exec tovpn-server6 tovpn profile add dave
+dave=$(export_profile tovpn-server6 1)
+start_client tovpn-c3 "$dave"
+wait_for 60 has_tun_ip tovpn-c3 || fail "the client of the server with IPv6 off got no address"
+docker exec tovpn-c3 ping -c 3 -W 2 10.13.20.1
+docker rm -f tovpn-c3 tovpn-server6 >/dev/null
+
+begin "docker stop stops the container in the grace time."
+start=$SECONDS
+docker stop -t 30 tovpn-server >/dev/null
+elapsed=$((SECONDS - start))
+echo "stop time: ${elapsed}s"
+((elapsed < 25)) || fail "docker stop took ${elapsed}s"
+
+begin "Without the /run/tovpn tmpfs, the container stops with an error."
+docker run -d --name tovpn-bad --network "$net" \
+    --cap-add NET_ADMIN --device /dev/net/tun --sysctl net.ipv4.ip_forward=1 \
+    "$image" >/dev/null
+code=$(timeout 90 docker wait tovpn-bad) || fail "the container did not stop"
+echo "exit code: $code"
+[[ $code -eq 100 ]] || fail "the exit code is $code, not 100"
+starts=$(docker logs tovpn-bad 2>&1 | grep -c 'mount a tmpfs there' || true)
+((starts == 1)) || fail "the daemon started $starts times"
+
+echo "e2e test: PASS ($step steps)"

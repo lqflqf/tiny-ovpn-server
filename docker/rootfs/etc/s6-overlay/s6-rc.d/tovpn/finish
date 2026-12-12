@@ -1,0 +1,31 @@
+#!/bin/sh
+# s6 runs this script after tovpn serve stops. $1 is the exit code (256 if a
+# signal stopped the daemon).
+
+# Stop an OpenVPN process that the daemon did not stop.
+pidfile=/run/tovpn/openvpn.pid
+if [ -f "$pidfile" ]; then
+    pid=$(cat "$pidfile")
+    case "$pid" in
+        '' | *[!0-9]*) ;;
+        *)
+            if [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = openvpn ]; then
+                kill -TERM "$pid" 2>/dev/null
+                i=0
+                while [ "$i" -lt 30 ] && [ -d "/proc/$pid" ]; do
+                    sleep 0.1
+                    i=$((i + 1))
+                done
+                kill -KILL "$pid" 2>/dev/null
+            fi
+            ;;
+    esac
+fi
+
+# Exit code 100 is a fatal error. Stop the container: do not restart the
+# daemon in a loop.
+if [ "$1" -eq 100 ]; then
+    echo 100 > /run/s6-linux-init-container-results/exitcode
+    /run/s6/basedir/bin/halt
+    exit 125
+fi

@@ -1,0 +1,33 @@
+services:
+  tiny-ovpn-server:
+    image: ghcr.io/lqflqf/tiny-ovpn-server:latest
+    # To build the image from the source, remove the comment character:
+    # build: .
+    container_name: tiny-ovpn-server
+    restart: unless-stopped
+    # Bridge network only. Host networking is not supported.
+    cap_add:
+      - NET_ADMIN
+    # Do not drop SETPCAP. OpenVPN needs it to keep NET_ADMIN as "nobody".
+    # Without it, OpenVPN turns off DCO.
+    devices:
+      - /dev/net/tun
+    sysctls:
+      - net.ipv4.ip_forward=1
+    ports:
+      # server.udp_port and server.tcp_port. To use another public port,
+      # change the host port and the setting.
+      - "1194:1194/udp"
+      - "443:1194/tcp"
+    volumes:
+      - ./data:/data
+    tmpfs:
+      # Secrets and sockets. Do not mount a tmpfs on all of /run: s6-overlay
+      # keeps its service files there, and a Docker tmpfs is noexec.
+      - /run/tovpn:mode=0700
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
