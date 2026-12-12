@@ -146,20 +146,28 @@ fn random_serial() -> Result<SerialNumber> {
 /// Normal form of a hex string from OpenVPN (`0a:1b:...`) or from this module:
 /// lowercase, no separators, no leading zeros.
 pub fn normalize_hex(s: &str) -> String {
-    let h: String = s
-        .chars()
-        .filter(char::is_ascii_hexdigit)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    let t = h.trim_start_matches('0');
-    if t.is_empty() { "0".into() } else { t.into() }
+    // One pass over the bytes, as in normalize_fingerprint. Skip the zeros
+    // before the first other digit. Kani is slow on a slice at a computed index.
+    let mut out = String::new();
+    for b in s.bytes().filter(u8::is_ascii_hexdigit) {
+        if b == b'0' && out.is_empty() {
+            continue;
+        }
+        out.push(char::from(b.to_ascii_lowercase()));
+    }
+    if out.is_empty() {
+        out.push('0');
+    }
+    out
 }
 
 /// Normal form of a fingerprint: lowercase hex, no separators.
 pub fn normalize_fingerprint(s: &str) -> String {
-    s.chars()
-        .filter(char::is_ascii_hexdigit)
-        .map(|c| c.to_ascii_lowercase())
+    // Filter bytes, not chars: hex digits are ASCII, and no byte of a
+    // multi-byte UTF-8 character is ASCII. Kani is slow on UTF-8 decoding.
+    s.bytes()
+        .filter(u8::is_ascii_hexdigit)
+        .map(|b| char::from(b.to_ascii_lowercase()))
         .collect()
 }
 
@@ -309,6 +317,8 @@ mod tests {
     fn hex_normal_form() {
         assert_eq!(normalize_hex("0a:1B:ff"), "a1bff");
         assert_eq!(normalize_hex("00"), "0");
+        assert_eq!(normalize_hex(""), "0");
+        assert_eq!(normalize_hex("00:0a:00"), "a00");
         assert_eq!(normalize_fingerprint("AA:bb:0C"), "aabb0c");
     }
 
@@ -389,5 +399,87 @@ mod tests {
         let reason = revoked[0].reason_code().unwrap().1;
         assert_eq!(reason, x509_parser::x509::ReasonCode::CertificateHold);
         assert_eq!(crl.crl_number().unwrap().to_string(), "7");
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+    use crate::kani_util::any_str;
+
+    fn is_lower_hex(s: &str) -> bool {
+        s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    /// No panic for any input. The result is lowercase hex with no leading
+    /// zero, or `0`.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn normalize_hex_no_panic() {
+        let bytes: [u8; 3] = kani::any();
+        let Some(s) = any_str(&bytes) else { return };
+        let once = normalize_hex(s);
+        assert!(!once.is_empty() && is_lower_hex(&once));
+        assert!(once == "0" || !once.starts_with('0'));
+        kani::cover!(s == "0Ab" && once == "ab");
+    }
+
+    /// An arbitrary lowercase hex string of exactly N bytes. The length is
+    /// fixed, because Kani is much faster on a fixed length.
+    fn any_lower_hex<const N: usize>() -> [u8; N] {
+        kani::any_where(|b: &[u8; N]| b.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+    }
+
+    fn hex_fixed_point<const N: usize>() {
+        let bytes = any_lower_hex::<N>();
+        kani::assume(N == 1 || bytes[0] != b'0');
+        let Ok(s) = std::str::from_utf8(&bytes) else {
+            return;
+        };
+        assert_eq!(normalize_hex(s), s);
+    }
+
+    /// `normalize_hex` does not change a string of 1 or 2 bytes in its result
+    /// set (see `normalize_hex_no_panic`). The result of an input of up to 2
+    /// bytes has at most 2 bytes, so `f(f(x)) == f(x)` for these inputs. This
+    /// proof does not call the function two times, because Kani is slow on
+    /// that. Kissat uses less memory than the default solver here.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::solver(kissat)]
+    fn normalize_hex_idempotent() {
+        hex_fixed_point::<1>();
+        hex_fixed_point::<2>();
+    }
+
+    /// No panic for any input. The result is lowercase hex.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn normalize_fingerprint_no_panic() {
+        let bytes: [u8; 3] = kani::any();
+        let Some(s) = any_str(&bytes) else { return };
+        let once = normalize_fingerprint(s);
+        assert!(is_lower_hex(&once) && once.len() <= s.len());
+        kani::cover!(s == "0A:" && once == "0a");
+    }
+
+    fn fingerprint_fixed_point<const N: usize>() {
+        let bytes = any_lower_hex::<N>();
+        let Ok(s) = std::str::from_utf8(&bytes) else {
+            return;
+        };
+        assert_eq!(normalize_fingerprint(s), s);
+    }
+
+    /// `normalize_fingerprint` does not change a string of 0 to 2 bytes in
+    /// its result set (lowercase hex). Thus `f(f(x)) == f(x)` for inputs of up
+    /// to 2 bytes, as for `normalize_hex`.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    #[kani::solver(kissat)]
+    fn normalize_fingerprint_idempotent() {
+        fingerprint_fixed_point::<0>();
+        fingerprint_fixed_point::<1>();
+        fingerprint_fixed_point::<2>();
     }
 }

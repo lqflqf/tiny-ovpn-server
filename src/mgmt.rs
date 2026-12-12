@@ -113,21 +113,7 @@ impl Parser {
 }
 
 fn parse_client_header(rest: &str) -> Option<ClientEvent> {
-    let mut parts = rest.split(',');
-    let kind = match parts.next()? {
-        "CONNECT" => ClientEventKind::Connect,
-        "REAUTH" => ClientEventKind::Reauth,
-        "ESTABLISHED" => ClientEventKind::Established,
-        "DISCONNECT" => ClientEventKind::Disconnect,
-        _ => return None,
-    };
-    let cid = parts.next()?.trim().parse().ok()?;
-    let kid = match kind {
-        ClientEventKind::Connect | ClientEventKind::Reauth => {
-            Some(parts.next()?.trim().parse().ok()?)
-        }
-        _ => None,
-    };
+    let (kind, cid, kid) = parse_client_fields(rest)?;
     Some(ClientEvent {
         kind,
         cid,
@@ -136,20 +122,56 @@ fn parse_client_header(rest: &str) -> Option<ClientEvent> {
     })
 }
 
+/// Parse `KIND,CID[,KID]` of a `>CLIENT:` line. CONNECT and REAUTH have a KID.
+fn parse_client_fields(rest: &str) -> Option<(ClientEventKind, u64, Option<u64>)> {
+    // Work on bytes: the management interface sends ASCII, and Kani is very
+    // slow on UTF-8 decoding and on the Unicode whitespace of `str::trim`.
+    let mut parts = rest.as_bytes().split(|b| *b == b',');
+    let kind = match parts.next()? {
+        b"CONNECT" => ClientEventKind::Connect,
+        b"REAUTH" => ClientEventKind::Reauth,
+        b"ESTABLISHED" => ClientEventKind::Established,
+        b"DISCONNECT" => ClientEventKind::Disconnect,
+        _ => return None,
+    };
+    let number =
+        |part: &[u8]| -> Option<u64> { std::str::from_utf8(part.trim_ascii()).ok()?.parse().ok() };
+    let cid = number(parts.next()?)?;
+    let kid = match kind {
+        ClientEventKind::Connect | ClientEventKind::Reauth => Some(number(parts.next()?)?),
+        _ => None,
+    };
+    Some((kind, cid, kid))
+}
+
 /// Quote a string for a management command.
 pub fn quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        if c == '"' || c == '\\' {
-            out.push('\\');
-        }
-        if c != '\n' && c != '\r' {
-            out.push(c);
-        }
+    // The bytes are valid UTF-8, because quote_bytes adds and removes only
+    // ASCII bytes, and no byte of a multi-byte UTF-8 character is ASCII.
+    String::from_utf8(quote_bytes(s.as_bytes())).unwrap_or_default()
+}
+
+/// The bytes of [`quote`]: `"`, the escape of each byte (see
+/// [`escape_byte`]), then `"`.
+fn quote_bytes(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 * s.len() + 2);
+    out.push(b'"');
+    for &b in s {
+        let (escaped, len) = escape_byte(b);
+        out.extend_from_slice(&escaped[..len]);
     }
-    out.push('"');
+    out.push(b'"');
     out
+}
+
+/// The escape of one byte for [`quote`], and its length: nothing for CR and
+/// LF, `\` and the byte for `"` and `\`, and the byte for all other bytes.
+fn escape_byte(b: u8) -> ([u8; 2], usize) {
+    match b {
+        b'\n' | b'\r' => ([0, 0], 0),
+        b'"' | b'\\' => ([b'\\', b], 2),
+        _ => ([b, 0], 1),
+    }
 }
 
 /// Command: authorize a client without client-connect configuration.
@@ -315,6 +337,38 @@ mod tests {
     }
 
     #[test]
+    fn client_fields_of_each_kind() {
+        use ClientEventKind::*;
+        assert_eq!(
+            parse_client_fields("CONNECT,5,1"),
+            Some((Connect, 5, Some(1)))
+        );
+        assert_eq!(
+            parse_client_fields("REAUTH, 7 , 2"),
+            Some((Reauth, 7, Some(2)))
+        );
+        assert_eq!(
+            parse_client_fields("ESTABLISHED,8"),
+            Some((Established, 8, None))
+        );
+        assert_eq!(
+            parse_client_fields("DISCONNECT,9"),
+            Some((Disconnect, 9, None))
+        );
+        assert_eq!(parse_client_fields("CONNECT,5"), None);
+        assert_eq!(parse_client_fields("CONNECT,x,1"), None);
+        assert_eq!(parse_client_fields("ADDRESS,1,2"), None);
+    }
+
+    #[test]
+    fn quote_escapes_and_drops_line_breaks() {
+        assert_eq!(quote(""), r#""""#);
+        assert_eq!(quote(r#"a\b"c"#), r#""a\\b\"c""#);
+        assert_eq!(quote("x\r\ny\n"), r#""xy""#);
+        assert_eq!(quote("\u{e9}\"\u{fc}"), "\"\u{e9}\\\"\u{fc}\"");
+    }
+
+    #[test]
     fn commands_are_formatted() {
         assert_eq!(cmd_client_auth(1, 2), "client-auth-nt 1 2");
         assert_eq!(
@@ -327,5 +381,39 @@ mod tests {
         );
         assert_eq!(cmd_client_kill(4, true), "client-kill 4 HALT");
         assert_eq!(cmd_client_kill(4, false), "client-kill 4");
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+    use crate::kani_util::any_str;
+
+    /// The escape of each byte is correct. Thus the output of `quote_bytes`
+    /// (`"`, the escapes in order, `"`) starts and ends with `"`, has no CR or
+    /// LF, and has a `\` before each `"` and `\` of the content: each escape
+    /// is one byte other than `"`, `\`, CR and LF, or `\` and one of `"` and
+    /// `\`. Kani is very slow on the complete function, because the length of
+    /// the output depends on the input. The unit tests check it.
+    #[kani::proof]
+    fn quote_escape_byte() {
+        let b: u8 = kani::any();
+        let (escaped, len) = escape_byte(b);
+        assert!(len <= 2);
+        match len {
+            0 => assert!(b == b'\n' || b == b'\r'),
+            1 => assert!(escaped[0] == b && !matches!(b, b'"' | b'\\' | b'\n' | b'\r')),
+            _ => assert!(escaped[0] == b'\\' && escaped[1] == b && matches!(b, b'"' | b'\\')),
+        }
+    }
+
+    /// No panic for any input.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn client_fields_no_panic() {
+        let bytes: [u8; 6] = kani::any();
+        let Some(s) = any_str(&bytes) else { return };
+        let r = parse_client_fields(s);
+        kani::cover!(r.is_none());
     }
 }

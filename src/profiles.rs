@@ -30,19 +30,23 @@ pub const DEFAULT_CIPHER: &str = "AES-128-GCM";
 
 /// Check a profile name: `^[a-z0-9][a-z0-9._-]{0,63}$`.
 pub fn validate_name(name: &str) -> Result<()> {
-    let bytes = name.as_bytes();
-    let ok = !bytes.is_empty()
-        && bytes.len() <= 64
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes.iter().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-        });
-    if !ok {
+    if !is_valid_name(name) {
         bail!(
             "invalid profile name '{name}': use 1 to 64 characters a-z, 0-9, '.', '_' or '-', and start with a-z or 0-9"
         );
     }
     Ok(())
+}
+
+/// True if `name` agrees with `^[a-z0-9][a-z0-9._-]{0,63}$`.
+pub fn is_valid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
 }
 
 /// Check a data cipher. The value is not case-sensitive. Return the normal form.
@@ -64,29 +68,57 @@ fn validate_note(note: Option<&str>) -> Result<()> {
 }
 
 fn validate_days(days: i64) -> Result<()> {
-    if !(1..=MAX_DAYS).contains(&days) {
+    if !days_in_range(days) {
         bail!("the lifetime must be from 1 to {MAX_DAYS} days");
     }
     Ok(())
 }
 
+/// True if a certificate lifetime in days is from 1 to [`MAX_DAYS`].
+pub fn days_in_range(days: i64) -> bool {
+    (1..=MAX_DAYS).contains(&days)
+}
+
+/// Result of [`ca_expiry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaExpiry {
+    /// The client certificate expires on or before the CA.
+    Ok,
+    /// The CA expires in less than one day.
+    CaExpired,
+    /// The client certificate expires after the CA. `max_days` is the
+    /// longest lifetime that is permitted.
+    TooLate { max_days: i128 },
+}
+
+/// Compare the expiry of a client certificate with the CA. Use `i128`, so
+/// that the subtraction cannot overflow.
+fn ca_expiry(ca_not_after: i64, not_after: i64, now: i64) -> CaExpiry {
+    if not_after <= ca_not_after {
+        return CaExpiry::Ok;
+    }
+    let max_days = (i128::from(ca_not_after) - i128::from(now)) / 86_400;
+    if max_days < 1 {
+        CaExpiry::CaExpired
+    } else {
+        CaExpiry::TooLate { max_days }
+    }
+}
+
 /// Stop if a client certificate that expires at `not_after` would expire after the CA.
 pub fn check_ca_expiry(ca_not_after: i64, not_after: i64, now: i64) -> Result<()> {
-    if not_after <= ca_not_after {
-        return Ok(());
-    }
-    let max_days = (ca_not_after - now) / 86_400;
-    if max_days < 1 {
-        bail!(
+    match ca_expiry(ca_not_after, not_after, now) {
+        CaExpiry::Ok => Ok(()),
+        CaExpiry::CaExpired => bail!(
             "the CA certificate expires on {}. A new client certificate cannot expire after the CA",
             crate::format_date(ca_not_after)
-        );
+        ),
+        CaExpiry::TooLate { max_days } => bail!(
+            "the client certificate would expire after the CA certificate. \
+             The last permitted expiry date is {} (--expires {max_days}d or less)",
+            crate::format_date(ca_not_after)
+        ),
     }
-    bail!(
-        "the client certificate would expire after the CA certificate. \
-         The last permitted expiry date is {} (--expires {max_days}d or less)",
-        crate::format_date(ca_not_after)
-    )
 }
 
 /// The CA and the tls-crypt-v2 server key.
@@ -438,6 +470,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ca_expiry_extreme_times_do_not_overflow() {
+        // `ca_not_after - now` is larger than i64::MAX.
+        let err = check_ca_expiry(i64::MAX - 1, i64::MAX, i64::MIN)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--expires 213503982334601d"), "{err}");
+        // `ca_not_after - now` is smaller than i64::MIN.
+        let err = check_ca_expiry(i64::MIN, 0, i64::MAX)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot expire after the CA"), "{err}");
+    }
+
+    #[test]
     fn ca_expiry_limits_the_lifetime() {
         let now = 1_000_000_000;
         let ca = now + 100 * 86_400;
@@ -549,5 +595,77 @@ pub(crate) mod tests {
         rebuild_crl(&conn, &paths).unwrap();
         let pem = std::fs::read_to_string(paths.crl()).unwrap();
         assert!(pem.starts_with("-----BEGIN X509 CRL-----"));
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+    use crate::kani_util::any_str;
+
+    /// `^[a-z0-9][a-z0-9._-]{0,63}$`, written with characters, not bytes.
+    fn name_spec(s: &str) -> bool {
+        let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+        let mut chars = s.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        alnum(first)
+            && s.chars().count() <= 64
+            && chars.all(|c| alnum(c) || matches!(c, '.' | '_' | '-'))
+    }
+
+    /// `is_valid_name` agrees with the regex for all inputs up to 4 bytes.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn name_agrees_with_regex() {
+        let bytes: [u8; 4] = kani::any();
+        let Some(s) = any_str(&bytes) else { return };
+        let ok = is_valid_name(s);
+        assert_eq!(ok, name_spec(s));
+        kani::cover!(ok && s.len() == 4 && s.contains('.') && s.contains('-'));
+        kani::cover!(!ok && s.starts_with('-'));
+    }
+
+    /// The length limit is 64 bytes.
+    #[kani::proof]
+    #[kani::unwind(68)]
+    fn name_length_limit() {
+        const NAME: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let len: usize = kani::any_where(|l| (63..=66).contains(l));
+        let ok = is_valid_name(&NAME[..len]);
+        assert_eq!(ok, len <= 64);
+        kani::cover!(ok && len == 64);
+        kani::cover!(!ok && len == 65);
+    }
+
+    /// The accepted range is `1..=MAX_DAYS`.
+    #[kani::proof]
+    fn days_range() {
+        let days: i64 = kani::any();
+        assert_eq!(days_in_range(days), days >= 1 && days <= MAX_DAYS);
+    }
+
+    /// No overflow and no panic for all `i64` inputs. The unit tests check
+    /// the day count, because Kani is slow on proofs about the quotient of a
+    /// 128-bit division.
+    #[kani::proof]
+    fn ca_expiry_all_inputs() {
+        let ca_not_after: i64 = kani::any();
+        let not_after: i64 = kani::any();
+        let now: i64 = kani::any();
+        match ca_expiry(ca_not_after, not_after, now) {
+            CaExpiry::Ok => assert!(not_after <= ca_not_after),
+            CaExpiry::CaExpired => assert!(not_after > ca_not_after),
+            CaExpiry::TooLate { max_days } => {
+                assert!(not_after > ca_not_after);
+                assert!(max_days >= 1);
+            }
+        }
+        kani::cover!(ca_expiry(ca_not_after, not_after, now) == CaExpiry::CaExpired);
+        kani::cover!(matches!(
+            ca_expiry(ca_not_after, not_after, now),
+            CaExpiry::TooLate { max_days } if max_days > i128::from(i64::MAX) / 86_400
+        ));
     }
 }

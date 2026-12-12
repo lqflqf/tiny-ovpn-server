@@ -58,3 +58,27 @@ pub fn now() -> i64 {
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
+
+/// Helpers for the Kani proofs.
+#[cfg(kani)]
+mod kani_util {
+    /// An arbitrary number with exactly `N` decimal digits (leading zeros are
+    /// possible), and its text. Kani is slow on division, so this function
+    /// makes the digits first.
+    pub fn any_decimal<const N: usize>() -> (u64, String) {
+        let digits: [u8; N] = kani::any_where(|d: &[u8; N]| d.iter().all(|x| *x < 10));
+        let mut value = 0;
+        let mut text = String::with_capacity(N);
+        for d in digits {
+            value = value * 10 + u64::from(d);
+            text.push(char::from(b'0' + d));
+        }
+        (value, text)
+    }
+
+    /// Bytes `[..len]` of an arbitrary array, as UTF-8. `len` is arbitrary.
+    pub fn any_str<const N: usize>(bytes: &[u8; N]) -> Option<&str> {
+        let len: usize = kani::any_where(|l| *l <= N);
+        std::str::from_utf8(&bytes[..len]).ok()
+    }
+}
