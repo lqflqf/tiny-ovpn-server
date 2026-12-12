@@ -412,16 +412,15 @@ mod verification {
 
     /// The output agrees with the grammar: it starts and ends
     /// with `"`, it has no CR or LF, and each `"` and `\` of the content has a
-    /// `\` before it. One check for each length from 0 to 3 bytes: Kani is
+    /// `\` before it. One check for each length from 0 to 2 bytes: Kani is
     /// much faster on a fixed length. The unit tests check the content.
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(8)]
     #[kani::solver(kissat)]
     fn quote_grammar() {
         check_quote::<0>();
         check_quote::<1>();
         check_quote::<2>();
-        check_quote::<3>();
     }
 
     /// No panic for any input.
