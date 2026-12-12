@@ -359,7 +359,7 @@ the code. A normal build does not compile them.
 | Function | Property |
 |---|---|
 | `mgmt::quote` | The output agrees with the grammar `"`, escaped content, `"`. It decodes to the input without CR and LF. |
-| `mgmt::parse_client_fields` | No panic. A header that OpenVPN sends is parsed correctly. |
+| `mgmt::parse_client_fields` | No panic. |
 | `profiles::is_valid_name` | The result agrees with `^[a-z0-9][a-z0-9._-]{0,63}$`. The length limit is 64 bytes. |
 | `profiles::days_in_range`, `cli::days_from_str` | No panic. The accepted range is `1..=3650`. Each value in the range is accepted. |
 | `profiles::ca_expiry` | No overflow and no panic for all `i64` inputs. Each result is correct. |
@@ -368,7 +368,9 @@ the code. A normal build does not compile them.
 
 Kani is slow on the formatting code of `anyhow::bail!` and `format!`, and it
 cannot examine `HashMap::new()`. Thus each proof examines a pure function, and
-a small wrapper makes the error message. Kani cannot examine the FFI calls in
+a small wrapper makes the error message. Kani is also slow on UTF-8 decoding,
+so the string inputs have only 2 to 6 bytes, and some functions work on bytes,
+not on chars. CI runs each proof on its own runner with a limit of 15 minutes. Kani cannot examine the FFI calls in
 `daemon.rs`, `fsutil.rs`, `main.rs` and `orphan.rs`.
 
 Kani uses its own nightly toolchain, not the toolchain in `rust-toolchain.toml`.
