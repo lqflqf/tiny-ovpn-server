@@ -151,21 +151,27 @@ pub fn quote(s: &str) -> String {
     String::from_utf8(quote_bytes(s.as_bytes())).unwrap_or_default()
 }
 
-/// The bytes of [`quote`]: `"`, the content with `\` before each `"` and `\`
-/// and with no CR or LF, then `"`.
+/// The bytes of [`quote`]: `"`, the escape of each byte (see
+/// [`escape_byte`]), then `"`.
 fn quote_bytes(s: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() + 2);
+    let mut out = Vec::with_capacity(2 * s.len() + 2);
     out.push(b'"');
     for &b in s {
-        if b == b'"' || b == b'\\' {
-            out.push(b'\\');
-        }
-        if b != b'\n' && b != b'\r' {
-            out.push(b);
-        }
+        let (escaped, len) = escape_byte(b);
+        out.extend_from_slice(&escaped[..len]);
     }
     out.push(b'"');
     out
+}
+
+/// The escape of one byte for [`quote`], and its length: nothing for CR and
+/// LF, `\` and the byte for `"` and `\`, and the byte for all other bytes.
+fn escape_byte(b: u8) -> ([u8; 2], usize) {
+    match b {
+        b'\n' | b'\r' => ([0, 0], 0),
+        b'"' | b'\\' => ([b'\\', b], 2),
+        _ => ([b, 0], 1),
+    }
 }
 
 /// Command: authorize a client without client-connect configuration.
@@ -383,50 +389,22 @@ mod verification {
     use super::*;
     use crate::kani_util::any_str;
 
-    /// True if `q` agrees with the grammar of a quoted string: `"`, then
-    /// bytes other than `"`, `\`, CR and LF or the escapes `\"` and `\\`,
-    /// then `"`. The check works on bytes: all special characters are ASCII,
-    /// and no byte of a multi-byte UTF-8 character is ASCII.
-    fn agrees_with_grammar(q: &[u8]) -> bool {
-        let Some(inner) = q.strip_prefix(b"\"").and_then(|r| r.strip_suffix(b"\"")) else {
-            return false;
-        };
-        let mut bytes = inner.iter();
-        while let Some(&b) = bytes.next() {
-            match b {
-                b'\\' => {
-                    if !matches!(bytes.next(), Some(b'"' | b'\\')) {
-                        return false;
-                    }
-                }
-                b'"' | b'\n' | b'\r' => return false,
-                _ => {}
-            }
-        }
-        true
-    }
-
-    fn check_quote<const N: usize>() {
-        let bytes: [u8; N] = kani::any();
-        assert!(agrees_with_grammar(&quote_bytes(&bytes)));
-        let has = |c: u8| bytes.contains(&c);
-        kani::cover!(has(b'"') && has(b'\\'));
-        kani::cover!(has(b'\n') && has(b'\r'));
-    }
-
-    /// The output of `quote_bytes` agrees with the grammar: it starts and
-    /// ends with `"`, it has no CR or LF, and each `"` and `\` of the content
-    /// has a `\` before it. The input is arbitrary bytes, not only UTF-8. One
-    /// check for each length from 0 to 4 bytes: Kani is much faster on a
-    /// fixed length.
+    /// The escape of each byte is correct. Thus the output of `quote_bytes`
+    /// (`"`, the escapes in order, `"`) starts and ends with `"`, has no CR or
+    /// LF, and has a `\` before each `"` and `\` of the content: each escape
+    /// is one byte other than `"`, `\`, CR and LF, or `\` and one of `"` and
+    /// `\`. Kani is very slow on the complete function, because the length of
+    /// the output depends on the input. The unit tests check it.
     #[kani::proof]
-    #[kani::unwind(11)]
-    fn quote_grammar() {
-        check_quote::<0>();
-        check_quote::<1>();
-        check_quote::<2>();
-        check_quote::<3>();
-        check_quote::<4>();
+    fn quote_escape_byte() {
+        let b: u8 = kani::any();
+        let (escaped, len) = escape_byte(b);
+        assert!(len <= 2);
+        match len {
+            0 => assert!(b == b'\n' || b == b'\r'),
+            1 => assert!(escaped[0] == b && !matches!(b, b'"' | b'\\' | b'\n' | b'\r')),
+            _ => assert!(escaped[0] == b'\\' && escaped[1] == b && matches!(b, b'"' | b'\\')),
+        }
     }
 
     /// No panic for any input.

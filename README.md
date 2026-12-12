@@ -358,7 +358,7 @@ the code. A normal build does not compile them.
 
 | Function | Property |
 |---|---|
-| `mgmt::quote` | The output agrees with the grammar `"`, escaped content, `"`: no CR or LF, and each `"` and `\` of the content has a `\` before it. |
+| `mgmt::quote` | Each byte is escaped correctly: CR and LF are removed, and `"` and `\` get a `\` before them. Thus the output is `"`, escaped content, `"`. |
 | `mgmt::parse_client_fields` | No panic. |
 | `profiles::is_valid_name` | The result agrees with `^[a-z0-9][a-z0-9._-]{0,63}$`. The length limit is 64 bytes. |
 | `profiles::days_in_range`, `cli::days_from_str` | No panic. The accepted range is `1..=3650`. Each value in the range is accepted. |
