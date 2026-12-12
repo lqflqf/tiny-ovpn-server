@@ -116,7 +116,8 @@ jobs:
           key: kani-build-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: kani-build-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-
       - name: Run the proofs
-        run: cargo kani --jobs 4
+        # Parallel runs need the terse output format.
+        run: cargo kani --jobs 4 --output-format terse
       # Caches from pull requests are not visible to other branches.
       - name: Save the Kani build
         if: ${{ github.ref == 'refs/heads/main' }}
