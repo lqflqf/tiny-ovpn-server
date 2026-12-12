@@ -146,13 +146,19 @@ fn random_serial() -> Result<SerialNumber> {
 /// Normal form of a hex string from OpenVPN (`0a:1b:...`) or from this module:
 /// lowercase, no separators, no leading zeros.
 pub fn normalize_hex(s: &str) -> String {
-    let h = normalize_fingerprint(s);
-    let zeros = h.bytes().take_while(|b| *b == b'0').count();
-    if zeros == h.len() {
-        "0".into()
-    } else {
-        h[zeros..].into()
+    // One pass over the bytes, as in normalize_fingerprint. Skip the zeros
+    // before the first other digit. Kani is slow on a slice at a computed index.
+    let mut out = String::new();
+    for b in s.bytes().filter(u8::is_ascii_hexdigit) {
+        if b == b'0' && out.is_empty() {
+            continue;
+        }
+        out.push(char::from(b.to_ascii_lowercase()));
     }
+    if out.is_empty() {
+        out.push('0');
+    }
+    out
 }
 
 /// Normal form of a fingerprint: lowercase hex, no separators.
@@ -311,6 +317,8 @@ mod tests {
     fn hex_normal_form() {
         assert_eq!(normalize_hex("0a:1B:ff"), "a1bff");
         assert_eq!(normalize_hex("00"), "0");
+        assert_eq!(normalize_hex(""), "0");
+        assert_eq!(normalize_hex("00:0a:00"), "a00");
         assert_eq!(normalize_fingerprint("AA:bb:0C"), "aabb0c");
     }
 

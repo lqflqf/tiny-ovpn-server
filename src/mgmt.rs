@@ -124,23 +124,21 @@ fn parse_client_header(rest: &str) -> Option<ClientEvent> {
 
 /// Parse `KIND,CID[,KID]` of a `>CLIENT:` line. CONNECT and REAUTH have a KID.
 fn parse_client_fields(rest: &str) -> Option<(ClientEventKind, u64, Option<u64>)> {
-    #[allow(
-        clippy::manual_pattern_char_comparison,
-        reason = "the char pattern uses an aligned memchr, and Kani is very slow on it"
-    )]
-    let mut parts = rest.split(|c| c == ',');
+    // Work on bytes: the management interface sends ASCII, and Kani is very
+    // slow on UTF-8 decoding and on the Unicode whitespace of `str::trim`.
+    let mut parts = rest.as_bytes().split(|b| *b == b',');
     let kind = match parts.next()? {
-        "CONNECT" => ClientEventKind::Connect,
-        "REAUTH" => ClientEventKind::Reauth,
-        "ESTABLISHED" => ClientEventKind::Established,
-        "DISCONNECT" => ClientEventKind::Disconnect,
+        b"CONNECT" => ClientEventKind::Connect,
+        b"REAUTH" => ClientEventKind::Reauth,
+        b"ESTABLISHED" => ClientEventKind::Established,
+        b"DISCONNECT" => ClientEventKind::Disconnect,
         _ => return None,
     };
-    let cid = parts.next()?.trim().parse().ok()?;
+    let number =
+        |part: &[u8]| -> Option<u64> { std::str::from_utf8(part.trim_ascii()).ok()?.parse().ok() };
+    let cid = number(parts.next()?)?;
     let kid = match kind {
-        ClientEventKind::Connect | ClientEventKind::Reauth => {
-            Some(parts.next()?.trim().parse().ok()?)
-        }
+        ClientEventKind::Connect | ClientEventKind::Reauth => Some(number(parts.next()?)?),
         _ => None,
     };
     Some((kind, cid, kid))
