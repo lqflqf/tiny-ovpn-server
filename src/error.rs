@@ -5,7 +5,7 @@
 //! the daemon does not restart in a loop.
 
 /// Exit code for fatal errors.
-pub const EXIT_FATAL: i32 = 100;
+pub const EXIT_FATAL: u8 = 100;
 
 /// An error that must stop the container.
 #[derive(Debug, thiserror::Error)]

@@ -20,6 +20,7 @@ pub const TCP_MSS: u16 = 1360;
 pub const CLIENT_IPV6: &str = "fd00:7476:706e::2/64 fd00:7476:706e::1";
 
 /// Render the OpenVPN server configuration.
+// ohmyrust:allow RAW_BOOL_PARAM reason="the bool is the disable-dco state of the daemon, with the same name"
 pub fn server_conf(paths: &Paths, disable_dco: bool) -> String {
     let p = |path: std::path::PathBuf| path.to_string_lossy().into_owned();
     let mut s = String::new();

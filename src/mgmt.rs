@@ -158,6 +158,7 @@ pub fn cmd_client_auth(cid: u64, kid: u64) -> String {
 }
 
 /// Command: deny a client. With `temporary`, clients 2.6 and later try again.
+// ohmyrust:allow RAW_BOOL_PARAM reason="the bool adds the TEMP keyword of client-deny, and the doc comment names it"
 pub fn cmd_client_deny(cid: u64, kid: u64, reason: &str, temporary: bool) -> String {
     if temporary {
         format!("client-deny {cid} {kid} {} \"TEMP\"", quote(reason))
@@ -167,6 +168,7 @@ pub fn cmd_client_deny(cid: u64, kid: u64, reason: &str, temporary: bool) -> Str
 }
 
 /// Command: disconnect a client. With `halt`, the client does not reconnect.
+// ohmyrust:allow RAW_BOOL_PARAM reason="the bool adds the HALT keyword of client-kill, and the doc comment names it"
 pub fn cmd_client_kill(cid: u64, halt: bool) -> String {
     if halt {
         format!("client-kill {cid} HALT")

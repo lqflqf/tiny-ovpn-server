@@ -1,0 +1,69 @@
+# Checks for each commit: format, lints, tests and the ohmyrust audit.
+# pr.yml and main.yml call this workflow.
+name: ci
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: rust
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Caches from pull requests are not visible to other branches.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  ohmyrust:
+    name: ohmyrust
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      # Examine each new version before you change this value.
+      OHMYRUST_VERSION: 0.5.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore ohmyrust
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/ohmyrust
+          key: ohmyrust-${{ env.OHMYRUST_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Install ohmyrust
+        if: steps.cache.outputs.cache-hit != 'true'
+        # Install outside the repository, so that rust-toolchain.toml does not apply.
+        working-directory: ${{ runner.temp }}
+        run: cargo install --locked ohmyrust --version "$OHMYRUST_VERSION"
+      # The action installs ohmyrust only if it is not on PATH, so the pinned
+      # version above is used. The action ignores receipt errors, so no receipt.
+      - name: Audit
+        uses: agnogad/ohmyrust@2b9630b6db5f7510e5e40d2660217bc18c85355f # v0.5.0
+        with:
+          strict: "true"
+          min-score: "100"
+          sarif: "true"
+          receipt: "false"
+      - name: Upload SARIF
+        if: ${{ !cancelled() && hashFiles('ohmyrust.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: ohmyrust.sarif
+          category: ohmyrust

@@ -35,3 +35,21 @@ zeroize = "1.9.2"
 [dev-dependencies]
 pem = "4.0.0"
 tempfile = "3.27.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[lints.clippy]
+# Unsafe code and lint suppressions must have a reason.
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"
+# No panics in production code. clippy.toml permits them in tests.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+# Casts that can lose data.
+cast_possible_truncation = "warn"
+cast_precision_loss = "warn"
+cast_sign_loss = "warn"
+cast_lossless = "warn"

@@ -71,9 +71,24 @@ fn atomic_write_with(
         Ok(())
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        remove_file_logged(&tmp);
     }
     result
+}
+
+/// Delete a file. A file that does not exist is not an error. Log other
+/// errors with the path only, because the file can contain a secret.
+pub fn remove_file_logged(path: &Path) {
+    log_remove_error(path, fs::remove_file(path));
+}
+
+/// Log the result of a file deletion, as [`remove_file_logged`] does.
+pub fn log_remove_error(path: &Path, result: std::io::Result<()>) {
+    if let Err(e) = result
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %path.display(), error = %e, "cannot delete a file");
+    }
 }
 
 /// Create a directory (and its parents) and set its mode.
@@ -116,7 +131,10 @@ pub fn is_tmpfs(path: &Path) -> Result<bool> {
     }
     // SAFETY: statfs returned 0, so `st` is initialized.
     let st = unsafe { st.assume_init() };
-    #[allow(clippy::unnecessary_cast)]
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "the type of f_type is different on each target, and the cast is necessary on some targets"
+    )]
     Ok(st.f_type as i64 == TMPFS_MAGIC)
 }
 

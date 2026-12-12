@@ -291,6 +291,47 @@ TOVPN_TEST_OPENVPN=/path/to/openvpn cargo test -- --ignored tls_crypt_v2
 sudo unshare -n env "PATH=$PATH" TOVPN_TEST_NFT=1 cargo test -- --ignored nft_syntax
 ```
 
+`Cargo.toml` sets strict clippy lints. Production code must not use `unwrap()`,
+`expect()` or `panic!()`. Each `unsafe` block must have a `// SAFETY:` comment,
+and each `#[allow(...)]` must have a `reason`. `clippy.toml` permits panics in
+tests.
+
+### ohmyrust audit
+
+[ohmyrust](https://github.com/agnogad/ohmyrust) is a static audit. It finds
+problems that clippy does not find, for example a `Result` that `let _ = ...`
+ignores. CI uses version 0.5.0. Install the same version:
+
+```sh
+cargo install --locked ohmyrust --version 0.5.0
+ohmyrust audit --strict --min-score 100
+```
+
+The audit must have no findings. If a finding is a false positive, add an
+inline waiver with a reason on the line before the finding:
+
+```rust
+// ohmyrust:allow RAW_BOOL_PARAM reason="the bool adds the HALT keyword"
+```
+
+Do not use `ohmyrust waive`, because it records a waiver for a full file. The
+local output (`.ohmyrust/`, `ohmyrust.sarif`) is not in the repository.
+
+### Branches and CI
+
+`main` is the default branch. Only pull requests change `main`, with a squash
+merge. Make a short-lived branch from `main` (for example `dev`, `fix/...` or
+`issue-N-...`) and open a pull request to `main`. CI does not run on a push to
+a branch. Open a draft pull request to get CI.
+
+| Workflow | Trigger | Jobs |
+|---|---|---|
+| `pr.yml` | Pull request to `main` | `ci / rust`, `ci / ohmyrust` |
+| `main.yml` | Push to `main` | The same jobs. Code scanning uses this result. |
+
+`ci.yml` contains the jobs. The `ohmyrust` job uploads its SARIF file to code
+scanning, also when the audit fails.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

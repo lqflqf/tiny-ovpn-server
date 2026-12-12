@@ -11,6 +11,7 @@ pub mod fsutil;
 pub mod logging;
 pub mod mgmt;
 pub mod openvpn;
+pub mod orphan;
 pub mod paths;
 pub mod pki;
 pub mod profiles;
