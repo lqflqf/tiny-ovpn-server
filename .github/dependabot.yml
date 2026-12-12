@@ -1,0 +1,18 @@
+# Weekly updates. Examine the updates of ohmyrust and Kani by hand: their
+# versions are pinned in ci.yml, not by Dependabot.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    # One pull request for all version updates, so that one merge makes one
+    # release. Security updates stay separate.
+    groups:
+      cargo:
+        applies-to: version-updates
+        patterns: ["*"]
