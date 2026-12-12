@@ -391,3 +391,39 @@ mod tests {
         assert_eq!(crl.crl_number().unwrap().to_string(), "7");
     }
 }
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+    use crate::kani_util::any_str;
+
+    fn is_lower_hex(s: &str) -> bool {
+        s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    /// No panic. The function is idempotent. The result is lowercase hex
+    /// with no leading zero, or `0`.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn normalize_hex_idempotent() {
+        let bytes: [u8; 5] = kani::any();
+        let Some(s) = any_str(&bytes) else { return };
+        let once = normalize_hex(s);
+        assert_eq!(normalize_hex(&once), once);
+        assert!(!once.is_empty() && is_lower_hex(&once));
+        assert!(once == "0" || !once.starts_with('0'));
+        kani::cover!(s == "0A:0b" && once == "a0b");
+    }
+
+    /// No panic. The function is idempotent. The result is lowercase hex.
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn normalize_fingerprint_idempotent() {
+        let bytes: [u8; 5] = kani::any();
+        let Some(s) = any_str(&bytes) else { return };
+        let once = normalize_fingerprint(s);
+        assert_eq!(normalize_fingerprint(&once), once);
+        assert!(is_lower_hex(&once) && once.len() <= s.len());
+        kani::cover!(s == "0A:Bc" && once == "0abc");
+    }
+}

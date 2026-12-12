@@ -58,3 +58,33 @@ pub fn now() -> i64 {
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
+
+/// Helpers for the Kani proofs.
+#[cfg(kani)]
+mod kani_util {
+    /// Append `n` in decimal. Use this, not `format!`, because Kani is slow
+    /// on the formatting code.
+    pub fn push_decimal(out: &mut String, n: u64) {
+        let mut digits = [0u8; 20];
+        let mut len = 0;
+        let mut rest = n;
+        loop {
+            digits[len] = b'0' + (rest % 10) as u8;
+            len += 1;
+            rest /= 10;
+            if rest == 0 {
+                break;
+            }
+        }
+        while len > 0 {
+            len -= 1;
+            out.push(char::from(digits[len]));
+        }
+    }
+
+    /// Bytes `[..len]` of an arbitrary array, as UTF-8. `len` is arbitrary.
+    pub fn any_str<const N: usize>(bytes: &[u8; N]) -> Option<&str> {
+        let len: usize = kani::any_where(|l| *l <= N);
+        std::str::from_utf8(&bytes[..len]).ok()
+    }
+}

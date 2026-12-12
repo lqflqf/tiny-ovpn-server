@@ -113,6 +113,17 @@ impl Parser {
 }
 
 fn parse_client_header(rest: &str) -> Option<ClientEvent> {
+    let (kind, cid, kid) = parse_client_fields(rest)?;
+    Some(ClientEvent {
+        kind,
+        cid,
+        kid,
+        env: HashMap::new(),
+    })
+}
+
+/// Parse `KIND,CID[,KID]` of a `>CLIENT:` line. CONNECT and REAUTH have a KID.
+fn parse_client_fields(rest: &str) -> Option<(ClientEventKind, u64, Option<u64>)> {
     let mut parts = rest.split(',');
     let kind = match parts.next()? {
         "CONNECT" => ClientEventKind::Connect,
@@ -128,12 +139,7 @@ fn parse_client_header(rest: &str) -> Option<ClientEvent> {
         }
         _ => None,
     };
-    Some(ClientEvent {
-        kind,
-        cid,
-        kid,
-        env: HashMap::new(),
-    })
+    Some((kind, cid, kid))
 }
 
 /// Quote a string for a management command.
@@ -327,5 +333,83 @@ mod tests {
         );
         assert_eq!(cmd_client_kill(4, true), "client-kill 4 HALT");
         assert_eq!(cmd_client_kill(4, false), "client-kill 4");
+    }
+}
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+    use crate::kani_util::{any_str, push_decimal};
+
+    /// Decode the output of [`quote`]. Return `None` if the text does not
+    /// agree with the grammar: `"`, then characters other than `"`, `\`, CR
+    /// and LF or the escapes `\"` and `\\`, then `"`.
+    fn unquote(q: &str) -> Option<String> {
+        let inner = q.strip_prefix('"')?.strip_suffix('"')?;
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.next()? {
+                    e @ ('"' | '\\') => out.push(e),
+                    _ => return None,
+                },
+                '"' | '\n' | '\r' => return None,
+                c => out.push(c),
+            }
+        }
+        Some(out)
+    }
+
+    /// The output agrees with the grammar of `unquote`, and decodes to the
+    /// input without CR and LF.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn quote_round_trip() {
+        let bytes: [u8; 4] = kani::any();
+        let Some(s) = any_str(&bytes) else { return };
+        let q = quote(s);
+        let expected: String = s.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
+        assert_eq!(unquote(&q), Some(expected));
+        kani::cover!(s.contains('"') && s.contains('\\'));
+        kani::cover!(s.contains('\n') && s.contains('\r'));
+        kani::cover!(s.chars().count() == 1 && s.len() == 4);
+    }
+
+    /// No panic for any input.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn client_fields_no_panic() {
+        let bytes: [u8; 8] = kani::any();
+        let Some(s) = any_str(&bytes) else { return };
+        let r = parse_client_fields(s);
+        kani::cover!(r.is_none());
+    }
+
+    /// A header that OpenVPN sends is parsed correctly.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn client_fields_round_trip() {
+        let (kind, name) = match kani::any_where(|k: &u8| *k < 4) {
+            0 => (ClientEventKind::Connect, "CONNECT"),
+            1 => (ClientEventKind::Reauth, "REAUTH"),
+            2 => (ClientEventKind::Established, "ESTABLISHED"),
+            _ => (ClientEventKind::Disconnect, "DISCONNECT"),
+        };
+        let cid = u64::from(kani::any::<u16>());
+        let kid = u64::from(kani::any::<u8>());
+        let has_kid = matches!(kind, ClientEventKind::Connect | ClientEventKind::Reauth);
+        let mut line = String::from(name);
+        line.push(',');
+        push_decimal(&mut line, cid);
+        if has_kid {
+            line.push(',');
+            push_decimal(&mut line, kid);
+        }
+        assert_eq!(
+            parse_client_fields(&line),
+            Some((kind, cid, has_kid.then_some(kid)))
+        );
+        kani::cover!(kind == ClientEventKind::Reauth && cid == 65_535);
     }
 }

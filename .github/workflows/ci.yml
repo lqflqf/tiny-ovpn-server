@@ -67,3 +67,60 @@ jobs:
         with:
           sarif_file: ohmyrust.sarif
           category: ohmyrust
+
+  kani:
+    name: kani
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      # Examine each new version before you change these values. Kani does not
+      # publish a digest, so KANI_BUNDLE_SHA256 is the SHA256 of the release
+      # asset kani-<version>-x86_64-unknown-linux-gnu.tar.gz.
+      KANI_VERSION: 0.68.0
+      KANI_BUNDLE_SHA256: 32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
+      # The toolchain of the Kani release (rust-toolchain.toml of kani-0.68.0).
+      KANI_TOOLCHAIN: nightly-2026-08-21-x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
+      - name: Restore Kani
+        id: kani-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+            ~/.kani
+            ~/.rustup/toolchains/${{ env.KANI_TOOLCHAIN }}
+          key: kani-${{ env.KANI_VERSION }}-${{ env.KANI_BUNDLE_SHA256 }}-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        # Install outside the repository, so that rust-toolchain.toml does not apply.
+        working-directory: ${{ runner.temp }}
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          curl -fsSL --retry 3 -o kani.tar.gz \
+            "https://github.com/model-checking/kani/releases/download/kani-$KANI_VERSION/kani-$KANI_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$KANI_BUNDLE_SHA256  kani.tar.gz" | sha256sum -c -
+          cargo kani setup --use-local-bundle kani.tar.gz
+          rm kani.tar.gz
+      - name: Restore the Kani build
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/kani
+          key: kani-build-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: kani-build-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-
+      - name: Run the proofs
+        run: cargo kani --jobs 4
+      # Caches from pull requests are not visible to other branches.
+      - name: Save the Kani build
+        if: ${{ github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/kani
+          key: kani-build-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}

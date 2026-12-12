@@ -289,15 +289,28 @@ async fn daemon_request(paths: &Paths, req: &Request) -> Result<Value> {
 
 /// Parse `--expires`: a number of days, with an optional `d` suffix (`365d`).
 pub fn parse_days(value: &str) -> Result<i64, String> {
+    days_from_str(value).map_err(|e| match e {
+        DaysError::NotANumber => format!("'{value}' is not a number of days, for example 365d"),
+        DaysError::OutOfRange => {
+            format!("the lifetime must be from 1 to {} days", profiles::MAX_DAYS)
+        }
+    })
+}
+
+/// Error of [`days_from_str`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaysError {
+    NotANumber,
+    OutOfRange,
+}
+
+/// Parse a number of days with an optional `d` suffix. The result is from 1
+/// to [`profiles::MAX_DAYS`].
+fn days_from_str(value: &str) -> Result<i64, DaysError> {
     let digits = value.strip_suffix('d').unwrap_or(value);
-    let days: i64 = digits
-        .parse()
-        .map_err(|_| format!("'{value}' is not a number of days, for example 365d"))?;
-    if !(1..=profiles::MAX_DAYS).contains(&days) {
-        return Err(format!(
-            "the lifetime must be from 1 to {} days",
-            profiles::MAX_DAYS
-        ));
+    let days: i64 = digits.parse().map_err(|_| DaysError::NotANumber)?;
+    if !profiles::days_in_range(days) {
+        return Err(DaysError::OutOfRange);
     }
     Ok(days)
 }
@@ -602,3 +615,37 @@ fn format_time(ts: i64) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+    use crate::kani_util::{any_str, push_decimal};
+
+    /// No panic. A result is in `1..=MAX_DAYS`.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn days_from_str_range() {
+        let bytes: [u8; 6] = kani::any();
+        let Some(s) = any_str(&bytes) else { return };
+        let r = days_from_str(s);
+        if let Ok(days) = r {
+            assert!(days >= 1 && days <= profiles::MAX_DAYS);
+        }
+        kani::cover!(r == Ok(profiles::MAX_DAYS));
+        kani::cover!(r == Err(DaysError::OutOfRange));
+        kani::cover!(r == Err(DaysError::NotANumber));
+    }
+
+    /// Each value in `1..=MAX_DAYS` is accepted, with and without `d`.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn days_from_str_accepts_range() {
+        let days: i64 = kani::any_where(|d| (1..=profiles::MAX_DAYS).contains(d));
+        let mut s = String::new();
+        push_decimal(&mut s, days.unsigned_abs());
+        if kani::any() {
+            s.push('d');
+        }
+        assert_eq!(days_from_str(&s), Ok(days));
+    }
+}

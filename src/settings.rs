@@ -221,3 +221,43 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod verification {
+    use super::*;
+    use crate::kani_util::any_str;
+
+    /// No panic. If the result is true, each label has 1 to 63 bytes, has
+    /// only letters, digits and `-`, and does not start or end with `-`.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn hostname_labels() {
+        let bytes: [u8; 7] = kani::any();
+        let Some(s) = any_str(&bytes) else { return };
+        let ok = is_hostname(s);
+        if ok {
+            for label in s.split('.') {
+                assert!(!label.is_empty() && label.len() <= 63);
+                assert!(!label.starts_with('-') && !label.ends_with('-'));
+                assert!(
+                    label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                );
+            }
+        }
+        kani::cover!(ok && s == "a-b.c1");
+        kani::cover!(!ok && s.ends_with('-'));
+    }
+
+    /// The label length limit is 63 bytes, also for the last label.
+    #[kani::proof]
+    #[kani::unwind(70)]
+    fn hostname_label_length_limit() {
+        let len: usize = kani::any_where(|l| *l == 63 || *l == 64);
+        let mut host = String::from("x.");
+        host.push_str(&"a".repeat(len));
+        assert_eq!(is_hostname(&host), len == 63);
+        assert_eq!(is_hostname(&host[2..]), len == 63);
+    }
+}
