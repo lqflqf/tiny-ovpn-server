@@ -349,6 +349,39 @@ inline waiver with a reason on the line before the finding:
 Do not use `ohmyrust waive`, because it records a waiver for a full file. The
 local output (`.ohmyrust/`, `ohmyrust.sarif`) is not in the repository.
 
+### Kani proofs
+
+[Kani](https://github.com/model-checking/kani) is a model checker. It proves
+properties of the pure parse and check functions for all inputs up to a fixed
+length. The proofs are in the `#[cfg(kani)] mod verification` modules, next to
+the code. A normal build does not compile them.
+
+| Function | Property |
+|---|---|
+| `mgmt::quote` | The output agrees with the grammar `"`, escaped content, `"`. It decodes to the input without CR and LF. |
+| `mgmt::parse_client_fields` | No panic. |
+| `profiles::is_valid_name` | The result agrees with `^[a-z0-9][a-z0-9._-]{0,63}$`. The length limit is 64 bytes. |
+| `profiles::days_in_range`, `cli::days_from_str` | No panic. The accepted range is `1..=3650`. Each value in the range is accepted. |
+| `profiles::ca_expiry` | No overflow and no panic for all `i64` inputs. Each result is correct. |
+| `settings::is_hostname` | No panic. Each label of an accepted name has 1 to 63 bytes and does not start or end with `-`. |
+| `pki::normalize_hex`, `pki::normalize_fingerprint` | No panic. The function is idempotent. |
+
+Kani is slow on the formatting code of `anyhow::bail!` and `format!`, and it
+cannot examine `HashMap::new()`. Thus each proof examines a pure function, and
+a small wrapper makes the error message. Kani is also slow on UTF-8 decoding,
+so the string inputs have only 2 to 6 bytes, and some functions work on bytes,
+not on chars. CI runs each proof on its own runner with a limit of 15 minutes. Kani cannot examine the FFI calls in
+`daemon.rs`, `fsutil.rs`, `main.rs` and `orphan.rs`.
+
+Kani uses its own nightly toolchain, not the toolchain in `rust-toolchain.toml`.
+CI uses version 0.68.0. Install the same version and run the proofs:
+
+```sh
+cargo install --locked kani-verifier --version 0.68.0
+cargo kani setup
+cargo kani
+```
+
 ### Branches and CI
 
 `main` is the default branch. Only pull requests change `main`, with a squash
@@ -358,7 +391,7 @@ a branch. Open a draft pull request to get CI.
 
 | Workflow | Trigger | Jobs |
 |---|---|---|
-| `pr.yml` | Pull request to `main` | `ci / rust`, `ci / ohmyrust`, `image-ok` |
+| `pr.yml` | Pull request to `main` | `ci / rust`, `ci / ohmyrust`, `ci / kani`, `image-ok` |
 | `main.yml` | Push to `main` | The `ci` jobs. Code scanning uses this result. |
 | `image.yml` | Called by `pr.yml`, or manual | Image build, smoke test and end-to-end test on amd64 and arm64 |
 
