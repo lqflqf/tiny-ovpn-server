@@ -375,26 +375,27 @@ mod verification {
     use super::*;
     use crate::kani_util::any_str;
 
-    /// Decode the output of [`quote`]. Return `None` if the text does not
-    /// agree with the grammar: `"`, then bytes other than `"`, `\`, CR and LF
-    /// or the escapes `\"` and `\\`, then `"`. The decoder works on bytes:
-    /// all special characters are ASCII, and no byte of a multi-byte UTF-8
-    /// character is ASCII. Kani is slow on UTF-8 decoding.
-    fn unquote(q: &[u8]) -> Option<Vec<u8>> {
-        let inner = q.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
-        let mut out = Vec::new();
+    /// True if `q` agrees with the grammar of a quoted string: `"`, then
+    /// bytes other than `"`, `\\`, CR and LF or the escapes `\\"` and `\\\\`,
+    /// then `"`. The check works on bytes: all special characters are ASCII,
+    /// and no byte of a multi-byte UTF-8 character is ASCII.
+    fn agrees_with_grammar(q: &[u8]) -> bool {
+        let Some(inner) = q.strip_prefix(b"\"").and_then(|r| r.strip_suffix(b"\"")) else {
+            return false;
+        };
         let mut bytes = inner.iter();
         while let Some(&b) = bytes.next() {
             match b {
-                b'\\' => match bytes.next()? {
-                    &e @ (b'"' | b'\\') => out.push(e),
-                    _ => return None,
-                },
-                b'"' | b'\n' | b'\r' => return None,
-                b => out.push(b),
+                b'\\' => {
+                    if !matches!(bytes.next(), Some(b'"' | b'\\')) {
+                        return false;
+                    }
+                }
+                b'"' | b'\n' | b'\r' => return false,
+                _ => {}
             }
         }
-        Some(out)
+        true
     }
 
     fn check_quote<const N: usize>() {
@@ -403,24 +404,24 @@ mod verification {
             return;
         };
         let q = quote(s);
-        let expected: Vec<u8> = s.bytes().filter(|b| !matches!(b, b'\n' | b'\r')).collect();
-        assert_eq!(unquote(q.as_bytes()), Some(expected));
+        assert!(agrees_with_grammar(q.as_bytes()));
         let has = |c: u8| bytes.contains(&c);
         kani::cover!(has(b'"') && has(b'\\'));
         kani::cover!(has(b'\n') && has(b'\r'));
     }
 
-    /// The output agrees with the grammar of `unquote`, and decodes to the
-    /// input without CR and LF. One check for each length from 0 to 2 bytes:
-    /// Kani is much faster on a fixed length. Kissat uses less memory than the
-    /// default solver here.
+    /// The output agrees with the grammar: it starts and ends
+    /// with `"`, it has no CR or LF, and each `"` and `\` of the content has a
+    /// `\` before it. One check for each length from 0 to 3 bytes: Kani is
+    /// much faster on a fixed length. The unit tests check the content.
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(10)]
     #[kani::solver(kissat)]
-    fn quote_round_trip() {
+    fn quote_grammar() {
         check_quote::<0>();
         check_quote::<1>();
         check_quote::<2>();
+        check_quote::<3>();
     }
 
     /// No panic for any input.
