@@ -12,6 +12,8 @@ permissions:
 
 jobs:
   bump:
+    # A manual run can select another branch. Compare only with main.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
