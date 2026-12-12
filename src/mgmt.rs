@@ -146,18 +146,22 @@ fn parse_client_fields(rest: &str) -> Option<(ClientEventKind, u64, Option<u64>)
 
 /// Quote a string for a management command.
 pub fn quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        if c == '"' || c == '\\' {
-            out.push('\\');
+    // Work on bytes: the special characters are ASCII, and no byte of a
+    // multi-byte UTF-8 character is ASCII. Kani is very slow on chars.
+    let mut out = Vec::with_capacity(s.len() + 2);
+    out.push(b'"');
+    for &b in s.as_bytes() {
+        if b == b'"' || b == b'\\' {
+            out.push(b'\\');
         }
-        if c != '\n' && c != '\r' {
-            out.push(c);
+        if b != b'\n' && b != b'\r' {
+            out.push(b);
         }
     }
-    out.push('"');
-    out
+    out.push(b'"');
+    // The bytes are valid UTF-8, because only ASCII bytes were added or
+    // removed. The Kani proof quote_grammar shows this for short inputs.
+    String::from_utf8(out).unwrap_or_default()
 }
 
 /// Command: authorize a client without client-connect configuration.
