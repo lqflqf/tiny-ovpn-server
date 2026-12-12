@@ -146,11 +146,17 @@ fn parse_client_fields(rest: &str) -> Option<(ClientEventKind, u64, Option<u64>)
 
 /// Quote a string for a management command.
 pub fn quote(s: &str) -> String {
-    // Work on bytes: the special characters are ASCII, and no byte of a
-    // multi-byte UTF-8 character is ASCII. Kani is very slow on chars.
+    // The bytes are valid UTF-8, because quote_bytes adds and removes only
+    // ASCII bytes, and no byte of a multi-byte UTF-8 character is ASCII.
+    String::from_utf8(quote_bytes(s.as_bytes())).unwrap_or_default()
+}
+
+/// The bytes of [`quote`]: `"`, the content with `\` before each `"` and `\`
+/// and with no CR or LF, then `"`.
+fn quote_bytes(s: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len() + 2);
     out.push(b'"');
-    for &b in s.as_bytes() {
+    for &b in s {
         if b == b'"' || b == b'\\' {
             out.push(b'\\');
         }
@@ -159,9 +165,7 @@ pub fn quote(s: &str) -> String {
         }
     }
     out.push(b'"');
-    // The bytes are valid UTF-8, because only ASCII bytes were added or
-    // removed. The Kani proof quote_grammar shows this for short inputs.
-    String::from_utf8(out).unwrap_or_default()
+    out
 }
 
 /// Command: authorize a client without client-connect configuration.
@@ -404,27 +408,25 @@ mod verification {
 
     fn check_quote<const N: usize>() {
         let bytes: [u8; N] = kani::any();
-        let Ok(s) = std::str::from_utf8(&bytes) else {
-            return;
-        };
-        let q = quote(s);
-        assert!(agrees_with_grammar(q.as_bytes()));
+        assert!(agrees_with_grammar(&quote_bytes(&bytes)));
         let has = |c: u8| bytes.contains(&c);
         kani::cover!(has(b'"') && has(b'\\'));
         kani::cover!(has(b'\n') && has(b'\r'));
     }
 
-    /// The output agrees with the grammar: it starts and ends
-    /// with `"`, it has no CR or LF, and each `"` and `\` of the content has a
-    /// `\` before it. One check for each length from 0 to 2 bytes: Kani is
-    /// much faster on a fixed length. The unit tests check the content.
+    /// The output of `quote_bytes` agrees with the grammar: it starts and
+    /// ends with `"`, it has no CR or LF, and each `"` and `\` of the content
+    /// has a `\` before it. The input is arbitrary bytes, not only UTF-8. One
+    /// check for each length from 0 to 4 bytes: Kani is much faster on a
+    /// fixed length.
     #[kani::proof]
-    #[kani::unwind(8)]
-    #[kani::solver(kissat)]
+    #[kani::unwind(11)]
     fn quote_grammar() {
         check_quote::<0>();
         check_quote::<1>();
         check_quote::<2>();
+        check_quote::<3>();
+        check_quote::<4>();
     }
 
     /// No panic for any input.
