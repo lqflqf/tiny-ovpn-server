@@ -1,10 +1,26 @@
-# Checks for each push to main. Code scanning compares the alerts of a pull
-# request with this analysis.
+# Each push to main: the ci jobs, then a release if an image input changed.
+# Code scanning compares the alerts of a pull request with the ci result here.
+#
+# A release builds and tests the image, publishes it as <OpenVPN version>-rN,
+# sha-<short> and latest, and publishes the GitHub release. To resume a failed
+# release, use "Re-run failed jobs": a re-run keeps the commit and the tag.
+# GITHUB_TOKEN cannot publish a release of a commit whose workflow files are
+# different from main. If a newer merge changed the workflows while a release
+# waited, that release fails in publish: delete its draft and release main.
+# workflow_dispatch releases the current main also if no image input changed.
 name: main
 
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+
+# One run at a time. The queue keeps all waiting runs, so that no release is
+# lost when several pull requests are merged quickly.
+concurrency:
+  group: main
+  cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -15,3 +31,109 @@ jobs:
     permissions:
       contents: read
       security-events: write
+
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.diff.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          # The files that change the image. pr.yml has the same list, and also
+          # the test files.
+          IMAGE_INPUTS: '^(Dockerfile|\.dockerignore|Cargo\.toml|Cargo\.lock|src/|docker/)'
+        run: |
+          if [ "$EVENT" = workflow_dispatch ] || [ -z "${BEFORE//0/}" ]; then
+            echo "image=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # --no-renames: a moved file counts at its old and its new path.
+          files=$(git diff --no-renames --name-only "$BEFORE" "$GITHUB_SHA")
+          printf '%s\n' "$files"
+          if printf '%s\n' "$files" | grep -qE "$IMAGE_INPUTS"; then
+            echo "image=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "image=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  version:
+    needs: [ci, changes]
+    # A manual run can select another branch. Release only main.
+    if: needs.changes.outputs.image == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      published: ${{ steps.version.outputs.published }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release.sh version
+
+  image:
+    needs: version
+    if: needs.version.outputs.published != 'true'
+    uses: ./.github/workflows/image.yml
+    with:
+      mode: release
+      version: ${{ needs.version.outputs.tag }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+
+  publish:
+    needs: [version, image]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: .github/scripts/release.sh publish
+
+  cleanup:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    # Old candidates use space only. A failure here does not stop a release.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release.sh cleanup

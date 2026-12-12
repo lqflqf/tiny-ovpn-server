@@ -36,11 +36,12 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-          # Keep this list the same as the paths of the release in main.yml.
-          IMAGE_INPUTS: '^(Dockerfile|\.dockerignore|docker-compose\.yml|Cargo\.toml|Cargo\.lock|src/|docker/|tests/image/|\.github/workflows/image\.yml$)'
+          # The image inputs of main.yml, and the image tests.
+          IMAGE_INPUTS: '^(Dockerfile|\.dockerignore|Cargo\.toml|Cargo\.lock|src/|docker/|tests/image/|\.github/workflows/image\.yml$)'
         run: |
           # A failed diff stops the job. It does not mean "no change".
-          files=$(git diff --name-only "$BASE...$HEAD")
+          # --no-renames: a moved file counts at its old and its new path.
+          files=$(git diff --no-renames --name-only "$BASE...$HEAD")
           printf '%s\n' "$files"
           if printf '%s\n' "$files" | grep -qE "$IMAGE_INPUTS"; then
             echo "image=true" >> "$GITHUB_OUTPUT"

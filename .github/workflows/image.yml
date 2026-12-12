@@ -1,18 +1,34 @@
 # Build and test the image on amd64 and arm64.
-# Test mode builds and tests the image and pushes nothing.
+#
+# mode test:    build, smoke test and end-to-end test. Push nothing.
+# mode release: push each architecture by digest, then test that digest. The
+#               merge job makes the multi-arch index as
+#               candidate-<run_id>-<attempt>, attests it and returns its digest.
 name: image
 
 on:
   workflow_call:
     inputs:
+      mode:
+        description: test or release
+        type: string
+        default: test
       version:
         description: Value of `tovpn --version`. The default is test-<short SHA>.
         type: string
         default: ""
+    outputs:
+      digest:
+        description: Digest of the candidate index (release mode only)
+        value: ${{ jobs.merge.outputs.digest }}
   workflow_dispatch:
 
-permissions:
-  contents: read
+# No permissions here: the jobs use the permissions of the caller. pr.yml
+# gives read access only. main.yml gives the permissions for the release.
+# A manual run uses the default (read).
+
+env:
+  REGISTRY_IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   build:
@@ -27,10 +43,9 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
-    permissions:
-      contents: read
     env:
       IMAGE: tovpn-test:${{ matrix.arch }}
+      RELEASE: ${{ inputs.mode == 'release' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,15 +60,36 @@ jobs:
           test -n "$openvpn"
           echo "openvpn=$openvpn" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GHCR
+        if: env.RELEASE == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          load: true
-          tags: ${{ env.IMAGE }}
           build-args: TOVPN_VERSION=${{ steps.version.outputs.tovpn }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=image-${{ matrix.arch }}
           cache-to: type=gha,scope=image-${{ matrix.arch }},mode=max
+          # Test mode: load into the local Docker. Release mode: push by digest only.
+          load: ${{ env.RELEASE != 'true' }}
+          tags: ${{ env.RELEASE != 'true' && env.IMAGE || '' }}
+          outputs: ${{ env.RELEASE == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.REGISTRY_IMAGE) || '' }}
+          provenance: false
+      - name: Pull the pushed digest
+        if: env.RELEASE == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker pull "$REGISTRY_IMAGE@$DIGEST"
+          docker tag "$REGISTRY_IMAGE@$DIGEST" "$IMAGE"
+          mkdir -p "$RUNNER_TEMP/digests"
+          echo "$DIGEST" > "$RUNNER_TEMP/digests/${{ matrix.arch }}"
       - name: Smoke test
         env:
           TOVPN_VERSION: ${{ steps.version.outputs.tovpn }}
@@ -64,3 +100,53 @@ jobs:
           # The kernel of the GitHub-hosted runners has the ovpn module.
           REQUIRE_DCO: "1"
         run: tests/image/e2e.sh "$IMAGE"
+      # Only a tested digest goes to the merge job.
+      - name: Save the digest
+        if: env.RELEASE == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}
+          # "Re-run failed jobs" works for 30 days and needs both digests.
+          retention-days: 30
+
+  merge:
+    if: inputs.mode == 'release'
+    needs: build
+    runs-on: ubuntu-24.04
+    outputs:
+      digest: ${{ steps.index.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Make the candidate index
+        id: index
+        env:
+          CANDIDATE: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          amd64=$(cat "$RUNNER_TEMP/digests/amd64")
+          arm64=$(cat "$RUNNER_TEMP/digests/arm64")
+          docker buildx imagetools create -t "$REGISTRY_IMAGE:$CANDIDATE" \
+            "$REGISTRY_IMAGE@$amd64" "$REGISTRY_IMAGE@$arm64"
+          manifest=$(docker buildx imagetools inspect "$REGISTRY_IMAGE:$CANDIDATE" --format '{{json .Manifest}}')
+          platforms=$(jq -r '[.manifests[].platform | .os + "/" + .architecture] | sort | join(",")' <<<"$manifest")
+          echo "platforms: $platforms"
+          [ "$platforms" = "linux/amd64,linux/arm64" ]
+          digest=$(jq -r .digest <<<"$manifest")
+          echo "candidate: $REGISTRY_IMAGE:$CANDIDATE@$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest the index
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY_IMAGE }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
