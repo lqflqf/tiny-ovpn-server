@@ -1,0 +1,1 @@
+rm -f /run/tovpn-fatal /run/tovpn-started
