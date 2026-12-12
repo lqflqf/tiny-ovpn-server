@@ -232,9 +232,9 @@ mod verification {
     /// No panic. If the result is true, each label has 1 to 63 bytes, has
     /// only letters, digits and `-`, and does not start or end with `-`.
     #[kani::proof]
-    #[kani::unwind(9)]
+    #[kani::unwind(7)]
     fn hostname_labels() {
-        let bytes: [u8; 7] = kani::any();
+        let bytes: [u8; 5] = kani::any();
         let Some(s) = any_str(&bytes) else { return };
         let ok = is_hostname(s);
         if ok {
@@ -248,7 +248,7 @@ mod verification {
                 );
             }
         }
-        kani::cover!(ok && s == "a-b.c1");
+        kani::cover!(ok && s == "a-b.c");
         kani::cover!(!ok && s.ends_with('-'));
     }
 

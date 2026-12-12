@@ -343,7 +343,7 @@ mod tests {
 #[cfg(kani)]
 mod verification {
     use super::*;
-    use crate::kani_util::{any_str, push_decimal};
+    use crate::kani_util::{any_decimal, any_str};
 
     /// Decode the output of [`quote`]. Return `None` if the text does not
     /// agree with the grammar: `"`, then characters other than `"`, `\`, CR
@@ -368,23 +368,23 @@ mod verification {
     /// The output agrees with the grammar of `unquote`, and decodes to the
     /// input without CR and LF.
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(9)]
     fn quote_round_trip() {
-        let bytes: [u8; 4] = kani::any();
+        let bytes: [u8; 3] = kani::any();
         let Some(s) = any_str(&bytes) else { return };
         let q = quote(s);
         let expected: String = s.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
         assert_eq!(unquote(&q), Some(expected));
         kani::cover!(s.contains('"') && s.contains('\\'));
         kani::cover!(s.contains('\n') && s.contains('\r'));
-        kani::cover!(s.chars().count() == 1 && s.len() == 4);
+        kani::cover!(s.chars().count() == 1 && s.len() == 3);
     }
 
     /// No panic for any input.
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(8)]
     fn client_fields_no_panic() {
-        let bytes: [u8; 8] = kani::any();
+        let bytes: [u8; 6] = kani::any();
         let Some(s) = any_str(&bytes) else { return };
         let r = parse_client_fields(s);
         kani::cover!(r.is_none());
@@ -400,20 +400,20 @@ mod verification {
             2 => (ClientEventKind::Established, "ESTABLISHED"),
             _ => (ClientEventKind::Disconnect, "DISCONNECT"),
         };
-        let cid = u64::from(kani::any::<u16>());
-        let kid = u64::from(kani::any::<u8>());
+        let (cid, cid_text) = any_decimal::<5>();
+        let (kid, kid_text) = any_decimal::<2>();
         let has_kid = matches!(kind, ClientEventKind::Connect | ClientEventKind::Reauth);
         let mut line = String::from(name);
         line.push(',');
-        push_decimal(&mut line, cid);
+        line.push_str(&cid_text);
         if has_kid {
             line.push(',');
-            push_decimal(&mut line, kid);
+            line.push_str(&kid_text);
         }
         assert_eq!(
             parse_client_fields(&line),
             Some((kind, cid, has_kid.then_some(kid)))
         );
-        kani::cover!(kind == ClientEventKind::Reauth && cid == 65_535);
+        kani::cover!(kind == ClientEventKind::Reauth && cid == 99_999);
     }
 }

@@ -116,9 +116,8 @@ jobs:
           key: kani-build-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: kani-build-${{ env.KANI_VERSION }}-${{ hashFiles('Cargo.lock') }}-
       - name: Run the proofs
-        # Parallel runs need the terse output format. Each CBMC process
-        # can use some GB of memory, so run only two at a time.
-        run: cargo kani --jobs 2 --output-format terse
+        # One harness at a time: some harnesses use some GB of memory.
+        run: cargo kani
       # Caches from pull requests are not visible to other branches.
       - name: Save the Kani build
         if: ${{ github.ref == 'refs/heads/main' }}

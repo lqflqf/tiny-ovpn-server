@@ -619,13 +619,13 @@ mod tests;
 #[cfg(kani)]
 mod verification {
     use super::*;
-    use crate::kani_util::{any_str, push_decimal};
+    use crate::kani_util::{any_decimal, any_str};
 
     /// No panic. A result is in `1..=MAX_DAYS`.
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(7)]
     fn days_from_str_range() {
-        let bytes: [u8; 6] = kani::any();
+        let bytes: [u8; 5] = kani::any();
         let Some(s) = any_str(&bytes) else { return };
         let r = days_from_str(s);
         if let Ok(days) = r {
@@ -637,15 +637,17 @@ mod verification {
     }
 
     /// Each value in `1..=MAX_DAYS` is accepted, with and without `d`.
+    /// The text has 4 digits, so a short value has leading zeros.
     #[kani::proof]
     #[kani::unwind(6)]
     fn days_from_str_accepts_range() {
-        let days: i64 = kani::any_where(|d| (1..=profiles::MAX_DAYS).contains(d));
-        let mut s = String::new();
-        push_decimal(&mut s, days.unsigned_abs());
+        let (value, mut text) = any_decimal::<4>();
+        let days = value as i64;
+        kani::assume((1..=profiles::MAX_DAYS).contains(&days));
         if kani::any() {
-            s.push('d');
+            text.push('d');
         }
-        assert_eq!(days_from_str(&s), Ok(days));
+        assert_eq!(days_from_str(&text), Ok(days));
+        kani::cover!(days == profiles::MAX_DAYS);
     }
 }

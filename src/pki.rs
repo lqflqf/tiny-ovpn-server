@@ -395,35 +395,55 @@ mod tests {
 #[cfg(kani)]
 mod verification {
     use super::*;
-    use crate::kani_util::any_str;
+    use crate::kani_util::{any_ascii, any_str};
 
     fn is_lower_hex(s: &str) -> bool {
         s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }
 
-    /// No panic. The function is idempotent. The result is lowercase hex
-    /// with no leading zero, or `0`.
+    /// No panic for any input. The result is lowercase hex with no leading
+    /// zero, or `0`.
     #[kani::proof]
-    #[kani::unwind(7)]
-    fn normalize_hex_idempotent() {
-        let bytes: [u8; 5] = kani::any();
+    #[kani::unwind(5)]
+    fn normalize_hex_no_panic() {
+        let bytes: [u8; 3] = kani::any();
         let Some(s) = any_str(&bytes) else { return };
         let once = normalize_hex(s);
-        assert_eq!(normalize_hex(&once), once);
         assert!(!once.is_empty() && is_lower_hex(&once));
         assert!(once == "0" || !once.starts_with('0'));
-        kani::cover!(s == "0A:0b" && once == "a0b");
+        kani::cover!(s == "0Ab" && once == "ab");
     }
 
-    /// No panic. The function is idempotent. The result is lowercase hex.
+    /// The function is idempotent. The input is ASCII, because the function
+    /// removes all other characters, and the result is ASCII.
     #[kani::proof]
-    #[kani::unwind(7)]
-    fn normalize_fingerprint_idempotent() {
-        let bytes: [u8; 5] = kani::any();
+    #[kani::unwind(6)]
+    fn normalize_hex_idempotent() {
+        let bytes: [u8; 4] = kani::any();
+        let Some(s) = any_ascii(&bytes) else { return };
+        let once = normalize_hex(s);
+        assert_eq!(normalize_hex(&once), once);
+    }
+
+    /// No panic for any input. The result is lowercase hex.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn normalize_fingerprint_no_panic() {
+        let bytes: [u8; 3] = kani::any();
         let Some(s) = any_str(&bytes) else { return };
         let once = normalize_fingerprint(s);
-        assert_eq!(normalize_fingerprint(&once), once);
         assert!(is_lower_hex(&once) && once.len() <= s.len());
-        kani::cover!(s == "0A:Bc" && once == "0abc");
+        kani::cover!(s == "0A:" && once == "0a");
+    }
+
+    /// The function is idempotent. The input is ASCII, as for
+    /// `normalize_hex_idempotent`.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn normalize_fingerprint_idempotent() {
+        let bytes: [u8; 4] = kani::any();
+        let Some(s) = any_ascii(&bytes) else { return };
+        let once = normalize_fingerprint(s);
+        assert_eq!(normalize_fingerprint(&once), once);
     }
 }

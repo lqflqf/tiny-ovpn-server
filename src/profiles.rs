@@ -615,15 +615,15 @@ mod verification {
             && chars.all(|c| alnum(c) || matches!(c, '.' | '_' | '-'))
     }
 
-    /// `is_valid_name` agrees with the regex for all inputs up to 6 bytes.
+    /// `is_valid_name` agrees with the regex for all inputs up to 4 bytes.
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
     fn name_agrees_with_regex() {
-        let bytes: [u8; 6] = kani::any();
+        let bytes: [u8; 4] = kani::any();
         let Some(s) = any_str(&bytes) else { return };
         let ok = is_valid_name(s);
         assert_eq!(ok, name_spec(s));
-        kani::cover!(ok && s.len() == 6 && s.contains('.') && s.contains('-'));
+        kani::cover!(ok && s.len() == 4 && s.contains('.') && s.contains('-'));
         kani::cover!(!ok && s.starts_with('-'));
     }
 

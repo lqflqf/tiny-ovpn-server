@@ -62,29 +62,29 @@ pub fn now() -> i64 {
 /// Helpers for the Kani proofs.
 #[cfg(kani)]
 mod kani_util {
-    /// Append `n` in decimal. Use this, not `format!`, because Kani is slow
-    /// on the formatting code.
-    pub fn push_decimal(out: &mut String, n: u64) {
-        let mut digits = [0u8; 20];
-        let mut len = 0;
-        let mut rest = n;
-        loop {
-            digits[len] = b'0' + (rest % 10) as u8;
-            len += 1;
-            rest /= 10;
-            if rest == 0 {
-                break;
-            }
+    /// An arbitrary number with exactly `N` decimal digits (leading zeros are
+    /// possible), and its text. Kani is slow on division, so this function
+    /// makes the digits first.
+    pub fn any_decimal<const N: usize>() -> (u64, String) {
+        let digits: [u8; N] = kani::any_where(|d: &[u8; N]| d.iter().all(|x| *x < 10));
+        let mut value = 0;
+        let mut text = String::with_capacity(N);
+        for d in digits {
+            value = value * 10 + u64::from(d);
+            text.push(char::from(b'0' + d));
         }
-        while len > 0 {
-            len -= 1;
-            out.push(char::from(digits[len]));
-        }
+        (value, text)
     }
 
     /// Bytes `[..len]` of an arbitrary array, as UTF-8. `len` is arbitrary.
     pub fn any_str<const N: usize>(bytes: &[u8; N]) -> Option<&str> {
         let len: usize = kani::any_where(|l| *l <= N);
         std::str::from_utf8(&bytes[..len]).ok()
+    }
+
+    /// As [`any_str`], but only ASCII. Kani is faster on ASCII.
+    pub fn any_ascii<const N: usize>(bytes: &[u8; N]) -> Option<&str> {
+        kani::assume(bytes.iter().all(u8::is_ascii));
+        any_str(bytes)
     }
 }
