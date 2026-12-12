@@ -60,4 +60,7 @@ jobs:
           OPENVPN_VERSION: ${{ steps.version.outputs.openvpn }}
         run: tests/image/smoke.sh "$IMAGE" "$TOVPN_VERSION" "$OPENVPN_VERSION"
       - name: End-to-end test
+        env:
+          # The kernel of the GitHub-hosted runners has the ovpn module.
+          REQUIRE_DCO: "1"
         run: tests/image/e2e.sh "$IMAGE"

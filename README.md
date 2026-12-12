@@ -385,8 +385,9 @@ The end-to-end test starts a server and OpenVPN clients in containers. It
 checks UDP and TCP clients at the same time, DNS through the tunnel, no DNS
 answer from outside the tunnel, a restart after `kill -9` of the daemon, a
 container with IPv6 turned off, the stop time and the stop with exit code 100
-without the tmpfs. GitHub-hosted runners have no `ovpn` module, so do the DCO
-test manually on a host that has the module.
+without the tmpfs. The kernel of the GitHub-hosted runners has the `ovpn`
+module, so CI sets `REQUIRE_DCO=1`: DCO must be active at start, with a UDP
+and a TCP client at the same time, and after `kill -9` of the daemon.
 
 ## License
 

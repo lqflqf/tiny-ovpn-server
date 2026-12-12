@@ -3,8 +3,8 @@
 # Usage: e2e.sh IMAGE
 #
 # The test needs Docker, /dev/net/tun and network access to the internet (for
-# the DNS test). GitHub-hosted runners have no `ovpn` kernel module, so OpenVPN
-# uses userspace mode. Do the DCO test manually (see README).
+# the DNS test). With REQUIRE_DCO=1, the host must have the `ovpn` kernel
+# module, and OpenVPN must use DCO. Without it, the test only shows the state.
 set -euo pipefail
 
 image=$1
@@ -73,6 +73,21 @@ healthy() {
     docker exec "$1" tovpn server status
 }
 
+dco_active() {
+    local state
+    state=$(docker exec "$1" tovpn server status | sed -n 's/^dco: *//p')
+    echo "dco: $state"
+    [[ $state == active* ]]
+}
+
+# With REQUIRE_DCO=1, stop if DCO is not active on SERVER.
+check_dco() {
+    if dco_active "$1"; then
+        return 0
+    fi
+    [[ ${REQUIRE_DCO:-0} != 1 ]] || fail "DCO is not active ($2)"
+}
+
 svc_up() {
     [[ $(docker exec "$1" s6-svstat -o up "/run/service/$2") == true ]]
 }
@@ -121,6 +136,7 @@ wait_for 120 healthy tovpn-server || fail "the server is not healthy"
 svc_up tovpn-server tovpn || fail "the tovpn service is not up"
 svc_up tovpn-server dnsmasq || fail "the dnsmasq service is not up"
 docker exec tovpn-server tovpn server status
+check_dco tovpn-server "at start"
 
 begin "Set the public host, add profiles and export them."
 docker exec tovpn-server tovpn config set server.public_host "$server_ip"
@@ -142,7 +158,7 @@ wait_for 30 docker exec tovpn-c1 nslookup -type=a github.com 10.13.20.1 ||
     fail "client 1 cannot resolve a name through 10.13.20.1"
 docker exec tovpn-c1 nslookup -type=a github.com 10.13.20.1
 
-begin "Block UDP. A client connects over TCP. A UDP client connects at the same time."
+begin "Block UDP. A client connects over TCP. A UDP client connects at the same time (DCO)."
 start_client tovpn-c2 "$bob" -e BLOCK_UDP="$server_ip"
 wait_for 90 has_tun_ip tovpn-c2 || fail "client 2 did not connect over TCP"
 # Read the log first: with pipefail, `grep -q` can make `docker logs` fail.
@@ -156,6 +172,7 @@ for c in tovpn-c1 tovpn-c2; do
     docker exec "$c" ping -c 3 -W 2 10.13.20.1
     docker exec tovpn-server ping -c 3 -W 2 "$(tun_ip "$c")"
 done
+check_dco tovpn-server "with a UDP and a TCP client"
 
 begin "DNS from outside the tunnel gets no answer."
 docker run -d --name tovpn-out --network "$net" --cap-add NET_ADMIN \
@@ -168,7 +185,7 @@ for target in 10.13.20.1 "$server_ip"; do
     fi
 done
 
-begin "kill -9 of the daemon. s6 starts it again, and OpenVPN restarts."
+begin "kill -9 of the daemon. s6 starts it again, OpenVPN restarts, and DCO stays active."
 old_pid=$(docker exec tovpn-server cat /run/tovpn/openvpn.pid)
 docker exec tovpn-server sh -c 'kill -9 "$(pidof tovpn)"'
 sleep 2
@@ -182,6 +199,7 @@ wait_for 90 restarted || fail "OpenVPN did not restart after kill -9 of the daem
     fail "more than one OpenVPN process runs"
 wait_for 120 docker exec tovpn-c1 ping -c 1 -W 2 10.13.20.1 ||
     fail "client 1 did not connect again"
+check_dco tovpn-server "after kill -9 of the daemon"
 
 begin "IPv6 turned off in the container. The server starts and a client connects."
 start_server tovpn-server6 172.30.0.11 --sysctl net.ipv6.conf.all.disable_ipv6=1
