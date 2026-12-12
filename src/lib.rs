@@ -81,10 +81,4 @@ mod kani_util {
         let len: usize = kani::any_where(|l| *l <= N);
         std::str::from_utf8(&bytes[..len]).ok()
     }
-
-    /// As [`any_str`], but only ASCII. Kani is faster on ASCII.
-    pub fn any_ascii<const N: usize>(bytes: &[u8; N]) -> Option<&str> {
-        kani::assume(bytes.iter().all(u8::is_ascii));
-        any_str(bytes)
-    }
 }

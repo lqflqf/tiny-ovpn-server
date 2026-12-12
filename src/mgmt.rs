@@ -148,23 +148,14 @@ fn parse_client_fields(rest: &str) -> Option<(ClientEventKind, u64, Option<u64>)
 pub fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    // Find the special characters as bytes. They are ASCII, and no byte of a
-    // multi-byte UTF-8 character is ASCII, so each index is a char boundary.
-    // This needs no UTF-8 decoding, which is slow in Kani.
-    let mut rest = s;
-    while let Some(i) = rest
-        .bytes()
-        .position(|b| matches!(b, b'"' | b'\\' | b'\n' | b'\r'))
-    {
-        out.push_str(&rest[..i]);
-        match rest.as_bytes()[i] {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            _ => {}
+    for c in s.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
         }
-        rest = &rest[i + 1..];
+        if c != '\n' && c != '\r' {
+            out.push(c);
+        }
     }
-    out.push_str(rest);
     out.push('"');
     out
 }
@@ -406,20 +397,29 @@ mod verification {
         Some(out)
     }
 
-    /// The output agrees with the grammar of `unquote`, and decodes to the
-    /// input without CR and LF.
-    #[kani::proof]
-    #[kani::unwind(7)]
-    fn quote_round_trip() {
-        let bytes: [u8; 2] = kani::any();
-        let Some(s) = any_str(&bytes) else { return };
+    fn check_quote<const N: usize>() {
+        let bytes: [u8; N] = kani::any();
+        let Ok(s) = std::str::from_utf8(&bytes) else {
+            return;
+        };
         let q = quote(s);
         let expected: Vec<u8> = s.bytes().filter(|b| !matches!(b, b'\n' | b'\r')).collect();
         assert_eq!(unquote(q.as_bytes()), Some(expected));
-        let has = |c: u8| s.as_bytes().contains(&c);
+        let has = |c: u8| bytes.contains(&c);
         kani::cover!(has(b'"') && has(b'\\'));
         kani::cover!(has(b'\n') && has(b'\r'));
-        kani::cover!(s.len() == 2 && bytes[0] >= 0xc0);
+    }
+
+    /// The output agrees with the grammar of `unquote`, and decodes to the
+    /// input without CR and LF. One check for each length from 0 to 3 bytes:
+    /// Kani is much faster on a fixed length.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn quote_round_trip() {
+        check_quote::<0>();
+        check_quote::<1>();
+        check_quote::<2>();
+        check_quote::<3>();
     }
 
     /// No panic for any input.
