@@ -107,7 +107,8 @@ jobs:
         with:
           name: digest-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/${{ matrix.arch }}
-          retention-days: 1
+          # "Re-run failed jobs" works for 30 days and needs both digests.
+          retention-days: 30
 
   merge:
     if: inputs.mode == 'release'

@@ -393,6 +393,10 @@ quickly. Releases are immutable.
 - **Release without an image change:** run `main` with "Run workflow". This
   releases the current `main`.
 - **Rejected release:** delete the draft release. Its N is then free again.
+- **Release after a workflow change:** `GITHUB_TOKEN` cannot publish a release
+  of a commit whose workflow files are different from `main`. If a newer merge
+  changed the workflows while a release waited in the queue, `publish` fails.
+  Delete the draft of that release, then run `main` with "Run workflow".
 - **OpenVPN update:** `openvpn-bump.yml` runs each week. If a newer OpenVPN
   release exists, it checks the GPG signature of the tarball (key
   `F554A3687412CFFEBDEFE0A312F5F7B42F2B01E7`) and opens a pull request with the

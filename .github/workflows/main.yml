@@ -4,6 +4,9 @@
 # A release builds and tests the image, publishes it as <OpenVPN version>-rN,
 # sha-<short> and latest, and publishes the GitHub release. To resume a failed
 # release, use "Re-run failed jobs": a re-run keeps the commit and the tag.
+# GITHUB_TOKEN cannot publish a release of a commit whose workflow files are
+# different from main. If a newer merge changed the workflows while a release
+# waited, that release fails in publish: delete its draft and release main.
 # workflow_dispatch releases the current main also if no image input changed.
 name: main
 
@@ -52,7 +55,8 @@ jobs:
             echo "image=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          files=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
+          # --no-renames: a moved file counts at its old and its new path.
+          files=$(git diff --no-renames --name-only "$BEFORE" "$GITHUB_SHA")
           printf '%s\n' "$files"
           if printf '%s\n' "$files" | grep -qE "$IMAGE_INPUTS"; then
             echo "image=true" >> "$GITHUB_OUTPUT"
@@ -62,7 +66,8 @@ jobs:
 
   version:
     needs: [ci, changes]
-    if: needs.changes.outputs.image == 'true'
+    # A manual run can select another branch. Release only main.
+    if: needs.changes.outputs.image == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -64,31 +64,66 @@ cmd_version() {
     echo "published=${published:-false}" >>"$output"
 }
 
-# Digest of IMAGE:TAG, or nothing if the tag does not exist.
-digest_of() {
-    docker buildx imagetools inspect "$image:$1" --format '{{json .Manifest}}' 2>/dev/null |
-        jq -r '.digest // empty' || true
+# Print the inspect output of IMAGE:REF with FORMAT. Print nothing if the tag
+# does not exist. Stop on all other errors, so that a registry error cannot look
+# like a missing tag.
+inspect_or_missing() {
+    local ref=$1 format=$2 out
+    if out=$(docker buildx imagetools inspect "$image:$ref" --format "$format" 2>&1); then
+        printf '%s\n' "$out"
+    elif grep -qiE 'not found|manifest unknown' <<<"$out"; then
+        return 0
+    else
+        fail "cannot inspect $image:$ref: $out"
+    fi
+}
+
+# Stop if the release TAG is not a draft of this commit, or if the git tag
+# TAG points to another commit.
+check_release() {
+    local tag=$1 line target draft tag_commit
+    line=$(releases | awk -F'\t' -v tag="$tag" '$1 == tag')
+    [[ -n $line ]] || fail "the release $tag does not exist. Was the draft deleted?"
+    target=$(cut -f2 <<<"$line")
+    draft=$(cut -f3 <<<"$line")
+    [[ $target == "$sha" ]] || fail "the release $tag targets $target, not $sha"
+    [[ $draft == true ]] || fail "the release $tag is already published"
+    if tag_commit=$(git rev-parse -q --verify "refs/tags/$tag^{commit}"); then
+        [[ $tag_commit == "$sha" ]] || fail "the git tag $tag points to $tag_commit, not $sha"
+    fi
 }
 
 cmd_publish() {
-    local tag=${TAG:?} digest=${DIGEST:?} existing latest_rev move_latest=false body
+    local tag=${TAG:?} digest=${DIGEST:?} existing latest_labels latest_rev move_latest=false rc body
     [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || fail "invalid digest '$digest'"
+    check_release "$tag"
 
-    existing=$(digest_of "$tag")
-    if [[ -n $existing && $existing != "$digest" ]]; then
-        fail "$image:$tag exists with the digest $existing, not $digest. Examine it manually."
+    existing=$(inspect_or_missing "$tag" '{{json .Manifest}}')
+    if [[ -n $existing ]]; then
+        existing=$(jq -er .digest <<<"$existing") || fail "no digest for $image:$tag"
+        [[ $existing == "$digest" ]] ||
+            fail "$image:$tag exists with the digest $existing, not $digest. Examine it manually."
     fi
     docker buildx imagetools create -t "$image:$tag" -t "$image:sha-${sha::7}" "$image@$digest"
 
-    # Move latest only to a newer commit in the history of main.
-    latest_rev=$(docker buildx imagetools inspect "$image:latest" \
-        --format '{{json (index .Image "linux/amd64").Config.Labels}}' 2>/dev/null |
-        jq -r '."org.opencontainers.image.revision" // empty' || true)
-    if [[ -z $latest_rev ]] || git merge-base --is-ancestor "$latest_rev" "$sha" 2>/dev/null; then
-        docker buildx imagetools create -t "$image:latest" "$image@$digest"
+    # Move latest only to a newer commit in the history of main. If latest does
+    # not exist, this is the first release.
+    latest_labels=$(inspect_or_missing latest '{{json (index .Image "linux/amd64").Config.Labels}}')
+    if [[ -z $latest_labels ]]; then
         move_latest=true
     else
-        echo "::warning::latest stays on $latest_rev, because $sha is not newer."
+        latest_rev=$(jq -er '."org.opencontainers.image.revision"' <<<"$latest_labels") ||
+            fail "$image:latest has no revision label"
+        rc=0
+        git merge-base --is-ancestor "$latest_rev" "$sha" || rc=$?
+        case $rc in
+        0) move_latest=true ;;
+        1) echo "::warning::latest stays on $latest_rev, because $sha is not newer." ;;
+        *) fail "cannot compare $latest_rev with $sha (git exit code $rc)" ;;
+        esac
+    fi
+    if [[ $move_latest == true ]]; then
+        docker buildx imagetools create -t "$image:latest" "$image@$digest"
     fi
 
     body=$(gh release view "$tag" --repo "$repo" --json body --jq .body)
