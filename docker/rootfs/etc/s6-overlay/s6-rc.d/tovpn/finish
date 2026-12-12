@@ -23,9 +23,15 @@ if [ -f "$pidfile" ]; then
 fi
 
 # Exit code 100 is a fatal error. Stop the container: do not restart the
-# daemon in a loop.
+# daemon in a loop. The tovpn-exitcode service sets the exit code of the
+# container when it stops.
 if [ "$1" -eq 100 ]; then
-    echo 100 > /run/s6-linux-init-container-results/exitcode
-    /run/s6/basedir/bin/halt
+    echo 100 > /run/tovpn-fatal
+    # After start-up (tovpn-started is up), stop the container here. During
+    # start-up, s6-overlay stops it (S6_BEHAVIOUR_IF_STAGE2_FAILS=2).
+    if [ -f /run/tovpn-started ]; then
+        echo 100 > /run/s6-linux-init-container-results/exitcode
+        /run/s6/basedir/bin/halt
+    fi
     exit 125
 fi

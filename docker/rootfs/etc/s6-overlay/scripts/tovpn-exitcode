@@ -1,0 +1,8 @@
+#!/bin/sh
+# s6-rc runs this script when the container stops (stage 3). If the daemon
+# stopped with a fatal error, set the exit code of the container to its exit
+# code. When the error occurs during start-up, s6-overlay first writes the exit
+# code of s6-rc (1), so write the code again here.
+if [ -f /run/tovpn-fatal ]; then
+    cat /run/tovpn-fatal > /run/s6-linux-init-container-results/exitcode
+fi
