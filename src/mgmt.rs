@@ -376,7 +376,7 @@ mod verification {
     use crate::kani_util::any_str;
 
     /// True if `q` agrees with the grammar of a quoted string: `"`, then
-    /// bytes other than `"`, `\\`, CR and LF or the escapes `\\"` and `\\\\`,
+    /// bytes other than `"`, `\`, CR and LF or the escapes `\"` and `\\`,
     /// then `"`. The check works on bytes: all special characters are ASCII,
     /// and no byte of a multi-byte UTF-8 character is ASCII.
     fn agrees_with_grammar(q: &[u8]) -> bool {
