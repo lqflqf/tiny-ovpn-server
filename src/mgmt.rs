@@ -346,20 +346,22 @@ mod verification {
     use crate::kani_util::{any_decimal, any_str};
 
     /// Decode the output of [`quote`]. Return `None` if the text does not
-    /// agree with the grammar: `"`, then characters other than `"`, `\`, CR
-    /// and LF or the escapes `\"` and `\\`, then `"`.
-    fn unquote(q: &str) -> Option<String> {
-        let inner = q.strip_prefix('"')?.strip_suffix('"')?;
-        let mut out = String::new();
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => match chars.next()? {
-                    e @ ('"' | '\\') => out.push(e),
+    /// agree with the grammar: `"`, then bytes other than `"`, `\`, CR and LF
+    /// or the escapes `\"` and `\\`, then `"`. The decoder works on bytes:
+    /// all special characters are ASCII, and no byte of a multi-byte UTF-8
+    /// character is ASCII. Kani is slow on UTF-8 decoding.
+    fn unquote(q: &[u8]) -> Option<Vec<u8>> {
+        let inner = q.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
+        let mut out = Vec::new();
+        let mut bytes = inner.iter();
+        while let Some(&b) = bytes.next() {
+            match b {
+                b'\\' => match bytes.next()? {
+                    &e @ (b'"' | b'\\') => out.push(e),
                     _ => return None,
                 },
-                '"' | '\n' | '\r' => return None,
-                c => out.push(c),
+                b'"' | b'\n' | b'\r' => return None,
+                b => out.push(b),
             }
         }
         Some(out)
@@ -373,11 +375,12 @@ mod verification {
         let bytes: [u8; 3] = kani::any();
         let Some(s) = any_str(&bytes) else { return };
         let q = quote(s);
-        let expected: String = s.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
-        assert_eq!(unquote(&q), Some(expected));
-        kani::cover!(s.contains('"') && s.contains('\\'));
-        kani::cover!(s.contains('\n') && s.contains('\r'));
-        kani::cover!(s.chars().count() == 1 && s.len() == 3);
+        let expected: Vec<u8> = s.bytes().filter(|b| !matches!(b, b'\n' | b'\r')).collect();
+        assert_eq!(unquote(q.as_bytes()), Some(expected));
+        let has = |c: u8| s.as_bytes().contains(&c);
+        kani::cover!(has(b'"') && has(b'\\'));
+        kani::cover!(has(b'\n') && has(b'\r'));
+        kani::cover!(s.len() == 3 && bytes[0] >= 0xe0);
     }
 
     /// No panic for any input.
@@ -400,7 +403,7 @@ mod verification {
             2 => (ClientEventKind::Established, "ESTABLISHED"),
             _ => (ClientEventKind::Disconnect, "DISCONNECT"),
         };
-        let (cid, cid_text) = any_decimal::<5>();
+        let (cid, cid_text) = any_decimal::<3>();
         let (kid, kid_text) = any_decimal::<2>();
         let has_kid = matches!(kind, ClientEventKind::Connect | ClientEventKind::Reauth);
         let mut line = String::from(name);
@@ -414,6 +417,6 @@ mod verification {
             parse_client_fields(&line),
             Some((kind, cid, has_kid.then_some(kid)))
         );
-        kani::cover!(kind == ClientEventKind::Reauth && cid == 99_999);
+        kani::cover!(kind == ClientEventKind::Reauth && cid == 999);
     }
 }

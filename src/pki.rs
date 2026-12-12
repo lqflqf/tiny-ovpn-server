@@ -146,20 +146,18 @@ fn random_serial() -> Result<SerialNumber> {
 /// Normal form of a hex string from OpenVPN (`0a:1b:...`) or from this module:
 /// lowercase, no separators, no leading zeros.
 pub fn normalize_hex(s: &str) -> String {
-    let h: String = s
-        .chars()
-        .filter(char::is_ascii_hexdigit)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let h = normalize_fingerprint(s);
     let t = h.trim_start_matches('0');
     if t.is_empty() { "0".into() } else { t.into() }
 }
 
 /// Normal form of a fingerprint: lowercase hex, no separators.
 pub fn normalize_fingerprint(s: &str) -> String {
-    s.chars()
-        .filter(char::is_ascii_hexdigit)
-        .map(|c| c.to_ascii_lowercase())
+    // Filter bytes, not chars: hex digits are ASCII, and no byte of a
+    // multi-byte UTF-8 character is ASCII. Kani is slow on UTF-8 decoding.
+    s.bytes()
+        .filter(u8::is_ascii_hexdigit)
+        .map(|b| char::from(b.to_ascii_lowercase()))
         .collect()
 }
 
@@ -414,15 +412,16 @@ mod verification {
         kani::cover!(s == "0Ab" && once == "ab");
     }
 
-    /// The function is idempotent. The input is ASCII, because the function
-    /// removes all other characters, and the result is ASCII.
+    /// `normalize_hex` does not change a string in its result set (see
+    /// `normalize_hex_no_panic`). Thus `f(f(x)) == f(x)`. This proof does not
+    /// call the function two times, because Kani is slow on that.
     #[kani::proof]
     #[kani::unwind(6)]
     fn normalize_hex_idempotent() {
         let bytes: [u8; 4] = kani::any();
         let Some(s) = any_ascii(&bytes) else { return };
-        let once = normalize_hex(s);
-        assert_eq!(normalize_hex(&once), once);
+        kani::assume(!s.is_empty() && is_lower_hex(s) && (s == "0" || !s.starts_with('0')));
+        assert_eq!(normalize_hex(s), s);
     }
 
     /// No panic for any input. The result is lowercase hex.
@@ -436,14 +435,14 @@ mod verification {
         kani::cover!(s == "0A:" && once == "0a");
     }
 
-    /// The function is idempotent. The input is ASCII, as for
-    /// `normalize_hex_idempotent`.
+    /// `normalize_fingerprint` does not change a string in its result set
+    /// (lowercase hex). Thus `f(f(x)) == f(x)`, as for `normalize_hex`.
     #[kani::proof]
     #[kani::unwind(6)]
     fn normalize_fingerprint_idempotent() {
         let bytes: [u8; 4] = kani::any();
         let Some(s) = any_ascii(&bytes) else { return };
-        let once = normalize_fingerprint(s);
-        assert_eq!(normalize_fingerprint(&once), once);
+        kani::assume(is_lower_hex(s));
+        assert_eq!(normalize_fingerprint(s), s);
     }
 }

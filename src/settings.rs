@@ -238,18 +238,18 @@ mod verification {
         let Some(s) = any_str(&bytes) else { return };
         let ok = is_hostname(s);
         if ok {
-            for label in s.split('.') {
+            for label in s.as_bytes().split(|b| *b == b'.') {
                 assert!(!label.is_empty() && label.len() <= 63);
-                assert!(!label.starts_with('-') && !label.ends_with('-'));
+                assert!(label.first() != Some(&b'-') && label.last() != Some(&b'-'));
                 assert!(
                     label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        .iter()
+                        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
                 );
             }
         }
         kani::cover!(ok && s == "a-b.c");
-        kani::cover!(!ok && s.ends_with('-'));
+        kani::cover!(!ok && s.as_bytes().last() == Some(&b'-'));
     }
 
     /// The label length limit is 63 bytes, for one label and for the last
