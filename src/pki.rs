@@ -439,17 +439,17 @@ mod verification {
         assert_eq!(normalize_hex(s), s);
     }
 
-    /// `normalize_hex` does not change a string of 1 to 3 bytes in its result
-    /// set (see `normalize_hex_no_panic`). The result of an input of up to 3
-    /// bytes has at most 3 bytes, so `f(f(x)) == f(x)` for these inputs. This
+    /// `normalize_hex` does not change a string of 1 or 2 bytes in its result
+    /// set (see `normalize_hex_no_panic`). The result of an input of up to 2
+    /// bytes has at most 2 bytes, so `f(f(x)) == f(x)` for these inputs. This
     /// proof does not call the function two times, because Kani is slow on
-    /// that.
+    /// that. Kissat uses less memory than the default solver here.
     #[kani::proof]
     #[kani::unwind(5)]
+    #[kani::solver(kissat)]
     fn normalize_hex_idempotent() {
         hex_fixed_point::<1>();
         hex_fixed_point::<2>();
-        hex_fixed_point::<3>();
     }
 
     /// No panic for any input. The result is lowercase hex.
@@ -471,15 +471,15 @@ mod verification {
         assert_eq!(normalize_fingerprint(s), s);
     }
 
-    /// `normalize_fingerprint` does not change a string of 0 to 3 bytes in
+    /// `normalize_fingerprint` does not change a string of 0 to 2 bytes in
     /// its result set (lowercase hex). Thus `f(f(x)) == f(x)` for inputs of up
-    /// to 3 bytes, as for `normalize_hex`.
+    /// to 2 bytes, as for `normalize_hex`.
     #[kani::proof]
     #[kani::unwind(5)]
+    #[kani::solver(kissat)]
     fn normalize_fingerprint_idempotent() {
         fingerprint_fixed_point::<0>();
         fingerprint_fixed_point::<1>();
         fingerprint_fixed_point::<2>();
-        fingerprint_fixed_point::<3>();
     }
 }

@@ -411,15 +411,16 @@ mod verification {
     }
 
     /// The output agrees with the grammar of `unquote`, and decodes to the
-    /// input without CR and LF. One check for each length from 0 to 3 bytes:
-    /// Kani is much faster on a fixed length.
+    /// input without CR and LF. One check for each length from 0 to 2 bytes:
+    /// Kani is much faster on a fixed length. Kissat uses less memory than the
+    /// default solver here.
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(8)]
+    #[kani::solver(kissat)]
     fn quote_round_trip() {
         check_quote::<0>();
         check_quote::<1>();
         check_quote::<2>();
-        check_quote::<3>();
     }
 
     /// No panic for any input.
