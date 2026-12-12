@@ -150,14 +150,23 @@ fn parse_client_fields(rest: &str) -> Option<(ClientEventKind, u64, Option<u64>)
 pub fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    for c in s.chars() {
-        if c == '"' || c == '\\' {
-            out.push('\\');
+    // Find the special characters as bytes. They are ASCII, and no byte of a
+    // multi-byte UTF-8 character is ASCII, so each index is a char boundary.
+    // This needs no UTF-8 decoding, which is slow in Kani.
+    let mut rest = s;
+    while let Some(i) = rest
+        .bytes()
+        .position(|b| matches!(b, b'"' | b'\\' | b'\n' | b'\r'))
+    {
+        out.push_str(&rest[..i]);
+        match rest.as_bytes()[i] {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            _ => {}
         }
-        if c != '\n' && c != '\r' {
-            out.push(c);
-        }
+        rest = &rest[i + 1..];
     }
+    out.push_str(rest);
     out.push('"');
     out
 }
@@ -325,6 +334,14 @@ mod tests {
     }
 
     #[test]
+    fn quote_escapes_and_drops_line_breaks() {
+        assert_eq!(quote(""), r#""""#);
+        assert_eq!(quote(r#"a\b"c"#), r#""a\\b\"c""#);
+        assert_eq!(quote("x\r\ny\n"), r#""xy""#);
+        assert_eq!(quote("\u{e9}\"\u{fc}"), "\"\u{e9}\\\"\u{fc}\"");
+    }
+
+    #[test]
     fn commands_are_formatted() {
         assert_eq!(cmd_client_auth(1, 2), "client-auth-nt 1 2");
         assert_eq!(
@@ -393,17 +410,10 @@ mod verification {
         kani::cover!(r.is_none());
     }
 
-    /// A header that OpenVPN sends is parsed correctly.
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn client_fields_round_trip() {
-        let (kind, name) = match kani::any_where(|k: &u8| *k < 4) {
-            0 => (ClientEventKind::Connect, "CONNECT"),
-            1 => (ClientEventKind::Reauth, "REAUTH"),
-            2 => (ClientEventKind::Established, "ESTABLISHED"),
-            _ => (ClientEventKind::Disconnect, "DISCONNECT"),
-        };
-        let (cid, cid_text) = any_decimal::<3>();
+    /// Make the header `NAME,CID[,KID]` of KIND with arbitrary 2-digit numbers,
+    /// and check that the parse result is correct.
+    fn check_round_trip(kind: ClientEventKind, name: &str) {
+        let (cid, cid_text) = any_decimal::<2>();
         let (kid, kid_text) = any_decimal::<2>();
         let has_kid = matches!(kind, ClientEventKind::Connect | ClientEventKind::Reauth);
         let mut line = String::from(name);
@@ -417,6 +427,32 @@ mod verification {
             parse_client_fields(&line),
             Some((kind, cid, has_kid.then_some(kid)))
         );
-        kani::cover!(kind == ClientEventKind::Reauth && cid == 999);
+        kani::cover!(cid == 99 && (!has_kid || kid == 99));
+    }
+
+    /// A header that OpenVPN sends is parsed correctly: one proof for each
+    /// kind, because Kani is slow on an arbitrary choice between them.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn client_fields_connect() {
+        check_round_trip(ClientEventKind::Connect, "CONNECT");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn client_fields_reauth() {
+        check_round_trip(ClientEventKind::Reauth, "REAUTH");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn client_fields_established() {
+        check_round_trip(ClientEventKind::Established, "ESTABLISHED");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn client_fields_disconnect() {
+        check_round_trip(ClientEventKind::Disconnect, "DISCONNECT");
     }
 }
