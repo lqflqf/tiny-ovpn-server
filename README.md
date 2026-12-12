@@ -6,8 +6,8 @@ There is no web page.
 
 > Status: the daemon (`tovpn serve`) and its core (#1), the CLI commands for
 > settings and server operation (#3), and the CLI commands for profiles and
-> sessions (#2) are done. The container image and its tests (#4) are done.
-> The release process (#4) is not done yet.
+> sessions (#2) are done. The container image, its tests and the release
+> process (#4) are done.
 
 ## What the daemon does
 
@@ -359,11 +359,47 @@ a branch. Open a draft pull request to get CI.
 | Workflow | Trigger | Jobs |
 |---|---|---|
 | `pr.yml` | Pull request to `main` | `ci / rust`, `ci / ohmyrust`, `image-ok` |
-| `main.yml` | Push to `main` | The `ci` jobs. Code scanning uses this result. |
+| `main.yml` | Push to `main`, or manual | The `ci` jobs (code scanning uses this result), then the release |
+| `openvpn-bump.yml` | Weekly, or manual | A pull request for a new OpenVPN release |
 | `image.yml` | Called by `pr.yml`, or manual | Image build, smoke test and end-to-end test on amd64 and arm64 |
 
 `ci.yml` contains the jobs. The `ohmyrust` job uploads its SARIF file to code
 scanning, also when the audit fails.
+
+### Release
+
+Each merge to `main` that changes an input of the image (`Dockerfile`,
+`.dockerignore`, `Cargo.toml`, `Cargo.lock`, `src/` or `docker/`) starts a
+release. `main.yml` does these steps:
+
+1. `ci`: the same checks as for a pull request.
+2. `version`: make a draft GitHub release `<OpenVPN version>-rN` for the
+   commit. N is one more than the highest N of the tags and the drafts.
+3. `image`: build each architecture, push it by digest, and run the smoke test
+   and the end-to-end test (with DCO) on that digest. Then make the index
+   `candidate-<run>-<attempt>` and attest it.
+4. `publish` (environment `release`, only for `main`): add the tags
+   `<OpenVPN version>-rN` and `sha-<short>` to the tested index. Move `latest`
+   only if the commit is newer than the commit of the current `latest`. Then
+   publish the release. The release notes contain the digest.
+5. `cleanup`: delete candidate images that are older than 30 days.
+
+Runs of `main.yml` wait in a queue, so that no release is lost when you merge
+quickly. Releases are immutable.
+
+- **Failed release:** use "Re-run failed jobs". The re-run uses the same commit
+  and the same tag. If the tag exists in GHCR with another digest, `publish`
+  stops. Examine the tag manually.
+- **Release without an image change:** run `main` with "Run workflow". This
+  releases the current `main`.
+- **Rejected release:** delete the draft release. Its N is then free again.
+- **OpenVPN update:** `openvpn-bump.yml` runs each week. If a newer OpenVPN
+  release exists, it checks the GPG signature of the tarball (key
+  `F554A3687412CFFEBDEFE0A312F5F7B42F2B01E7`) and opens a pull request with the
+  new `OPENVPN_VERSION` and `OPENVPN_SHA256`. Approve its workflow runs,
+  because `GITHUB_TOKEN` opened the pull request.
+- **Dependabot:** weekly updates of the actions and the Cargo dependencies.
+  All Cargo version updates are in one pull request.
 
 ### Image tests
 
