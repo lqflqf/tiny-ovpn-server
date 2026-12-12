@@ -20,7 +20,10 @@ const MAX_BODY: u64 = 64;
 pub fn detect() -> Result<Ipv4Addr> {
     // ring has no post-quantum key exchange. The request sends no secrets, so
     // this is acceptable, and ring needs no C toolchain (aws-lc-rs does).
-    #[allow(deprecated)]
+    #[allow(
+        deprecated,
+        reason = "ring has no post-quantum key exchange, but it needs no C toolchain (see above)"
+    )]
     let provider = rustls::crypto::ring::default_provider();
     let tls = ureq::tls::TlsConfig::builder()
         .unversioned_rustls_crypto_provider(Arc::new(provider))

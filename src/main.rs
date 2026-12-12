@@ -328,7 +328,7 @@ fn serve(notify_fd: Option<i32>, log: logging::Handle) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if error::is_fatal(&e) => {
             tracing::error!("{e:#}");
-            ExitCode::from(error::EXIT_FATAL as u8)
+            ExitCode::from(error::EXIT_FATAL)
         }
         Err(e) => {
             tracing::error!("{e:#}");

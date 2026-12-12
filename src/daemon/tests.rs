@@ -1,0 +1,117 @@
+use super::*;
+use crate::db::CertRow;
+use crate::profiles::tests::{add_req, test_keys};
+
+/// A DB with profile 1 (`alice`). Return its active certificate.
+fn setup() -> (Connection, CertRow) {
+    let conn = db::open_in_memory().unwrap();
+    let p = profiles::add_with_key(&conn, &test_keys(), &add_req("alice"), "T").unwrap();
+    assert_eq!(p.id, 1);
+    let cert = db::certs_active(&conn, 1).unwrap().remove(0);
+    (conn, cert)
+}
+
+/// Format a hex string like OpenVPN: bytes separated by ':'.
+fn openvpn_hex(h: &str) -> String {
+    let h = if h.len() % 2 == 1 {
+        format!("0{h}")
+    } else {
+        h.to_string()
+    };
+    h.as_bytes()
+        .chunks(2)
+        .map(|c| std::str::from_utf8(c).unwrap())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn env(serial: &str, cn: &str) -> HashMap<String, String> {
+    HashMap::from([
+        ("tls_serial_hex_0".to_string(), openvpn_hex(serial)),
+        ("common_name".to_string(), cn.to_string()),
+    ])
+}
+
+#[test]
+fn auth_allows_active_certificate() {
+    let (conn, cli) = setup();
+    let now = crate::now();
+    assert_eq!(
+        auth_decision(&conn, &env(&cli.serial, "1"), now).unwrap(),
+        Decision::Allow {
+            profile_id: 1,
+            profile_name: "alice".into(),
+            serial: cli.serial.clone()
+        }
+    );
+    // Lookup by fingerprint only also works.
+    let fp = HashMap::from([(
+        "tls_digest_sha256_0".to_string(),
+        openvpn_hex(&cli.fingerprint).to_uppercase(),
+    )]);
+    assert!(matches!(
+        auth_decision(&conn, &fp, now).unwrap(),
+        Decision::Allow { .. }
+    ));
+}
+
+#[test]
+fn auth_denies_bad_cases() {
+    let (conn, cli) = setup();
+    let now = crate::now();
+    let deny = |e: &HashMap<String, String>, at: i64| match auth_decision(&conn, e, at).unwrap() {
+        Decision::Deny(r) => r,
+        Decision::Allow { .. } => panic!("allowed"),
+    };
+    assert_eq!(deny(&HashMap::new(), now), "no client certificate");
+    assert_eq!(deny(&env("abcd", "1"), now), "unknown certificate");
+    assert_eq!(
+        deny(&env(&cli.serial, "2"), now),
+        "common name does not match the profile"
+    );
+    assert_eq!(
+        deny(&env(&cli.serial, "1"), cli.not_after + 1),
+        "certificate has expired"
+    );
+    profiles::deactivate(&conn, 1).unwrap();
+    assert_eq!(deny(&env(&cli.serial, "1"), now), "profile is inactive");
+    profiles::activate(&conn, 1).unwrap();
+    let (_, old) = profiles::renew_with_key(&conn, &test_keys(), 1, "T2").unwrap();
+    assert_eq!(old, vec![cli.serial.clone()]);
+    assert_eq!(
+        deny(&env(&cli.serial, "1"), now),
+        "certificate is superseded"
+    );
+    profiles::deactivate(&conn, 1).unwrap();
+    profiles::delete(&conn, 1).unwrap();
+    assert_eq!(deny(&env(&cli.serial, "1"), now), "unknown certificate");
+}
+
+#[test]
+fn server_cert_renewal_is_due_only_near_expiry() {
+    let conn = db::open_in_memory().unwrap();
+    let ca = pki::generate_ca().unwrap();
+    let srv = pki::issue_server(&ca.cert_pem, &ca.key_pem).unwrap();
+    db::pki_insert(
+        &conn,
+        &db::PkiRow {
+            ca_cert: ca.cert_pem,
+            ca_key: ca.key_pem,
+            server_cert: srv.cert_pem,
+            server_key: srv.key_pem,
+            server_not_after: srv.not_after,
+            tls_crypt_v2_server_key: zeroize::Zeroizing::new("T".into()),
+            crl_number: 0,
+        },
+    )
+    .unwrap();
+    assert!(!renew_server_cert(&conn).unwrap());
+    conn.execute(
+        "UPDATE pki SET server_not_after = ?1",
+        [crate::now() + 10 * 86_400],
+    )
+    .unwrap();
+    assert!(renew_server_cert(&conn).unwrap());
+    let row = db::pki_get(&conn).unwrap().unwrap();
+    assert!(row.server_not_after > crate::now() + 1000 * 86_400);
+}

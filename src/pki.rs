@@ -12,6 +12,8 @@ use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
 use zeroize::Zeroizing;
 
+use crate::fsutil::log_remove_error;
+
 /// CA certificate lifetime (20 years).
 pub const CA_DAYS: i64 = 7300;
 /// Server certificate lifetime.
@@ -232,7 +234,7 @@ pub async fn genkey_tls_crypt_v2_server(
 ) -> Result<Zeroizing<String>> {
     let out = tmp_dir.join(format!(".tc2-server.{}.key", std::process::id()));
     let result = run_genkey(openvpn, &["--genkey", "tls-crypt-v2-server"], &out).await;
-    let _ = std::fs::remove_file(&out);
+    remove_file_logged_async(&out).await;
     result
 }
 
@@ -263,9 +265,14 @@ pub async fn genkey_tls_crypt_v2_client(
         .await
     }
     .await;
-    let _ = std::fs::remove_file(&srv);
-    let _ = std::fs::remove_file(&out);
+    remove_file_logged_async(&srv).await;
+    remove_file_logged_async(&out).await;
     result
+}
+
+/// Delete a temporary key file. Log errors with the path only.
+async fn remove_file_logged_async(path: &Path) {
+    log_remove_error(path, tokio::fs::remove_file(path).await);
 }
 
 async fn run_genkey(openvpn: &str, args: &[&str], out: &Path) -> Result<Zeroizing<String>> {
@@ -281,7 +288,9 @@ async fn run_genkey(openvpn: &str, args: &[&str], out: &Path) -> Result<Zeroizin
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let key = std::fs::read_to_string(out).context("cannot read the new tls-crypt-v2 key")?;
+    let key = tokio::fs::read_to_string(out)
+        .await
+        .context("cannot read the new tls-crypt-v2 key")?;
     Ok(Zeroizing::new(key))
 }
 

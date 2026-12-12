@@ -96,6 +96,7 @@ pub fn listen(path: &Path) -> Result<UnixListener> {
     crate::fsutil::remove_if_exists(path)?;
     let listener =
         UnixListener::bind(path).with_context(|| format!("cannot bind {}", path.display()))?;
+    // ohmyrust:allow BLOCKING_IN_ASYNC_FILE reason="listen is synchronous and runs one time at start-up"
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
 }

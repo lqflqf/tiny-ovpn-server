@@ -1,0 +1,17 @@
+# Checks for each push to main. Code scanning compares the alerts of a pull
+# request with this analysis.
+name: main
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      security-events: write
