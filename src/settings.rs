@@ -158,14 +158,16 @@ fn is_hostname(s: &str) -> bool {
     if s.len() > 253 {
         return false;
     }
-    s.split('.').all(|label| {
+    // Split the bytes, not the str: `str::split` uses an aligned memchr, and
+    // Kani is very slow on it. The result is the same, because `.` is one byte.
+    s.as_bytes().split(|b| *b == b'.').all(|label| {
         !label.is_empty()
             && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
+            && label.first() != Some(&b'-')
+            && label.last() != Some(&b'-')
             && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
     })
 }
 
@@ -250,14 +252,17 @@ mod verification {
         kani::cover!(!ok && s.ends_with('-'));
     }
 
-    /// The label length limit is 63 bytes, also for the last label.
+    /// The label length limit is 63 bytes, for one label and for the last
+    /// label. The inputs are fixed: Kani is slow on `split` with an
+    /// arbitrary length of more than 60 bytes.
     #[kani::proof]
-    #[kani::unwind(70)]
+    #[kani::unwind(67)]
     fn hostname_label_length_limit() {
-        let len: usize = kani::any_where(|l| *l == 63 || *l == 64);
-        let mut host = String::from("x.");
-        host.push_str(&"a".repeat(len));
-        assert_eq!(is_hostname(&host), len == 63);
-        assert_eq!(is_hostname(&host[2..]), len == 63);
+        const L63: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const L64: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const HOST63: &str = "x.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const HOST64: &str = "x.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(is_hostname(L63) && is_hostname(HOST63));
+        assert!(!is_hostname(L64) && !is_hostname(HOST64));
     }
 }

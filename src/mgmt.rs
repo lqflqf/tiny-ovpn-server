@@ -124,7 +124,11 @@ fn parse_client_header(rest: &str) -> Option<ClientEvent> {
 
 /// Parse `KIND,CID[,KID]` of a `>CLIENT:` line. CONNECT and REAUTH have a KID.
 fn parse_client_fields(rest: &str) -> Option<(ClientEventKind, u64, Option<u64>)> {
-    let mut parts = rest.split(',');
+    #[allow(
+        clippy::manual_pattern_char_comparison,
+        reason = "the char pattern uses an aligned memchr, and Kani is very slow on it"
+    )]
+    let mut parts = rest.split(|c| c == ',');
     let kind = match parts.next()? {
         "CONNECT" => ClientEventKind::Connect,
         "REAUTH" => ClientEventKind::Reauth,

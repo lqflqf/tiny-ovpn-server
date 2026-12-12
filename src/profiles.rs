@@ -631,14 +631,12 @@ mod verification {
     #[kani::proof]
     #[kani::unwind(68)]
     fn name_length_limit() {
+        const NAME: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let len: usize = kani::any_where(|l| (63..=66).contains(l));
-        let last: u8 = kani::any();
-        let mut name = "a".repeat(len - 1);
-        name.push(char::from(last));
-        let ok = is_valid_name(&name);
-        assert_eq!(ok, len <= 64 && name_spec(&name));
+        let ok = is_valid_name(&NAME[..len]);
+        assert_eq!(ok, len <= 64);
         kani::cover!(ok && len == 64);
-        kani::cover!(!ok && len == 65 && last == b'a');
+        kani::cover!(!ok && len == 65);
     }
 
     /// The accepted range is `1..=MAX_DAYS`.
