@@ -30,7 +30,7 @@ pub const TUN_CIDR: &str = "10.13.20.0/24";
 /// Server IP address in the tunnel. dnsmasq listens on this address.
 pub const TUN_SERVER_IP: &str = "10.13.20.1";
 /// Port that OpenVPN listens on inside the container (UDP and TCP).
-pub const LISTEN_PORT: u16 = 1194;
+pub const LISTEN_PORT: u16 = 443;
 /// Number of client addresses in the pool.
 pub const MAX_CLIENTS: u32 = 253;
 /// Common name of the server certificate.

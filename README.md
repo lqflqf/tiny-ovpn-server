@@ -11,7 +11,9 @@ There is no web page.
 
 ## What the daemon does
 
-- It runs one OpenVPN process that accepts clients on `1194/udp` and `1194/tcp`.
+- It runs one OpenVPN process that accepts clients on `443/udp` and `443/tcp`
+  in the container. The compose file publishes them on the host ports
+  `1194/udp` and `443/tcp`.
 - It uses data channel offload (DCO) if the host kernel has the `ovpn` module.
   If not, OpenVPN uses a normal tun interface.
 - It gives clients addresses from `10.13.20.0/24` (253 clients) and sends all
@@ -73,8 +75,8 @@ All other configuration is in the `settings` table of the database:
 | Key | Default | Use |
 |---|---|---|
 | `server.public_host` | public IPv4 address from ifconfig.me | Public host name or IPv4 address. Exported profiles use it. |
-| `server.udp_port` | `1194` | Public UDP port (compose port map). Exported profiles use it. |
-| `server.tcp_port` | `443` | Public TCP port (compose port map). Exported profiles use it. |
+| `server.udp_port` | `1194` | Host UDP port (compose port map). Exported profiles use it. |
+| `server.tcp_port` | `443` | Host TCP port (compose port map). Exported profiles use it. |
 | `server.data_cipher` | `AES-128-GCM` | Preferred data cipher: `AES-128-GCM`, `AES-256-GCM` or `CHACHA20-POLY1305`. |
 | `dns.upstreams` | `1.1.1.1,1.0.0.1` | IPv4 addresses of the upstream DNS servers. |
 | `log.level` | `info` | Daemon log level: `error`, `warn`, `info`, `debug` or `trace`. |
@@ -114,10 +116,10 @@ tovpn config set server.public_host vpn.example.com
   [Data cipher](#data-cipher).
 - A change to `server.public_host`, `server.udp_port` or `server.tcp_port`
   applies to the next profile export. Export the profiles again.
-- The container always listens on `1194/udp` and `1194/tcp`.
-  `server.udp_port` and `server.tcp_port` are only the public ports. If you
-  change one of them, also change the port map in `docker-compose.yml`, for
-  example `"51820:1194/udp"`.
+- The container always listens on `443/udp` and `443/tcp`.
+  `server.udp_port` and `server.tcp_port` are only the host ports. If you
+  change one of them, also change the host port in the port map in
+  `docker-compose.yml`, for example `"51820:443/udp"` or `"8443:443/tcp"`.
 - If the daemon does not run, the value is saved and applies at the next start.
 - The CLI does not make the database. Start the server first.
 
@@ -234,8 +236,9 @@ tovpn profile export 1 -o --proto tcp
   through a safe channel. Do not commit `.ovpn` files.
 - Set `server.public_host` before you export. If it is empty, `export` stops
   with an error.
-- The file uses the public host and the public ports from the settings:
-  `server.udp_port` for UDP and `server.tcp_port` for TCP.
+- The file uses the public host and the host ports from the settings:
+  `server.udp_port` for UDP and `server.tcp_port` for TCP. It does not use
+  the container port `443`.
 - `--proto` selects the protocols and their order: `udp`, `tcp`, `udp,tcp`
   (default) or `tcp,udp`. Upper case and lower case are both permitted. The
   file has one `<connection>` block for each protocol. The server always

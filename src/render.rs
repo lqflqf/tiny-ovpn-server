@@ -339,8 +339,8 @@ mod tests {
         let paths = Paths::with_roots("/data", Path::new("/run"));
         let conf = server_conf(&paths, false);
         for expected in [
-            "local 0.0.0.0 1194 udp\n",
-            "local 0.0.0.0 1194 tcp\n",
+            "local 0.0.0.0 443 udp\n",
+            "local 0.0.0.0 443 tcp\n",
             "dev ovpn0\n",
             "server 10.13.20.0 255.255.255.0\n",
             "max-clients 253\n",

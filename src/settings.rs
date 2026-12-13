@@ -53,13 +53,13 @@ pub const SETTINGS: &[SettingDef] = &[
         key: UDP_PORT,
         default: "1194",
         value_type: ValueType::Int,
-        description: "Public UDP port (compose port map). Used in exported profiles.",
+        description: "Host UDP port (compose port map). Used in exported profiles.",
     },
     SettingDef {
         key: TCP_PORT,
         default: "443",
         value_type: ValueType::Int,
-        description: "Public TCP port (compose port map). Used in exported profiles.",
+        description: "Host TCP port (compose port map). Used in exported profiles.",
     },
     SettingDef {
         key: DATA_CIPHER,
@@ -233,6 +233,29 @@ mod tests {
         assert!(validate(UDP_PORT, "0").is_err());
         assert!(validate(UDP_PORT, "65536").is_err());
         assert!(validate(UDP_PORT, "abc").is_err());
+    }
+
+    /// The default port map in docker-compose.yml publishes the default host
+    /// ports of the settings on the container port.
+    #[test]
+    fn compose_port_map() {
+        let compose = include_str!("../docker-compose.yml");
+        let maps: Vec<&str> = compose
+            .lines()
+            .map(str::trim)
+            .filter_map(|l| l.strip_prefix("- \""))
+            .filter_map(|l| l.strip_suffix('"'))
+            .filter(|l| l.ends_with("/udp") || l.ends_with("/tcp"))
+            .collect();
+        let default = |key| find(key).unwrap().default;
+        let port = crate::LISTEN_PORT;
+        assert_eq!(
+            maps,
+            [
+                format!("{}:{port}/udp", default(UDP_PORT)),
+                format!("{}:{port}/tcp", default(TCP_PORT)),
+            ]
+        );
     }
 
     #[test]

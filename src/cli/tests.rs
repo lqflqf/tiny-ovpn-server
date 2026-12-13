@@ -85,7 +85,7 @@ fn list_shows_value_default_and_description() {
         .lines()
         .find(|l| l.starts_with(settings::UDP_PORT))
         .unwrap();
-    assert!(line.contains("51820") && line.contains("1194") && line.contains("Public UDP"));
+    assert!(line.contains("51820") && line.contains("1194") && line.contains("Host UDP"));
     assert!(text.starts_with("KEY"));
     assert_eq!(text.lines().count(), settings::SETTINGS.len() + 1);
 }
@@ -102,10 +102,10 @@ fn cli_does_not_make_the_db() {
 #[test]
 fn port_map_note() {
     let udp = change_notes(settings::UDP_PORT, "51820").join("\n");
-    assert!(udp.contains("\"51820:1194/udp\""), "{udp}");
+    assert!(udp.contains("\"51820:443/udp\""), "{udp}");
     assert!(udp.contains("export the profiles again"), "{udp}");
     let tcp = change_notes(settings::TCP_PORT, "8443").join("\n");
-    assert!(tcp.contains("\"8443:1194/tcp\""), "{tcp}");
+    assert!(tcp.contains("\"8443:443/tcp\""), "{tcp}");
     assert!(
         change_notes(settings::PUBLIC_HOST, "vpn.example.com")
             .join("\n")

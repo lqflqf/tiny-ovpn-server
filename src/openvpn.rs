@@ -233,7 +233,7 @@ mod tests {
         assert!(!has_dco_error(&missing));
         let err = vec!["ERROR: Cannot create DCO interface ovpn0: netlink error".to_string()];
         assert!(has_dco_error(&err));
-        let bind = vec!["TCP/UDP: Socket bind failed on local address [AF_INET]0.0.0.0:1194: Address already in use".to_string()];
+        let bind = vec!["TCP/UDP: Socket bind failed on local address [AF_INET]0.0.0.0:443: Address already in use".to_string()];
         assert!(!has_dco_error(&bind));
     }
 }
