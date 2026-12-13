@@ -37,6 +37,7 @@ pub struct SettingDef {
 pub const PUBLIC_HOST: &str = "server.public_host";
 pub const UDP_PORT: &str = "server.udp_port";
 pub const TCP_PORT: &str = "server.tcp_port";
+pub const DATA_CIPHER: &str = "server.data_cipher";
 pub const DNS_UPSTREAMS: &str = "dns.upstreams";
 pub const LOG_LEVEL: &str = "log.level";
 
@@ -61,6 +62,12 @@ pub const SETTINGS: &[SettingDef] = &[
         description: "Public TCP port (compose port map). Used in exported profiles.",
     },
     SettingDef {
+        key: DATA_CIPHER,
+        default: "AES-128-GCM",
+        value_type: ValueType::String,
+        description: "Preferred data cipher: AES-128-GCM, AES-256-GCM or CHACHA20-POLY1305. Applies to new connections.",
+    },
+    SettingDef {
         key: DNS_UPSTREAMS,
         default: "1.1.1.1,1.0.0.1",
         value_type: ValueType::List,
@@ -73,6 +80,10 @@ pub const SETTINGS: &[SettingDef] = &[
         description: "Log level of the daemon: error, warn, info, debug or trace.",
     },
 ];
+
+/// Data ciphers that the server accepts, in the order of the fallback.
+/// `DATA_CIPHERS` in `lib.rs` has the same order.
+pub const CIPHERS: &[&str] = &["AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305"];
 
 /// Log levels that `log.level` accepts.
 pub const LOG_LEVELS: &[&str] = &["error", "warn", "info", "debug", "trace"];
@@ -134,6 +145,9 @@ pub fn validate(key: &str, value: &str) -> Result<String, SettingError> {
             }
             Ok(out.join(","))
         }
+        DATA_CIPHER => parse_cipher(value)
+            .map(str::to_string)
+            .ok_or_else(|| invalid("use AES-128-GCM, AES-256-GCM or CHACHA20-POLY1305")),
         LOG_LEVEL => {
             let v = value.to_ascii_lowercase();
             if LOG_LEVELS.contains(&v.as_str()) {
@@ -144,6 +158,25 @@ pub fn validate(key: &str, value: &str) -> Result<String, SettingError> {
         }
         _ => Err(SettingError::UnknownKey(key.to_string())),
     }
+}
+
+/// Find a data cipher. The value is not case-sensitive. Return the normal form.
+pub fn parse_cipher(value: &str) -> Option<&'static str> {
+    CIPHERS
+        .iter()
+        .copied()
+        .find(|c| c.eq_ignore_ascii_case(value.trim()))
+}
+
+/// The `data-ciphers` list for a client: the preferred cipher first, then
+/// the other ciphers in the order of [`CIPHERS`]. Return `None` if the
+/// preferred cipher is not valid.
+pub fn data_ciphers(preferred: &str) -> Option<String> {
+    let first = parse_cipher(preferred)?;
+    let list: Vec<&str> = std::iter::once(first)
+        .chain(CIPHERS.iter().copied().filter(|c| *c != first))
+        .collect();
+    Some(list.join(":"))
 }
 
 /// Parse the `dns.upstreams` value.
@@ -211,6 +244,41 @@ mod tests {
         assert!(validate(DNS_UPSTREAMS, "").is_err());
         assert!(validate(DNS_UPSTREAMS, "2001:4860:4860::8888").is_err());
         assert!(validate(DNS_UPSTREAMS, "1.1.1.1,example.com").is_err());
+    }
+
+    #[test]
+    fn data_cipher() {
+        assert_eq!(
+            validate(DATA_CIPHER, " chacha20-poly1305 ").unwrap(),
+            "CHACHA20-POLY1305"
+        );
+        let err = validate(DATA_CIPHER, "AES-256-CBC")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("AES-128-GCM, AES-256-GCM or CHACHA20-POLY1305"));
+        assert!(validate(DATA_CIPHER, "").is_err());
+    }
+
+    #[test]
+    fn data_ciphers_order() {
+        assert_eq!(
+            data_ciphers("AES-128-GCM").unwrap(),
+            "AES-128-GCM:AES-256-GCM:CHACHA20-POLY1305"
+        );
+        assert_eq!(
+            data_ciphers("aes-256-gcm").unwrap(),
+            "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"
+        );
+        assert_eq!(
+            data_ciphers("CHACHA20-POLY1305").unwrap(),
+            "CHACHA20-POLY1305:AES-256-GCM:AES-128-GCM"
+        );
+        assert_eq!(data_ciphers("BF-CBC"), None);
+    }
+
+    #[test]
+    fn server_accepts_the_same_ciphers() {
+        assert_eq!(crate::DATA_CIPHERS, CIPHERS.join(":"));
     }
 
     #[test]

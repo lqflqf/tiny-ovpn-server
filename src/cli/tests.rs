@@ -111,6 +111,8 @@ fn port_map_note() {
             .join("\n")
             .contains("export the profiles again")
     );
+    let cipher = change_notes(settings::DATA_CIPHER, "AES-256-GCM").join("\n");
+    assert!(cipher.contains("applies to new connections"), "{cipher}");
     assert!(change_notes(settings::LOG_LEVEL, "debug").is_empty());
     assert!(change_notes(settings::DNS_UPSTREAMS, "9.9.9.9").is_empty());
 }
@@ -224,10 +226,8 @@ fn profile_list_and_show() {
         "{text}"
     );
     assert!(lines[1].starts_with("1   alice  active"), "{text}");
-    assert!(
-        lines[1].contains("AES-128-GCM  1         Alice, sales"),
-        "{text}"
-    );
+    assert!(lines[1].ends_with("  1         Alice, sales"), "{text}");
+    assert!(!text.contains("CIPHER") && !text.contains("GCM"), "{text}");
     assert!(lines[2].starts_with("2   bob    inactive"), "{text}");
     assert!(lines[2].ends_with("0         -"), "{text}");
 
@@ -236,6 +236,7 @@ fn profile_list_and_show() {
     assert!(show.contains("deactivated: "), "{show}");
     let show = profile_show(&c, 1, now).unwrap();
     assert!(show.contains("sessions: 1\n"), "{show}");
+    assert!(!show.contains("cipher"), "{show}");
     assert!(!show.contains("deactivated"), "{show}");
     let later = crate::now() + 4000 * 86_400;
     assert!(profile_show(&c, 1, later).unwrap().contains("(expired)"));
@@ -262,23 +263,28 @@ fn profile_list_and_show() {
 #[test]
 fn export() {
     let c = profile_db();
-    let err = profile_export(&c, 1).unwrap_err().to_string();
+    let both = render::DEFAULT_PROTOCOLS;
+    let err = profile_export(&c, 1, both).unwrap_err().to_string();
     assert!(err.contains("server.public_host is not set"), "{err}");
     config_set(&c, settings::PUBLIC_HOST, "vpn.example.com").unwrap();
     config_set(&c, settings::UDP_PORT, "51820").unwrap();
-    let (p, conf) = profile_export(&c, 1).unwrap();
+    config_set(&c, settings::DATA_CIPHER, "chacha20-poly1305").unwrap();
+    let (p, conf) = profile_export(&c, 1, both).unwrap();
     assert_eq!(p.name, "alice");
     assert!(conf.contains("remote vpn.example.com 51820 udp4\n"));
     assert!(conf.contains("remote vpn.example.com 443 tcp4-client\n"));
-    assert!(conf.contains("data-ciphers AES-128-GCM\n"));
+    assert!(!conf.contains("cipher"));
     assert!(conf.contains("<tls-crypt-v2>\nTC2 KEY\n</tls-crypt-v2>"));
     assert!(conf.contains("PRIVATE KEY-----\n</key>"));
     let ca = db::pki_get(&c).unwrap().unwrap().ca_cert;
     assert!(conf.contains(ca.trim()));
+    let (_, tcp) = profile_export(&c, 1, &[render::Protocol::Tcp]).unwrap();
+    assert!(tcp.contains("remote vpn.example.com 443 tcp4-client\n"));
+    assert!(!tcp.contains(" udp4\n"));
     // An inactive profile can be exported.
-    assert_eq!(profile_export(&c, 2).unwrap().0.status, "inactive");
+    assert_eq!(profile_export(&c, 2, both).unwrap().0.status, "inactive");
     assert_eq!(
-        profile_export(&c, 9).unwrap_err().to_string(),
+        profile_export(&c, 9, both).unwrap_err().to_string(),
         "no profile 9"
     );
 }
@@ -286,7 +292,7 @@ fn export() {
 #[test]
 fn change_output() {
     let p = json!({
-        "id": 7, "name": "alice", "status": "active", "data_cipher": "AES-128-GCM",
+        "id": 7, "name": "alice", "status": "active",
         "created_at": 0, "expires_at": 2_082_758_400, "deactivated_at": null, "note": null,
     });
     let data = json!({"profile": p, "disconnected": 2});
@@ -346,9 +352,7 @@ async fn profile_commands_need_the_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let paths = test_paths(dir.path());
     for err in [
-        profile_add(&paths, "alice", None, None, None)
-            .await
-            .unwrap_err(),
+        profile_add(&paths, "alice", None, None).await.unwrap_err(),
         profile_change(&paths, ProfileChange::Deactivate, 1)
             .await
             .unwrap_err(),

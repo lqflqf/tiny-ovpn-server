@@ -14,7 +14,7 @@ server_ip=172.30.0.10
 work=$(mktemp -d)
 step=0
 
-containers=(tovpn-server tovpn-server6 tovpn-bad tovpn-c1 tovpn-c2 tovpn-c3 tovpn-out)
+containers=(tovpn-server tovpn-server6 tovpn-bad tovpn-c1 tovpn-c2 tovpn-c3 tovpn-c4 tovpn-c5 tovpn-out)
 volume=tovpn-e2e-data
 
 cleanup() {
@@ -118,6 +118,25 @@ has_tun_ip() {
     [[ $(tun_ip "$1") == 10.13.20.* ]]
 }
 
+# True if the log of client NAME shows the data cipher CIPHER.
+uses_cipher() {
+    local log
+    # Read the log first: with pipefail, `grep -q` can make `docker logs` fail.
+    log=$(docker logs "$1" 2>&1)
+    grep -q "Data Channel: cipher '$2'" <<<"$log"
+}
+
+# Number of completed connections in the log of client NAME.
+connections() {
+    local log
+    log=$(docker logs "$1" 2>&1)
+    grep -c 'Initialization Sequence Completed' <<<"$log" || true
+}
+
+openvpn_pid() {
+    docker exec tovpn-server cat /run/tovpn/openvpn.pid
+}
+
 # Export profile ID from SERVER to a file. Print the file name.
 export_profile() {
     local server=$1 id=$2
@@ -125,6 +144,7 @@ export_profile() {
     docker exec "$server" tovpn profile export "$id" >"$file"
     chmod 0644 "$file"
     grep -q '^remote ' "$file" || fail "profile $id has no remote line"
+    ! grep -q '^data-ciphers' "$file" || fail "profile $id has a data-ciphers line"
     echo "$file"
 }
 
@@ -146,6 +166,10 @@ docker exec tovpn-server tovpn profile add alice
 docker exec tovpn-server tovpn profile add bob
 alice=$(export_profile tovpn-server 1)
 bob=$(export_profile tovpn-server 2)
+tcp_only=$(docker exec tovpn-server tovpn profile export 1 --proto tcp)
+[[ $(grep -c '^<connection>' <<<"$tcp_only") -eq 1 ]] || fail "--proto tcp did not give one block"
+grep -q ' tcp4-client$' <<<"$tcp_only" || fail "--proto tcp has no TCP remote"
+! grep -q 'udp4\|server-poll-timeout' <<<"$tcp_only" || fail "--proto tcp has UDP lines"
 
 begin "Connect a client over UDP and ping through the tunnel."
 start_client tovpn-c1 "$alice"
@@ -173,6 +197,36 @@ for c in tovpn-c1 tovpn-c2; do
     docker exec tovpn-server ping -c 3 -W 2 "$(tun_ip "$c")"
 done
 check_dco tovpn-server "with a UDP and a TCP client"
+
+begin "server.data_cipher applies to new connections, without a restart or a new export."
+for c in tovpn-c1 tovpn-c2; do
+    wait_for 30 uses_cipher "$c" AES-128-GCM || fail "$c does not use AES-128-GCM"
+done
+pid_before=$(openvpn_pid)
+c1_connections=$(connections tovpn-c1)
+docker exec tovpn-server tovpn config set server.data_cipher chacha20-poly1305
+[[ $(docker exec tovpn-server tovpn config get server.data_cipher) == CHACHA20-POLY1305 ]] ||
+    fail "server.data_cipher is not CHACHA20-POLY1305"
+# A second device with the file that was exported before the change.
+start_client tovpn-c4 "$alice"
+wait_for 60 has_tun_ip tovpn-c4 || fail "client 4 got no tunnel address"
+wait_for 30 uses_cipher tovpn-c4 CHACHA20-POLY1305 || fail "client 4 does not use CHACHA20-POLY1305"
+docker exec tovpn-c4 ping -c 3 -W 2 10.13.20.1
+# A client without ChaCha20 uses the next cipher of the server list.
+aes_only="$work/aes-only.ovpn"
+{
+    cat "$alice"
+    echo "data-ciphers AES-128-GCM:AES-256-GCM"
+} >"$aes_only"
+start_client tovpn-c5 "$aes_only"
+wait_for 60 has_tun_ip tovpn-c5 || fail "client 5 got no tunnel address"
+wait_for 30 uses_cipher tovpn-c5 AES-256-GCM || fail "client 5 does not use AES-256-GCM"
+[[ $(openvpn_pid) == "$pid_before" ]] || fail "OpenVPN restarted after the cipher change"
+[[ $(connections tovpn-c1) == "$c1_connections" ]] || fail "client 1 connected again"
+has_tun_ip tovpn-c1 || fail "client 1 lost its tunnel address"
+docker exec tovpn-c1 ping -c 3 -W 2 10.13.20.1
+check_dco tovpn-server "with ChaCha20 and AES clients"
+docker rm -f tovpn-c4 tovpn-c5 >/dev/null
 
 begin "DNS from outside the tunnel gets no answer."
 docker run -d --name tovpn-out --network "$net" --cap-add NET_ADMIN \

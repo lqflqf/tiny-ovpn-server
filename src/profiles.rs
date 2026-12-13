@@ -22,12 +22,6 @@ pub fn lock(db: &Db) -> Result<MutexGuard<'_, Connection>> {
 /// Maximum certificate lifetime for `--expires`.
 pub const MAX_DAYS: i64 = 3650;
 
-/// Data ciphers that a profile can use. The server accepts all of them.
-pub const CIPHERS: &[&str] = &["AES-128-GCM", "AES-256-GCM", "CHACHA20-POLY1305"];
-
-/// Default data cipher of a new profile.
-pub const DEFAULT_CIPHER: &str = "AES-128-GCM";
-
 /// Check a profile name: `^[a-z0-9][a-z0-9._-]{0,63}$`.
 pub fn validate_name(name: &str) -> Result<()> {
     if !is_valid_name(name) {
@@ -47,15 +41,6 @@ pub fn is_valid_name(name: &str) -> bool {
         && bytes.iter().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
         })
-}
-
-/// Check a data cipher. The value is not case-sensitive. Return the normal form.
-pub fn parse_cipher(value: &str) -> Result<&'static str> {
-    CIPHERS
-        .iter()
-        .copied()
-        .find(|c| c.eq_ignore_ascii_case(value.trim()))
-        .ok_or_else(|| anyhow!("invalid data cipher '{value}': use {}", CIPHERS.join(", ")))
 }
 
 fn validate_note(note: Option<&str>) -> Result<()> {
@@ -149,7 +134,6 @@ pub fn get(conn: &Connection, id: i64) -> Result<Profile> {
 pub struct AddRequest {
     pub name: String,
     pub days: Option<i64>,
-    pub cipher: Option<String>,
     pub note: Option<String>,
 }
 
@@ -157,7 +141,6 @@ pub struct AddRequest {
 struct AddPlan<'a> {
     name: &'a str,
     days: i64,
-    cipher: &'static str,
     note: Option<&'a str>,
 }
 
@@ -166,11 +149,9 @@ fn plan(req: &AddRequest) -> Result<AddPlan<'_>> {
     validate_note(req.note.as_deref())?;
     let days = req.days.unwrap_or(pki::CLIENT_CERT_DAYS);
     validate_days(days)?;
-    let cipher = parse_cipher(req.cipher.as_deref().unwrap_or(DEFAULT_CIPHER))?;
     Ok(AddPlan {
         name: &req.name,
         days,
-        cipher,
         note: req.note.as_deref(),
     })
 }
@@ -209,7 +190,6 @@ pub fn add_with_key(
         &tx,
         &NewProfile {
             name: p.name,
-            data_cipher: p.cipher,
             created_at: now,
             expires_at: now + p.days * 86_400,
             note: p.note,
@@ -384,26 +364,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ciphers() {
-        assert_eq!(parse_cipher("aes-256-gcm").unwrap(), "AES-256-GCM");
-        assert_eq!(
-            parse_cipher("ChaCha20-Poly1305").unwrap(),
-            "CHACHA20-POLY1305"
-        );
-        let err = parse_cipher("AES-256-CBC").unwrap_err().to_string();
-        assert!(
-            err.contains("AES-128-GCM, AES-256-GCM, CHACHA20-POLY1305"),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn add_uses_defaults() {
         let conn = db::open_in_memory().unwrap();
         let keys = test_keys();
         let p = add_with_key(&conn, &keys, &add_req("alice"), "T").unwrap();
         assert_eq!(p.status, "active");
-        assert_eq!(p.data_cipher, "AES-128-GCM");
         let days = (p.expires_at - crate::now()) / 86_400;
         assert!((3649..=3650).contains(&days), "{days}");
         let cert = db::certs_active(&conn, p.id).unwrap().remove(0);
@@ -424,11 +389,9 @@ pub(crate) mod tests {
         let req = AddRequest {
             name: "bob".into(),
             days: Some(30),
-            cipher: Some("chacha20-poly1305".into()),
             note: Some("Bob".into()),
         };
         let p = add_with_key(&conn, &keys, &req, "T").unwrap();
-        assert_eq!(p.data_cipher, "CHACHA20-POLY1305");
         assert_eq!(p.note.as_deref(), Some("Bob"));
         for (req, hint) in [
             (
@@ -444,13 +407,6 @@ pub(crate) mod tests {
                     ..add_req("c")
                 },
                 "1 to 3650",
-            ),
-            (
-                AddRequest {
-                    cipher: Some("BF-CBC".into()),
-                    ..add_req("c")
-                },
-                "invalid data cipher",
             ),
             (
                 AddRequest {
@@ -512,14 +468,12 @@ pub(crate) mod tests {
         let keys = test_keys();
         let req = AddRequest {
             days: Some(30),
-            cipher: Some("AES-256-GCM".into()),
             ..add_req("alice")
         };
         let p = add_with_key(&conn, &keys, &req, "T1").unwrap();
         let old = db::certs_active(&conn, p.id).unwrap().remove(0).serial;
         let (renewed, retired) = renew_with_key(&conn, &keys, p.id, "T2").unwrap();
         assert_eq!(retired, vec![old.clone()]);
-        assert_eq!(renewed.data_cipher, "AES-256-GCM");
         assert!(renewed.expires_at > p.expires_at);
         let active = db::cert_active_keys(&conn, p.id).unwrap().unwrap();
         assert_ne!(active.cert.serial, old);

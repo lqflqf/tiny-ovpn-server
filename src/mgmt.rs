@@ -179,6 +179,22 @@ pub fn cmd_client_auth(cid: u64, kid: u64) -> String {
     format!("client-auth-nt {cid} {kid}")
 }
 
+/// Command block: authorize a client and set its `data-ciphers` list. The
+/// block has three lines and ends with a line end. The list must contain
+/// only cipher names and `:`, because OpenVPN reads it as client config.
+pub fn cmd_client_auth_ciphers(cid: u64, kid: u64, data_ciphers: &str) -> Result<String> {
+    let valid = !data_ciphers.is_empty()
+        && data_ciphers
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b':');
+    if !valid {
+        bail!("invalid data-ciphers list '{data_ciphers}'");
+    }
+    Ok(format!(
+        "client-auth {cid} {kid}\ndata-ciphers {data_ciphers}\nEND\n"
+    ))
+}
+
 /// Command: deny a client. With `temporary`, clients 2.6 and later try again.
 // ohmyrust:allow RAW_BOOL_PARAM reason="the bool adds the TEMP keyword of client-deny, and the doc comment names it"
 pub fn cmd_client_deny(cid: u64, kid: u64, reason: &str, temporary: bool) -> String {
@@ -226,6 +242,11 @@ impl Connection {
                 }
             }
         };
+        Ok(Self::from_stream(stream))
+    }
+
+    /// Use a connected stream. Start the task that reads the messages.
+    fn from_stream(stream: UnixStream) -> (Self, mpsc::Receiver<Message>) {
         let (read, writer) = stream.into_split();
         let (tx, rx) = mpsc::channel(256);
         tokio::spawn(async move {
@@ -249,7 +270,7 @@ impl Connection {
             }
             // Dropping `tx` closes the channel. The daemon treats this as a lost connection.
         });
-        Ok((Self { writer }, rx))
+        (Self { writer }, rx)
     }
 
     /// Send one command line. The answer (`SUCCESS:` or `ERROR:`) arrives as a [`Message`].
@@ -264,6 +285,29 @@ impl Connection {
         self.writer.write_all(cmd.as_bytes()).await?;
         self.writer.write_all(b"\n").await?;
         self.writer.flush().await?;
+        Ok(())
+    }
+
+    /// Authorize a client and set its `data-ciphers` list
+    /// ([`cmd_client_auth_ciphers`]). Write the complete block in one write.
+    ///
+    /// OpenVPN reads all lines after `client-auth` as client config until
+    /// `END`. If the write fails, shut down the socket, so that OpenVPN does
+    /// not read the next commands as config. The read task then stops, and
+    /// the daemon sees a lost connection.
+    pub async fn send_client_auth(&mut self, cid: u64, kid: u64, data_ciphers: &str) -> Result<()> {
+        let block = cmd_client_auth_ciphers(cid, kid, data_ciphers)?;
+        tracing::debug!(command = "client-auth", "management command");
+        let written = match self.writer.write_all(block.as_bytes()).await {
+            Ok(()) => self.writer.flush().await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = written {
+            if let Err(e2) = self.writer.shutdown().await {
+                tracing::debug!("cannot shut down the management socket: {e2}");
+            }
+            return Err(e).context("cannot send client-auth");
+        }
         Ok(())
     }
 }
@@ -381,6 +425,38 @@ mod tests {
         );
         assert_eq!(cmd_client_kill(4, true), "client-kill 4 HALT");
         assert_eq!(cmd_client_kill(4, false), "client-kill 4");
+    }
+
+    #[test]
+    fn client_auth_block() {
+        assert_eq!(
+            cmd_client_auth_ciphers(3, 1, "AES-128-GCM:AES-256-GCM").unwrap(),
+            "client-auth 3 1\ndata-ciphers AES-128-GCM:AES-256-GCM\nEND\n"
+        );
+        for bad in ["", "AES-128-GCM\nEND", "AES-128-GCM END", "a;b"] {
+            assert!(cmd_client_auth_ciphers(3, 1, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn client_auth_block_is_sent_complete() {
+        use tokio::io::AsyncReadExt;
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let (mut conn, _rx) = Connection::from_stream(ours);
+        conn.send_client_auth(7, 2, "CHACHA20-POLY1305:AES-256-GCM:AES-128-GCM")
+            .await
+            .unwrap();
+        conn.send("status").await.unwrap();
+        drop(conn);
+        let mut got = String::new();
+        theirs.read_to_string(&mut got).await.unwrap();
+        assert_eq!(
+            got,
+            "client-auth 7 2\n\
+             data-ciphers CHACHA20-POLY1305:AES-256-GCM:AES-128-GCM\n\
+             END\n\
+             status\n"
+        );
     }
 }
 

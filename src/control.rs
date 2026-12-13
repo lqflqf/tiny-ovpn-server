@@ -29,8 +29,6 @@ pub enum Request {
         #[serde(default)]
         expires_days: Option<i64>,
         #[serde(default)]
-        cipher: Option<String>,
-        #[serde(default)]
         note: Option<String>,
     },
     ProfileRenew {
@@ -183,7 +181,6 @@ mod tests {
             Request::ProfileAdd {
                 name: "alice".into(),
                 expires_days: None,
-                cipher: None,
                 note: None
             }
         );

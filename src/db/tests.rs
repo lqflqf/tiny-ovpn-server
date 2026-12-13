@@ -5,7 +5,6 @@ fn add_profile(conn: &Connection, name: &str) -> i64 {
         conn,
         &NewProfile {
             name,
-            data_cipher: "AES-128-GCM",
             created_at: 1,
             expires_at: 100,
             note: None,
@@ -146,7 +145,6 @@ fn profile_ids_are_not_used_again() {
             &conn,
             &NewProfile {
                 name: "alice",
-                data_cipher: "AES-128-GCM",
                 created_at: 1,
                 expires_at: 100,
                 note: None,

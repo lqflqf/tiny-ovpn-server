@@ -35,7 +35,8 @@ pub const LISTEN_PORT: u16 = 1194;
 pub const MAX_CLIENTS: u32 = 253;
 /// Common name of the server certificate.
 pub const SERVER_CN: &str = "tiny-ovpn-server";
-/// Data channel ciphers (fixed).
+/// Data channel ciphers that the server accepts (`settings::CIPHERS`). For
+/// each new client, the daemon sends the order from `server.data_cipher`.
 pub const DATA_CIPHERS: &str = "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305";
 
 /// Version string. The image build sets `TOVPN_VERSION` (for example `2.7.10-r1`).

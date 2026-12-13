@@ -23,7 +23,7 @@ use crate::control::{self, Request};
 use crate::db::{self, Profile, Session};
 use crate::paths::Paths;
 use crate::profiles;
-use crate::render::{self, ClientConf};
+use crate::render::{self, ClientConf, Protocol};
 use crate::settings::{self, SettingDef};
 
 /// Maximum time to wait for an answer from the daemon.
@@ -124,6 +124,11 @@ pub fn change_notes(key: &str, value: &str) -> Vec<String> {
         settings::PUBLIC_HOST => {
             vec!["Note: export the profiles again. Exported profiles do not change.".to_string()]
         }
+        settings::DATA_CIPHER => vec![
+            "Note: the value applies to new connections. Connected sessions keep their cipher. \
+             Exported profiles do not change."
+                .to_string(),
+        ],
         _ => Vec::new(),
     }
 }
@@ -362,7 +367,6 @@ pub async fn profile_add(
     paths: &Paths,
     name: &str,
     expires_days: Option<i64>,
-    cipher: Option<&str>,
     note: Option<&str>,
 ) -> Result<String> {
     let data = daemon_request(
@@ -370,18 +374,16 @@ pub async fn profile_add(
         &Request::ProfileAdd {
             name: name.to_string(),
             expires_days,
-            cipher: cipher.map(str::to_string),
             note: note.map(str::to_string),
         },
     )
     .await?;
     let p: Profile = serde_json::from_value(data).context("invalid response from the daemon")?;
     Ok(format!(
-        "Profile {id} ({name}) added. Data cipher: {cipher}. It expires on {date}.\n\
+        "Profile {id} ({name}) added. It expires on {date}.\n\
          Export it with: tovpn profile export {id} -o {name}.ovpn\n",
         id = p.id,
         name = p.name,
-        cipher = p.data_cipher,
         date = crate::format_date(p.expires_at),
     ))
 }
@@ -394,11 +396,9 @@ pub fn profile_list(conn: &Connection, now: i64) -> Result<String> {
     }
     let counts = db::sessions_open_count(conn)?;
     let mut rows = vec![
-        [
-            "ID", "NAME", "STATUS", "EXPIRES", "CIPHER", "SESSIONS", "NOTE",
-        ]
-        .map(String::from)
-        .to_vec(),
+        ["ID", "NAME", "STATUS", "EXPIRES", "SESSIONS", "NOTE"]
+            .map(String::from)
+            .to_vec(),
     ];
     for p in profiles {
         let expires = expiry(&p, now);
@@ -407,7 +407,6 @@ pub fn profile_list(conn: &Connection, now: i64) -> Result<String> {
             p.name,
             p.status,
             expires,
-            p.data_cipher,
             counts.get(&p.id).copied().unwrap_or(0).to_string(),
             p.note.unwrap_or_else(|| "-".into()),
         ]);
@@ -434,7 +433,6 @@ pub fn profile_show(conn: &Connection, id: i64, now: i64) -> Result<String> {
     lines.extend([
         ("created", crate::format_date(p.created_at)),
         ("expires", expires),
-        ("cipher", p.data_cipher),
         ("sessions", sessions.to_string()),
         ("note", p.note.unwrap_or_else(|| "-".into())),
     ]);
@@ -445,8 +443,13 @@ pub fn profile_show(conn: &Connection, id: i64, now: i64) -> Result<String> {
         .collect())
 }
 
-/// Make the `.ovpn` file of a profile. Return the profile and the file contents.
-pub fn profile_export(conn: &Connection, id: i64) -> Result<(Profile, Zeroizing<String>)> {
+/// Make the `.ovpn` file of a profile with one `<connection>` block for each
+/// protocol, in order. Return the profile and the file contents.
+pub fn profile_export(
+    conn: &Connection,
+    id: i64,
+    protocols: &[Protocol],
+) -> Result<(Profile, Zeroizing<String>)> {
     let p = profiles::get(conn, id)?;
     let host = db::get_setting(conn, settings::PUBLIC_HOST)?;
     if host.is_empty() {
@@ -472,7 +475,7 @@ pub fn profile_export(conn: &Connection, id: i64) -> Result<(Profile, Zeroizing<
         host: &host,
         udp_port,
         tcp_port,
-        data_cipher: &p.data_cipher,
+        protocols,
         ca_cert: &pki.ca_cert,
         cert: &keys.cert.cert,
         key: &keys.key,

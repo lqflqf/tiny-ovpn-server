@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 use crate::settings::{self, SettingDef};
 
 /// The value of `user_version` after the schema is written. Version 0 is an empty DB.
-const SCHEMA_VERSION: usize = 2;
+const SCHEMA_VERSION: usize = 1;
 
 /// The DB schema. The tables do not change, so there are no migrations.
 const SCHEMA: &str = r#"
@@ -39,7 +39,6 @@ CREATE TABLE profiles (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
     status TEXT NOT NULL CHECK (status IN ('active', 'inactive')),
-    data_cipher TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
     deactivated_at INTEGER,
@@ -391,7 +390,6 @@ pub struct Profile {
     pub id: i64,
     pub name: String,
     pub status: String,
-    pub data_cipher: String,
     pub created_at: i64,
     pub expires_at: i64,
     pub deactivated_at: Option<i64>,
@@ -401,34 +399,31 @@ pub struct Profile {
 /// Data for a new profile. The DB gives the ID.
 pub struct NewProfile<'a> {
     pub name: &'a str,
-    pub data_cipher: &'a str,
     pub created_at: i64,
     pub expires_at: i64,
     pub note: Option<&'a str>,
 }
 
-const PROFILE_COLS: &str =
-    "id, name, status, data_cipher, created_at, expires_at, deactivated_at, note";
+const PROFILE_COLS: &str = "id, name, status, created_at, expires_at, deactivated_at, note";
 
 fn profile_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
     Ok(Profile {
         id: r.get(0)?,
         name: r.get(1)?,
         status: r.get(2)?,
-        data_cipher: r.get(3)?,
-        created_at: r.get(4)?,
-        expires_at: r.get(5)?,
-        deactivated_at: r.get(6)?,
-        note: r.get(7)?,
+        created_at: r.get(3)?,
+        expires_at: r.get(4)?,
+        deactivated_at: r.get(5)?,
+        note: r.get(6)?,
     })
 }
 
 /// Insert an active profile. Return its ID.
 pub fn profile_insert(conn: &Connection, p: &NewProfile<'_>) -> Result<i64> {
     conn.execute(
-        "INSERT INTO profiles (name, status, data_cipher, created_at, expires_at, note)
-         VALUES (?1, 'active', ?2, ?3, ?4, ?5)",
-        params![p.name, p.data_cipher, p.created_at, p.expires_at, p.note],
+        "INSERT INTO profiles (name, status, created_at, expires_at, note)
+         VALUES (?1, 'active', ?2, ?3, ?4)",
+        params![p.name, p.created_at, p.expires_at, p.note],
     )?;
     Ok(conn.last_insert_rowid())
 }

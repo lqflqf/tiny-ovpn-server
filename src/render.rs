@@ -119,6 +119,36 @@ pub fn dnsmasq_servers(upstreams: &[Ipv4Addr]) -> String {
         .collect()
 }
 
+/// Transport protocol of a `<connection>` block in a client profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Udp,
+    Tcp,
+}
+
+/// Protocols of an exported profile if the operator gives none.
+pub const DEFAULT_PROTOCOLS: &[Protocol] = &[Protocol::Udp, Protocol::Tcp];
+
+/// Parse the `--proto` value of `profile export`: `udp`, `tcp`, `udp,tcp`
+/// or `tcp,udp`. The value is not case-sensitive. Spaces around each item
+/// are removed. The result is never empty and has no protocol two times.
+pub fn parse_protocols(value: &str) -> Result<Vec<Protocol>, String> {
+    let invalid = || format!("invalid protocols '{value}': use udp, tcp, udp,tcp or tcp,udp");
+    let mut out = Vec::new();
+    for item in value.split(',') {
+        let p = match item.trim().to_ascii_lowercase().as_str() {
+            "udp" => Protocol::Udp,
+            "tcp" => Protocol::Tcp,
+            _ => return Err(invalid()),
+        };
+        if out.contains(&p) {
+            return Err(invalid());
+        }
+        out.push(p);
+    }
+    Ok(out)
+}
+
 /// Values for a client profile (`.ovpn` file).
 pub struct ClientConf<'a> {
     pub profile_id: i64,
@@ -126,14 +156,20 @@ pub struct ClientConf<'a> {
     pub host: &'a str,
     pub udp_port: u16,
     pub tcp_port: u16,
-    pub data_cipher: &'a str,
+    /// The `<connection>` blocks, in order. If empty, [`DEFAULT_PROTOCOLS`].
+    pub protocols: &'a [Protocol],
     pub ca_cert: &'a str,
     pub cert: &'a str,
     pub key: &'a str,
     pub tls_crypt_v2_key: &'a str,
 }
 
-/// Render a client profile. The client tries UDP first, then TCP.
+/// Render a client profile. The client tries the `<connection>` blocks in
+/// order. Each block that is not the last has `server-poll-timeout 10`, so
+/// that the client goes to the next block after 10 s without an answer.
+///
+/// The file has no `data-ciphers`: the client announces its default
+/// ciphers, and the server selects one with `server.data_cipher`.
 ///
 /// The inline keys come before the `<connection>` blocks. OpenVPN does not
 /// apply a `tls-crypt-v2` key that comes after them to these blocks, and
@@ -156,7 +192,6 @@ pub fn client_conf(c: &ClientConf<'_>) -> Zeroizing<String> {
     line("remote-cert-tls server");
     line(&format!("verify-x509-name {SERVER_CN} name"));
     line("tls-version-min 1.3");
-    line(&format!("data-ciphers {}", c.data_cipher));
     for (tag, pem) in [
         ("ca", c.ca_cert),
         ("cert", c.cert),
@@ -167,14 +202,25 @@ pub fn client_conf(c: &ClientConf<'_>) -> Zeroizing<String> {
         line(pem.trim());
         line(&format!("</{tag}>"));
     }
-    line("<connection>");
-    line(&format!("remote {} {} udp4", c.host, c.udp_port));
-    line("explicit-exit-notify");
-    line("server-poll-timeout 10");
-    line("</connection>");
-    line("<connection>");
-    line(&format!("remote {} {} tcp4-client", c.host, c.tcp_port));
-    line("</connection>");
+    let protocols = if c.protocols.is_empty() {
+        DEFAULT_PROTOCOLS
+    } else {
+        c.protocols
+    };
+    for (i, proto) in protocols.iter().enumerate() {
+        line("<connection>");
+        match proto {
+            Protocol::Udp => {
+                line(&format!("remote {} {} udp4", c.host, c.udp_port));
+                line("explicit-exit-notify");
+            }
+            Protocol::Tcp => line(&format!("remote {} {} tcp4-client", c.host, c.tcp_port)),
+        }
+        if i + 1 < protocols.len() {
+            line("server-poll-timeout 10");
+        }
+        line("</connection>");
+    }
     s
 }
 
@@ -183,20 +229,29 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    #[test]
-    fn client_conf_template() {
-        let conf = client_conf(&ClientConf {
+    fn render(protocols: &[Protocol]) -> Zeroizing<String> {
+        client_conf(&ClientConf {
             profile_id: 7,
             profile_name: "alice",
             host: "vpn.example.com",
             udp_port: 1194,
             tcp_port: 443,
-            data_cipher: "AES-128-GCM",
+            protocols,
             ca_cert: "CA\n",
             cert: "CERT",
             key: "KEY\n",
             tls_crypt_v2_key: "TC2",
-        });
+        })
+    }
+
+    /// The `<connection>` blocks of a client profile.
+    fn blocks(conf: &str) -> &str {
+        &conf[conf.find("<connection>").unwrap()..]
+    }
+
+    #[test]
+    fn client_conf_template() {
+        let conf = render(DEFAULT_PROTOCOLS);
         assert_eq!(
             conf.as_str(),
             concat!(
@@ -207,7 +262,6 @@ mod tests {
                 "remote-cert-tls server\n",
                 "verify-x509-name tiny-ovpn-server name\n",
                 "tls-version-min 1.3\n",
-                "data-ciphers AES-128-GCM\n",
                 "<ca>\nCA\n</ca>\n",
                 "<cert>\nCERT\n</cert>\n",
                 "<key>\nKEY\n</key>\n",
@@ -223,6 +277,61 @@ mod tests {
             )
         );
         assert!(!conf.contains("\ncipher "));
+        assert!(!conf.contains("data-ciphers"));
+        assert_eq!(render(&[]), conf);
+    }
+
+    #[test]
+    fn client_conf_protocols() {
+        use Protocol::{Tcp, Udp};
+        assert_eq!(
+            blocks(&render(&[Udp])),
+            "<connection>\nremote vpn.example.com 1194 udp4\nexplicit-exit-notify\n</connection>\n"
+        );
+        assert_eq!(
+            blocks(&render(&[Tcp])),
+            "<connection>\nremote vpn.example.com 443 tcp4-client\n</connection>\n"
+        );
+        assert_eq!(
+            blocks(&render(&[Tcp, Udp])),
+            concat!(
+                "<connection>\n",
+                "remote vpn.example.com 443 tcp4-client\n",
+                "server-poll-timeout 10\n",
+                "</connection>\n",
+                "<connection>\n",
+                "remote vpn.example.com 1194 udp4\n",
+                "explicit-exit-notify\n",
+                "</connection>\n",
+            )
+        );
+    }
+
+    #[test]
+    fn protocols_are_parsed() {
+        use Protocol::{Tcp, Udp};
+        assert_eq!(parse_protocols("udp"), Ok(vec![Udp]));
+        assert_eq!(parse_protocols("TCP"), Ok(vec![Tcp]));
+        assert_eq!(parse_protocols(" UDP , tcp "), Ok(vec![Udp, Tcp]));
+        assert_eq!(parse_protocols("tcp,Udp"), Ok(vec![Tcp, Udp]));
+        for bad in [
+            "",
+            " ",
+            "udp,udp",
+            "UDP,udp",
+            "udp,",
+            ",tcp",
+            "udp,,tcp",
+            "icmp",
+            "u dp",
+            "udp,tcp,udp",
+        ] {
+            let err = parse_protocols(bad).unwrap_err();
+            assert!(
+                err.contains("use udp, tcp, udp,tcp or tcp,udp"),
+                "{bad:?}: {err}"
+            );
+        }
     }
 
     #[test]

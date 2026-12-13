@@ -23,7 +23,8 @@ There is no web page.
   connects and at each re-authentication. It keeps a certificate revocation
   list (CRL).
 - Security is fixed: TLS 1.3 only, tls-crypt-v2 for each profile, and the data
-  ciphers `AES-256-GCM`, `AES-128-GCM` and `CHACHA20-POLY1305`.
+  ciphers `AES-256-GCM`, `AES-128-GCM` and `CHACHA20-POLY1305`. The setting
+  `server.data_cipher` selects the preferred data cipher.
 
 The full design is in issue #1.
 
@@ -39,7 +40,8 @@ docker compose exec tiny-ovpn-server tovpn server status
 ```
 
 - The database is in `./data` on the host. Make a backup of it: it contains
-  the CA key and all client keys.
+  the CA key and all client keys. If you delete it, the next start makes a new
+  CA. Then old profiles cannot connect: add and export all profiles again.
 - The container needs `NET_ADMIN`, `/dev/net/tun` and
   `net.ipv4.ip_forward=1`. Use the bridge network. Host networking is not
   supported.
@@ -73,6 +75,7 @@ All other configuration is in the `settings` table of the database:
 | `server.public_host` | public IPv4 address from ifconfig.me | Public host name or IPv4 address. Exported profiles use it. |
 | `server.udp_port` | `1194` | Public UDP port (compose port map). Exported profiles use it. |
 | `server.tcp_port` | `443` | Public TCP port (compose port map). Exported profiles use it. |
+| `server.data_cipher` | `AES-128-GCM` | Preferred data cipher: `AES-128-GCM`, `AES-256-GCM` or `CHACHA20-POLY1305`. |
 | `dns.upstreams` | `1.1.1.1,1.0.0.1` | IPv4 addresses of the upstream DNS servers. |
 | `log.level` | `info` | Daemon log level: `error`, `warn`, `info`, `debug` or `trace`. |
 
@@ -106,6 +109,9 @@ tovpn config set server.public_host vpn.example.com
 - `dns.upstreams` is a comma-separated list of 1 to 8 IPv4 addresses.
 - No setting needs a server restart. A change to `dns.upstreams` or
   `log.level` applies at once. VPN sessions stay connected.
+- A change to `server.data_cipher` applies to new connections. Connected
+  sessions keep their cipher. Exported profiles do not change. See
+  [Data cipher](#data-cipher).
 - A change to `server.public_host`, `server.udp_port` or `server.tcp_port`
   applies to the next profile export. Export the profiles again.
 - The container always listens on `1194/udp` and `1194/tcp`.
@@ -114,6 +120,32 @@ tovpn config set server.public_host vpn.example.com
   example `"51820:1194/udp"`.
 - If the daemon does not run, the value is saved and applies at the next start.
 - The CLI does not make the database. Start the server first.
+
+### Data cipher
+
+The server selects the data cipher of each session. At each new connection,
+the daemon gives OpenVPN this list. OpenVPN uses the first cipher in the list
+that the client announces:
+
+| `server.data_cipher` | Order |
+|---|---|
+| `AES-128-GCM` | `AES-128-GCM`, `AES-256-GCM`, `CHACHA20-POLY1305` |
+| `AES-256-GCM` | `AES-256-GCM`, `AES-128-GCM`, `CHACHA20-POLY1305` |
+| `CHACHA20-POLY1305` | `CHACHA20-POLY1305`, `AES-256-GCM`, `AES-128-GCM` |
+
+- The value is a preference. A client that does not support it uses the next
+  cipher in the list that it supports. Only a client that supports none of
+  the three ciphers is rejected.
+- Upper case and lower case are both permitted. `config set` keeps the upper
+  case form.
+- `CHACHA20-POLY1305` is faster on devices without AES hardware support.
+- The exported file has no `data-ciphers` line, so each client announces its
+  default ciphers. OpenVPN 2.6 and later and new versions of OpenVPN Connect
+  3.x announce all three if their crypto library supports them. OpenVPN 2.5 announces only `AES-256-GCM` and `AES-128-GCM`, so it
+  uses AES also when the preference is `CHACHA20-POLY1305`.
+- If the stored value is not valid (for example after a manual change of the
+  database), the daemon denies new clients for a short time and logs an error.
+  Set a valid value with `config set`.
 
 ## Server operation
 
@@ -137,10 +169,10 @@ its own tls-crypt-v2 key. One profile can connect from many devices at the
 same time.
 
 ```sh
-tovpn profile add <name> [--expires 3650d] [--cipher AES-128-GCM] [--note TEXT]
+tovpn profile add <name> [--expires 3650d] [--note TEXT]
 tovpn profile list
 tovpn profile show <id>
-tovpn profile export <id> [-o [FILE]]
+tovpn profile export <id> [-o [FILE]] [--proto udp,tcp]
 tovpn profile renew <id>
 tovpn profile deactivate <id>
 tovpn profile activate <id>
@@ -161,32 +193,28 @@ tovpn profile delete <id>
 
 ```console
 $ tovpn profile add alice --note "Alice, laptop and phone"
-Profile 1 (alice) added. Data cipher: AES-128-GCM. It expires on 2036-12-05.
+Profile 1 (alice) added. It expires on 2036-12-05.
 Export it with: tovpn profile export 1 -o alice.ovpn
 
-$ tovpn profile add bob --cipher CHACHA20-POLY1305 --expires 365d
-Profile 2 (bob) added. Data cipher: CHACHA20-POLY1305. It expires on 2027-12-07.
+$ tovpn profile add bob --expires 365d
+Profile 2 (bob) added. It expires on 2027-12-07.
 Export it with: tovpn profile export 2 -o bob.ovpn
 
 $ tovpn profile list
-ID  NAME   STATUS  EXPIRES     CIPHER             SESSIONS  NOTE
-1   alice  active  2036-12-05  AES-128-GCM        2         Alice, laptop and phone
-2   bob    active  2027-12-07  CHACHA20-POLY1305  0         -
+ID  NAME   STATUS  EXPIRES     SESSIONS  NOTE
+1   alice  active  2036-12-05  2         Alice, laptop and phone
+2   bob    active  2027-12-07  0         -
 ```
 
-### Lifetime and data cipher
+### Lifetime
 
 - `--expires` sets the lifetime of the certificate: 1 to 3650 days, for
   example `365d` or `365`. The default is 3650 days (10 years).
 - The CA is valid for 20 years from the first start. A client certificate
   cannot expire after the CA. If it would, `add` and `renew` stop and show the
   last permitted date.
-- `--cipher` sets the data cipher: `AES-128-GCM` (default), `AES-256-GCM` or
-  `CHACHA20-POLY1305`. Upper case and lower case are both permitted.
-  `CHACHA20-POLY1305` is faster on devices without AES hardware support.
-- The exported file contains only this cipher, so the session uses it. The
-  server accepts all three ciphers, so a user who edits the file can use
-  another one. To change the cipher of a profile, delete it and add a new one.
+- A profile has no data cipher. The server selects it with
+  `server.data_cipher` (see [Data cipher](#data-cipher)).
 
 ### Export a profile
 
@@ -197,15 +225,31 @@ docker compose exec -T tiny-ovpn-server tovpn profile export 1 > alice.ovpn
 # In the container: -o FILE writes the file with mode 0600.
 tovpn profile export 1 -o /data/alice.ovpn
 tovpn profile export 1 -o            # writes alice.ovpn in the current directory
+
+# Only TCP, for example for a network that blocks UDP.
+tovpn profile export 1 -o --proto tcp
 ```
 
 - The file contains the private key of the profile. Send it to the user
   through a safe channel. Do not commit `.ovpn` files.
 - Set `server.public_host` before you export. If it is empty, `export` stops
   with an error.
-- The file uses the public host and the public ports from the settings. The
-  client tries UDP first (`server.udp_port`). If it gets no answer in 10 s, it
-  uses TCP (`server.tcp_port`). This helps in networks that block UDP.
+- The file uses the public host and the public ports from the settings:
+  `server.udp_port` for UDP and `server.tcp_port` for TCP.
+- `--proto` selects the protocols and their order: `udp`, `tcp`, `udp,tcp`
+  (default) or `tcp,udp`. Upper case and lower case are both permitted. The
+  file has one `<connection>` block for each protocol. The server always
+  listens on UDP and TCP.
+- OpenVPN 2.x tries the blocks in order. If the first block gets no answer in
+  10 s (`server-poll-timeout 10`), it tries the next block. After a
+  connection, it tries the block that worked last first. With the default,
+  the client uses UDP, and uses TCP in networks that block UDP.
+- OpenVPN Connect 3.x also tries the blocks in order, but it uses its own
+  timeout, and the app can force a protocol.
+- Use `--proto tcp` or `--proto udp` if you publish only one port. Then the
+  client does not wait for a protocol that cannot work.
+- The file has no data cipher. A change to `server.data_cipher` needs no new
+  export.
 - Export the profiles again after you change `server.public_host`,
   `server.udp_port` or `server.tcp_port`.
 
@@ -231,7 +275,7 @@ tovpn profile export 1 -o            # writes alice.ovpn in the current director
   `activate` removes it. The daemon also checks the profile status at each
   connection.
 - `renew` puts the old certificate in the CRL (reason `superseded`). The new
-  certificate has the default lifetime. The profile keeps its data cipher.
+  certificate has the default lifetime.
 
 ## Sessions
 

@@ -270,8 +270,22 @@ pub fn auth_decision(
     })
 }
 
-enum Check {
-    Done(Decision),
+/// Check a new client ([`auth_decision`]) and get its `data-ciphers` list
+/// from `server.data_cipher`. A stored value that is not valid is an error,
+/// so the daemon denies the client for a short time.
+pub fn connect_decision(
+    conn: &Connection,
+    env: &HashMap<String, String>,
+    now: i64,
+) -> Result<(Decision, String)> {
+    let preferred = db::get_setting(conn, settings::DATA_CIPHER)?;
+    let ciphers = settings::data_ciphers(&preferred)
+        .with_context(|| format!("invalid value of {}", settings::DATA_CIPHER))?;
+    Ok((auth_decision(conn, env, now)?, ciphers))
+}
+
+enum Check<T> {
+    Done(T),
     /// The DB did not answer in time, or failed.
     Unavailable(String),
 }
@@ -574,6 +588,23 @@ impl Daemon {
         }
     }
 
+    /// Authorize a new client and send its `data-ciphers` list. Return
+    /// false if the command was not sent. If the write fails, the management
+    /// connection is closed and not used again. OpenVPN then restarts, and
+    /// the daemon closes all sessions.
+    async fn send_client_auth(&mut self, cid: u64, kid: u64, ciphers: &str) -> bool {
+        let Some(m) = self.mgmt.as_mut() else {
+            debug!("no management connection; command not sent");
+            return false;
+        };
+        if let Err(e) = m.send_client_auth(cid, kid, ciphers).await {
+            warn!(cid, "{e:#}; closing the management connection");
+            self.mgmt = None;
+            return false;
+        }
+        true
+    }
+
     async fn on_mgmt(&mut self, msg: Message) {
         match msg {
             Message::Client(ev) => match ev.kind {
@@ -600,12 +631,17 @@ impl Daemon {
         }
     }
 
-    async fn check(&self, ev: &ClientEvent) -> Check {
+    /// Run a DB check of a client in a blocking task, with a time limit.
+    async fn check<T: Send + 'static>(
+        &self,
+        ev: &ClientEvent,
+        f: fn(&Connection, &HashMap<String, String>, i64) -> Result<T>,
+    ) -> Check<T> {
         let db = self.db.clone();
         let env = ev.env.clone();
         let task = tokio::task::spawn_blocking(move || {
             let conn = lock(&db)?;
-            auth_decision(&conn, &env, crate::now())
+            f(&conn, &env, crate::now())
         });
         match tokio::time::timeout(AUTH_TIMEOUT, task).await {
             Err(_) => Check::Unavailable("database timeout".into()),
@@ -618,12 +654,15 @@ impl Daemon {
     async fn on_connect(&mut self, ev: ClientEvent) {
         let kid = ev.kid.unwrap_or(0);
         let real = addr(&ev, "untrusted_ip", "untrusted_port");
-        match self.check(&ev).await {
-            Check::Done(Decision::Allow {
-                profile_id,
-                profile_name,
-                serial,
-            }) => {
+        match self.check(&ev, connect_decision).await {
+            Check::Done((
+                Decision::Allow {
+                    profile_id,
+                    profile_name,
+                    serial,
+                },
+                ciphers,
+            )) => {
                 let stored = lock(&self.db).and_then(|c| {
                     db::session_open(
                         &c,
@@ -641,15 +680,18 @@ impl Daemon {
                         .await;
                     return;
                 }
-                self.send(&mgmt::cmd_client_auth(ev.cid, kid)).await;
+                if !self.send_client_auth(ev.cid, kid, &ciphers).await {
+                    return;
+                }
                 info!(
                     profile = %profile_name,
                     real = real.as_deref().unwrap_or("-"),
                     cid = ev.cid,
+                    %ciphers,
                     "client connected"
                 );
             }
-            Check::Done(Decision::Deny(reason)) => {
+            Check::Done((Decision::Deny(reason), _)) => {
                 info!(real = real.as_deref().unwrap_or("-"), %reason, "client denied");
                 self.send(&mgmt::cmd_client_deny(ev.cid, kid, &reason, false))
                     .await;
@@ -664,7 +706,7 @@ impl Daemon {
 
     async fn on_reauth(&mut self, ev: ClientEvent) {
         let kid = ev.kid.unwrap_or(0);
-        match self.check(&ev).await {
+        match self.check(&ev, auth_decision).await {
             Check::Done(Decision::Allow { .. }) => {
                 self.send(&mgmt::cmd_client_auth(ev.cid, kid)).await;
             }
@@ -757,17 +799,15 @@ impl Daemon {
             Request::ProfileAdd {
                 name,
                 expires_days,
-                cipher,
                 note,
             } => {
                 let req = profiles::AddRequest {
                     name,
                     days: expires_days,
-                    cipher,
                     note,
                 };
                 let p = profiles::add(&self.db, &self.paths, &self.bin, &req).await?;
-                info!(id = p.id, profile = %p.name, cipher = %p.data_cipher, "profile added");
+                info!(id = p.id, profile = %p.name, "profile added");
                 Response::ok(&p)
             }
             Request::ProfileRenew { id } => {
@@ -870,6 +910,9 @@ impl Daemon {
                 dnsmasq::write_servers(&self.paths, &upstreams)?;
                 dnsmasq::reload(&self.paths.dnsmasq_service).await?;
                 info!(%upstreams, "DNS upstream servers changed");
+            }
+            settings::DATA_CIPHER => {
+                info!("data cipher preference changed; it applies to new connections");
             }
             k if settings::find(k).is_some() => {
                 debug!(key = k, "setting applies at the next profile export");

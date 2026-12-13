@@ -88,6 +88,26 @@ fn auth_denies_bad_cases() {
 }
 
 #[test]
+fn connect_decision_gives_the_cipher_list() {
+    let (conn, cli) = setup();
+    let now = crate::now();
+    let (d, ciphers) = connect_decision(&conn, &env(&cli.serial, "1"), now).unwrap();
+    assert!(matches!(d, Decision::Allow { .. }));
+    assert_eq!(ciphers, "AES-128-GCM:AES-256-GCM:CHACHA20-POLY1305");
+    db::set_setting(&conn, settings::DATA_CIPHER, "chacha20-poly1305").unwrap();
+    let (_, ciphers) = connect_decision(&conn, &env(&cli.serial, "1"), now).unwrap();
+    assert_eq!(ciphers, "CHACHA20-POLY1305:AES-256-GCM:AES-128-GCM");
+    // A stored value that is not valid is an error, not a permanent deny.
+    conn.execute(
+        "UPDATE settings SET value = 'BF-CBC' WHERE key = ?1",
+        [settings::DATA_CIPHER],
+    )
+    .unwrap();
+    let err = connect_decision(&conn, &env(&cli.serial, "1"), now).unwrap_err();
+    assert!(err.to_string().contains("server.data_cipher"), "{err}");
+}
+
+#[test]
 fn server_cert_renewal_is_due_only_near_expiry() {
     let conn = db::open_in_memory().unwrap();
     let ca = pki::generate_ca().unwrap();
