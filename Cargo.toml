@@ -36,9 +36,6 @@ zeroize = "1.9.2"
 pem = "4.0.0"
 tempfile = "3.27.0"
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
-
 [lints.clippy]
 # Unsafe code and lint suppressions must have a reason.
 undocumented_unsafe_blocks = "deny"

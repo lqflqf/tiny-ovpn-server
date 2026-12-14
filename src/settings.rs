@@ -191,8 +191,7 @@ fn is_hostname(s: &str) -> bool {
     if s.len() > 253 {
         return false;
     }
-    // Split the bytes, not the str: `str::split` uses an aligned memchr, and
-    // Kani is very slow on it. The result is the same, because `.` is one byte.
+    // A label has only ASCII bytes, so split the bytes at `.`.
     s.as_bytes().split(|b| *b == b'.').all(|label| {
         !label.is_empty()
             && label.len() <= 63
@@ -207,6 +206,39 @@ fn is_hostname(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{all_bytes, each_str};
+
+    /// The hostname rules, written with `str` and chars.
+    fn hostname_spec(s: &str) -> bool {
+        s.len() <= 253
+            && s.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+    }
+
+    /// `is_hostname` agrees with the rules for all inputs up to 3 bytes, and
+    /// for longer inputs from the characters that the rules examine.
+    #[test]
+    fn hostname_agrees_with_rules() {
+        let check = |s: &str| assert_eq!(is_hostname(s), hostname_spec(s), "{s:?}");
+        each_str(&all_bytes(), 3, check);
+        each_str(b"aZ0-._ \xc3\xa9", 6, check);
+    }
+
+    /// The limits are 63 bytes for a label and 253 bytes for the name.
+    #[test]
+    fn hostname_length_limits() {
+        let label = |n: usize| "a".repeat(n);
+        assert!(is_hostname(&label(63)) && is_hostname(&format!("x.{}", label(63))));
+        assert!(!is_hostname(&label(64)) && !is_hostname(&format!("x.{}", label(64))));
+        // Four labels: 63 + 63 + 63 + 61 bytes and three dots are 253 bytes.
+        let name = |last: usize| format!("{0}.{0}.{0}.{1}", label(63), label(last));
+        assert!(is_hostname(&name(61)));
+        assert!(!is_hostname(&name(62)));
+    }
 
     #[test]
     fn defaults_are_valid() {
@@ -312,48 +344,5 @@ mod tests {
             validate("server.max_clients", "10"),
             Err(SettingError::UnknownKey("server.max_clients".into()))
         );
-    }
-}
-
-#[cfg(kani)]
-mod verification {
-    use super::*;
-    use crate::kani_util::any_str;
-
-    /// No panic. If the result is true, each label has 1 to 63 bytes, has
-    /// only letters, digits and `-`, and does not start or end with `-`.
-    #[kani::proof]
-    #[kani::unwind(7)]
-    fn hostname_labels() {
-        let bytes: [u8; 5] = kani::any();
-        let Some(s) = any_str(&bytes) else { return };
-        let ok = is_hostname(s);
-        if ok {
-            for label in s.as_bytes().split(|b| *b == b'.') {
-                assert!(!label.is_empty() && label.len() <= 63);
-                assert!(label.first() != Some(&b'-') && label.last() != Some(&b'-'));
-                assert!(
-                    label
-                        .iter()
-                        .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-                );
-            }
-        }
-        kani::cover!(ok && s == "a-b.c");
-        kani::cover!(!ok && s.as_bytes().last() == Some(&b'-'));
-    }
-
-    /// The label length limit is 63 bytes, for one label and for the last
-    /// label. The inputs are fixed: Kani is slow on `split` with an
-    /// arbitrary length of more than 60 bytes.
-    #[kani::proof]
-    #[kani::unwind(67)]
-    fn hostname_label_length_limit() {
-        const L63: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        const L64: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        const HOST63: &str = "x.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        const HOST64: &str = "x.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        assert!(is_hostname(L63) && is_hostname(HOST63));
-        assert!(!is_hostname(L64) && !is_hostname(HOST64));
     }
 }
