@@ -49,7 +49,9 @@ docker compose exec tiny-ovpn-server tovpn server status
   supported.
 - `/run/tovpn` must be a tmpfs with mode 0700. If not, the container stops
   with exit code 100.
-- To build the image from the source, use `build: .` in the compose file.
+- To build the image from the source, remove the comment characters from the
+  `build` section in the compose file. The build needs the build argument
+  `TOVPN_VERSION` (the version string of `tovpn --version`).
 
 ### Image tags
 

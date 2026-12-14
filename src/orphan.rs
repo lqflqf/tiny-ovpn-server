@@ -11,7 +11,9 @@ use anyhow::{Result, bail};
 /// Stop an OpenVPN process that a previous daemon started (orphan).
 ///
 /// The PID comes from the OpenVPN pid file. Only a process named `openvpn` is
-/// stopped: SIGTERM, wait up to 5 s, then SIGKILL.
+/// stopped: SIGTERM, wait up to 3 s, then SIGKILL and wait up to 1 s. The s6
+/// `finish` script runs this through `tovpn cleanup`, and s6 gives that script
+/// 8 s (`timeout-finish`).
 pub fn kill_orphan(pid_file: &Path) -> Result<bool> {
     let Ok(text) = std::fs::read_to_string(pid_file) else {
         return Ok(false);
@@ -28,7 +30,7 @@ pub fn kill_orphan(pid_file: &Path) -> Result<bool> {
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }
-    for _ in 0..50 {
+    for _ in 0..30 {
         if !is_openvpn(pid) {
             return Ok(true);
         }
@@ -39,7 +41,7 @@ pub fn kill_orphan(pid_file: &Path) -> Result<bool> {
     unsafe {
         libc::kill(pid, libc::SIGKILL);
     }
-    for _ in 0..20 {
+    for _ in 0..10 {
         if !is_openvpn(pid) {
             return Ok(true);
         }

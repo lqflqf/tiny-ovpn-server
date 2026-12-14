@@ -21,11 +21,10 @@ enum Command {
     /// Run the daemon (container entry point, started by s6).
     Serve {
         /// File descriptor for the s6 readiness notification.
-        /// Default: 3 if it is an open pipe.
         #[arg(long)]
         notify_fd: Option<i32>,
     },
-    /// Stop an orphaned OpenVPN and delete the key files (s6 finish script).
+    /// Stop an orphaned OpenVPN and delete the key files. The s6 finish script runs this.
     #[command(hide = true)]
     Cleanup,
     /// Show and change the server settings.
@@ -150,9 +149,7 @@ fn parse_name(value: &str) -> Result<String, String> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve { notify_fd } => {
-            serve(notify_fd.or_else(default_notify_fd), logging::init())
-        }
+        Command::Serve { notify_fd } => serve(notify_fd, logging::init()),
         Command::Cleanup => {
             logging::init();
             match daemon::cleanup(&Paths::from_env()) {
@@ -331,19 +328,6 @@ fn serve(notify_fd: Option<i32>, log: logging::Handle) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-/// s6 gives the readiness pipe as file descriptor 3.
-fn default_notify_fd() -> Option<i32> {
-    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
-    // SAFETY: fstat writes into `st` only. A closed descriptor gives -1.
-    let rc = unsafe { libc::fstat(3, st.as_mut_ptr()) };
-    if rc != 0 {
-        return None;
-    }
-    // SAFETY: fstat returned 0, so `st` is initialized.
-    let st = unsafe { st.assume_init() };
-    (st.st_mode & libc::S_IFMT == libc::S_IFIFO).then_some(3)
 }
 
 #[cfg(test)]
