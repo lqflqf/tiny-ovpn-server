@@ -17,10 +17,12 @@ There is no web page.
 - It uses data channel offload (DCO) if the host kernel has the `ovpn` module.
   If not, OpenVPN uses a normal tun interface.
 - It gives clients addresses from `10.13.20.0/24` (253 clients) and sends all
-  client traffic through the VPN (full tunnel). Clients cannot reach other clients.
+  client traffic through the VPN (full tunnel). Clients cannot reach other
+  clients. The setting `vpn.subnet` changes the subnet.
 - It blocks client IPv6 traffic, so that IPv6 does not leak outside the VPN.
-- It runs dnsmasq on `10.13.20.1` as the DNS server for the clients. It sends
-  all client DNS queries on port 53 to dnsmasq.
+- It runs dnsmasq on `10.13.20.1` (the first address of the subnet) as the DNS
+  server for the clients. It sends all client DNS queries on port 53 to
+  dnsmasq.
 - It checks each client certificate against the database when the client
   connects and at each re-authentication. It keeps a certificate revocation
   list (CRL).
@@ -81,6 +83,7 @@ All other configuration is in the `settings` table of the database:
 | `server.tcp_port` | `443` | Host TCP port (compose port map). Exported profiles use it. |
 | `server.data_cipher` | `AES-128-GCM` | Preferred data cipher: `AES-128-GCM`, `AES-256-GCM` or `CHACHA20-POLY1305`. |
 | `dns.upstreams` | `1.1.1.1,1.0.0.1` | IPv4 addresses of the upstream DNS servers. |
+| `vpn.subnet` | `10.13.20.0/24` | Tunnel subnet: a private IPv4 `/24` network. Applies at the next OpenVPN start. |
 | `log.level` | `info` | Daemon log level: `error`, `warn`, `info`, `debug` or `trace`. |
 
 On the first start, the daemon makes the database, the CA, the server
@@ -101,6 +104,7 @@ An environment variable can give the first value of a setting. The name is
 | `TOVPN_SERVER_TCP_PORT` | `server.tcp_port` |
 | `TOVPN_SERVER_DATA_CIPHER` | `server.data_cipher` |
 | `TOVPN_DNS_UPSTREAMS` | `dns.upstreams` |
+| `TOVPN_VPN_SUBNET` | `vpn.subnet` |
 | `TOVPN_LOG_LEVEL` | `log.level` |
 
 - The daemon uses these variables only when it makes the database. After
@@ -135,8 +139,13 @@ tovpn config set server.public_host vpn.example.com
 - `config set` checks the value. If the value is not valid, the command stops
   and shows the permitted values. An unknown key is an error.
 - `dns.upstreams` is a comma-separated list of 1 to 8 IPv4 addresses.
-- No setting needs a server restart. A change to `dns.upstreams` or
-  `log.level` applies at once. VPN sessions stay connected.
+- A change to `dns.upstreams` or `log.level` applies at once. VPN sessions
+  stay connected.
+- A change to `vpn.subnet` applies at the next OpenVPN start. To apply it at
+  once, run `tovpn server restart`: all sessions are disconnected. Use a
+  subnet that is not in the networks of the host or of the clients. The
+  network must be in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or
+  `100.64.0.0/10`.
 - A change to `server.data_cipher` applies to new connections. Connected
   sessions keep their cipher. Exported profiles do not change. See
   [Data cipher](#data-cipher).

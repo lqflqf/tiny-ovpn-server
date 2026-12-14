@@ -7,10 +7,8 @@ use std::net::Ipv4Addr;
 use zeroize::Zeroizing;
 
 use crate::paths::Paths;
-use crate::{
-    DATA_CIPHERS, LISTEN_PORT, MAX_CLIENTS, SERVER_CN, TUN_CIDR, TUN_DEV, TUN_NETMASK, TUN_NETWORK,
-    TUN_SERVER_IP,
-};
+use crate::settings::Subnet;
+use crate::{DATA_CIPHERS, LISTEN_PORT, MAX_CLIENTS, SERVER_CN, TUN_DEV};
 
 /// Name of the nftables table.
 pub const NFT_TABLE: &str = "tovpn";
@@ -21,7 +19,7 @@ pub const CLIENT_IPV6: &str = "fd00:7476:706e::2/64 fd00:7476:706e::1";
 
 /// Render the OpenVPN server configuration.
 // ohmyrust:allow RAW_BOOL_PARAM reason="the bool is the disable-dco state of the daemon, with the same name"
-pub fn server_conf(paths: &Paths, disable_dco: bool) -> String {
+pub fn server_conf(paths: &Paths, disable_dco: bool, subnet: Subnet) -> String {
     let p = |path: std::path::PathBuf| path.to_string_lossy().into_owned();
     let mut s = String::new();
     let mut line = |l: String| {
@@ -34,7 +32,7 @@ pub fn server_conf(paths: &Paths, disable_dco: bool) -> String {
     line(format!("dev {TUN_DEV}"));
     line("dev-type tun".into());
     line("topology subnet".into());
-    line(format!("server {TUN_NETWORK} {TUN_NETMASK}"));
+    line(format!("server {} {}", subnet.network(), Subnet::NETMASK));
     line(format!("max-clients {MAX_CLIENTS}"));
     line("duplicate-cn".into());
     line("keepalive 10 60".into());
@@ -60,7 +58,7 @@ pub fn server_conf(paths: &Paths, disable_dco: bool) -> String {
     line("auth-user-pass-optional".into());
     // One push for IPv4 and IPv6. Two `redirect-gateway` pushes make the client warn.
     line("push \"redirect-gateway def1 ipv6\"".into());
-    line(format!("push \"dhcp-option DNS {TUN_SERVER_IP}\""));
+    line(format!("push \"dhcp-option DNS {}\"", subnet.server_ip()));
     line("push \"block-outside-dns\"".into());
     line(format!("push \"ifconfig-ipv6 {CLIENT_IPV6}\""));
     line("push \"block-ipv6\"".into());
@@ -75,7 +73,7 @@ pub fn server_conf(paths: &Paths, disable_dco: bool) -> String {
 /// Render the nftables ruleset. The first two lines make the load atomic:
 /// they create the table if it is missing, then delete it, in the same
 /// transaction as the new table.
-pub fn nft_ruleset() -> String {
+pub fn nft_ruleset(subnet: Subnet) -> String {
     let t = NFT_TABLE;
     let d = TUN_DEV;
     let mss = TCP_MSS;
@@ -91,7 +89,7 @@ table inet {t} {{
   }}
   chain postrouting {{
     type nat hook postrouting priority srcnat; policy accept;
-    ip saddr {TUN_CIDR} oifname != "{d}" masquerade
+    ip saddr {subnet} oifname != "{d}" masquerade
   }}
   chain input {{
     type filter hook input priority filter; policy accept;
@@ -229,6 +227,11 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    fn default_subnet() -> Subnet {
+        let def = crate::settings::find(crate::settings::VPN_SUBNET).unwrap();
+        Subnet::parse(def.default).unwrap()
+    }
+
     fn render(protocols: &[Protocol]) -> Zeroizing<String> {
         client_conf(&ClientConf {
             profile_id: 7,
@@ -337,7 +340,7 @@ mod tests {
     #[test]
     fn server_conf_has_fixed_security_options() {
         let paths = Paths::with_roots("/data", Path::new("/run"));
-        let conf = server_conf(&paths, false);
+        let conf = server_conf(&paths, false, default_subnet());
         for expected in [
             "local 0.0.0.0 443 udp\n",
             "local 0.0.0.0 443 tcp\n",
@@ -360,12 +363,24 @@ mod tests {
         assert!(!conf.contains("server-ipv6"));
         assert_eq!(conf.matches("redirect-gateway").count(), 1);
         assert!(!conf.contains("disable-dco"));
-        assert!(server_conf(&paths, true).contains("\ndisable-dco\n"));
+        assert!(server_conf(&paths, true, default_subnet()).contains("\ndisable-dco\n"));
+
+        let subnet = Subnet::parse("192.168.77.0/24").unwrap();
+        let conf = server_conf(&paths, false, subnet);
+        assert!(
+            conf.contains("server 192.168.77.0 255.255.255.0\n"),
+            "{conf}"
+        );
+        assert!(
+            conf.contains("push \"dhcp-option DNS 192.168.77.1\"\n"),
+            "{conf}"
+        );
+        assert!(nft_ruleset(subnet).contains("ip saddr 192.168.77.0/24 oifname"));
     }
 
     #[test]
     fn nft_ruleset_is_scoped_to_own_table() {
-        let rules = nft_ruleset();
+        let rules = nft_ruleset(default_subnet());
         assert!(rules.starts_with("table inet tovpn\ndelete table inet tovpn\n"));
         assert!(!rules.contains("flush ruleset"));
         assert!(rules.contains("ip saddr 10.13.20.0/24 oifname != \"ovpn0\" masquerade"));
@@ -392,7 +407,7 @@ mod tests {
             .stdin
             .take()
             .unwrap()
-            .write_all(nft_ruleset().as_bytes())
+            .write_all(nft_ruleset(default_subnet()).as_bytes())
             .unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(

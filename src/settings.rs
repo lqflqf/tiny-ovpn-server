@@ -40,6 +40,7 @@ pub const TCP_PORT: &str = "server.tcp_port";
 pub const DATA_CIPHER: &str = "server.data_cipher";
 pub const DNS_UPSTREAMS: &str = "dns.upstreams";
 pub const LOG_LEVEL: &str = "log.level";
+pub const VPN_SUBNET: &str = "vpn.subnet";
 
 /// All settings.
 pub const SETTINGS: &[SettingDef] = &[
@@ -72,6 +73,12 @@ pub const SETTINGS: &[SettingDef] = &[
         default: "1.1.1.1,1.0.0.1",
         value_type: ValueType::List,
         description: "IPv4 addresses of the upstream DNS servers that dnsmasq uses.",
+    },
+    SettingDef {
+        key: VPN_SUBNET,
+        default: "10.13.20.0/24",
+        value_type: ValueType::String,
+        description: "Tunnel subnet: a private IPv4 /24 network. Applies at the next OpenVPN start.",
     },
     SettingDef {
         key: LOG_LEVEL,
@@ -148,6 +155,12 @@ pub fn validate(key: &str, value: &str) -> Result<String, SettingError> {
         DATA_CIPHER => parse_cipher(value)
             .map(str::to_string)
             .ok_or_else(|| invalid("use AES-128-GCM, AES-256-GCM or CHACHA20-POLY1305")),
+        VPN_SUBNET => Subnet::parse(value).map(|s| s.to_string()).ok_or_else(|| {
+            invalid(
+                "use a private IPv4 /24 network, for example 10.13.20.0/24, \
+                     in 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10",
+            )
+        }),
         LOG_LEVEL => {
             let v = value.to_ascii_lowercase();
             if LOG_LEVELS.contains(&v.as_str()) {
@@ -157,6 +170,43 @@ pub fn validate(key: &str, value: &str) -> Result<String, SettingError> {
             }
         }
         _ => Err(SettingError::UnknownKey(key.to_string())),
+    }
+}
+
+/// The tunnel subnet (`vpn.subnet`): a private IPv4 /24 network. The server
+/// has the first address. The clients get addresses from the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Subnet(Ipv4Addr);
+
+impl Subnet {
+    /// Netmask of a /24 network.
+    pub const NETMASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
+
+    /// Parse `a.b.c.0/24`. The network must be in 10.0.0.0/8,
+    /// 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10.
+    pub fn parse(value: &str) -> Option<Self> {
+        let (addr, prefix) = value.trim().split_once('/')?;
+        let addr: Ipv4Addr = addr.parse().ok()?;
+        let [a, b, _, host] = addr.octets();
+        let shared = a == 100 && (b & 0xc0) == 64;
+        (prefix == "24" && host == 0 && (addr.is_private() || shared)).then_some(Self(addr))
+    }
+
+    /// The network address.
+    pub fn network(self) -> Ipv4Addr {
+        self.0
+    }
+
+    /// The address of the server in the tunnel. dnsmasq listens on it.
+    pub fn server_ip(self) -> Ipv4Addr {
+        let [a, b, c, _] = self.0.octets();
+        Ipv4Addr::new(a, b, c, 1)
+    }
+}
+
+impl std::fmt::Display for Subnet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/24", self.0)
     }
 }
 
@@ -397,6 +447,36 @@ mod tests {
     #[test]
     fn server_accepts_the_same_ciphers() {
         assert_eq!(crate::DATA_CIPHERS, CIPHERS.join(":"));
+    }
+
+    #[test]
+    fn vpn_subnet() {
+        for ok in [
+            "10.13.20.0/24",
+            " 192.168.77.0/24 ",
+            "172.31.255.0/24",
+            "100.64.0.0/24",
+            "100.127.1.0/24",
+        ] {
+            assert_eq!(validate(VPN_SUBNET, ok).unwrap(), ok.trim(), "{ok}");
+        }
+        for bad in [
+            "10.13.20.1/24",
+            "10.13.20.0/16",
+            "10.13.20.0",
+            "8.8.8.0/24",
+            "172.32.0.0/24",
+            "100.128.0.0/24",
+            "10.13.20.0/24/24",
+            "fd00::/64",
+            "",
+        ] {
+            assert!(validate(VPN_SUBNET, bad).is_err(), "{bad}");
+        }
+        let s = Subnet::parse("192.168.77.0/24").unwrap();
+        assert_eq!(s.network(), Ipv4Addr::new(192, 168, 77, 0));
+        assert_eq!(s.server_ip(), Ipv4Addr::new(192, 168, 77, 1));
+        assert_eq!(s.to_string(), "192.168.77.0/24");
     }
 
     #[test]

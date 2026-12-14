@@ -21,14 +21,6 @@ pub mod settings;
 
 /// Name of the tunnel interface.
 pub const TUN_DEV: &str = "ovpn0";
-/// Tunnel subnet (fixed).
-pub const TUN_NETWORK: &str = "10.13.20.0";
-/// Netmask of the tunnel subnet.
-pub const TUN_NETMASK: &str = "255.255.255.0";
-/// Tunnel subnet in CIDR notation.
-pub const TUN_CIDR: &str = "10.13.20.0/24";
-/// Server IP address in the tunnel. dnsmasq listens on this address.
-pub const TUN_SERVER_IP: &str = "10.13.20.1";
 /// Port that OpenVPN listens on inside the container (UDP and TCP).
 pub const LISTEN_PORT: u16 = 443;
 /// Number of client addresses in the pool.

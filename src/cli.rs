@@ -124,6 +124,11 @@ pub fn change_notes(key: &str, value: &str) -> Vec<String> {
         settings::PUBLIC_HOST => {
             vec!["Note: export the profiles again. Exported profiles do not change.".to_string()]
         }
+        settings::VPN_SUBNET => vec![
+            "Note: the value applies at the next OpenVPN start. To apply it now, run: \
+             tovpn server restart (all sessions are disconnected)."
+                .to_string(),
+        ],
         settings::DATA_CIPHER => vec![
             "Note: the value applies to new connections. Connected sessions keep their cipher. \
              Exported profiles do not change."

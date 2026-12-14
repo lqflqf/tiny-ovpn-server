@@ -30,6 +30,7 @@ use crate::mgmt::{self, ClientEventKind, Message};
 use crate::openvpn::{self, DcoState};
 use crate::orphan;
 use crate::paths::Paths;
+use crate::settings::Subnet;
 use crate::{dnsmasq, fsutil, logging, pki, render, settings};
 
 /// Daemon options.
@@ -233,7 +234,7 @@ fn remove_key_files(paths: &Paths) {
     }
 }
 
-async fn apply_nft(nft: &str) -> Result<()> {
+async fn apply_nft(nft: &str, subnet: Subnet) -> Result<()> {
     let mut child = Command::new(nft)
         .args(["-f", "-"])
         .stdin(Stdio::piped())
@@ -242,7 +243,9 @@ async fn apply_nft(nft: &str) -> Result<()> {
         .spawn()
         .with_context(|| format!("cannot run {nft}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(render::nft_ruleset().as_bytes()).await?;
+        stdin
+            .write_all(render::nft_ruleset(subnet).as_bytes())
+            .await?;
     }
     let out = child.wait_with_output().await?;
     if !out.status.success() {
@@ -472,10 +475,15 @@ impl Daemon {
         let pid_file = self.paths.pid_file();
         tokio::task::spawn_blocking(move || orphan::kill_orphan(&pid_file)).await??;
 
-        let row = self
+        let (row, subnet) = self
             .db
-            .call(|c| db::pki_get(c)?.context("the PKI is not initialized"))
+            .call(|c| {
+                let row = db::pki_get(c)?.context("the PKI is not initialized")?;
+                Ok((row, db::get_setting(c, settings::VPN_SUBNET)?))
+            })
             .await?;
+        let subnet = Subnet::parse(&subnet)
+            .with_context(|| format!("invalid value of {}: {subnet}", settings::VPN_SUBNET))?;
         let p = &self.paths;
         fsutil::atomic_write(&p.ca_cert(), row.ca_cert.as_bytes(), 0o600)?;
         fsutil::atomic_write(&p.server_cert(), row.server_cert.as_bytes(), 0o600)?;
@@ -485,11 +493,11 @@ impl Daemon {
             row.tls_crypt_v2_server_key.as_bytes(),
             0o600,
         )?;
-        let conf = render::server_conf(p, self.disable_dco);
+        let conf = render::server_conf(p, self.disable_dco, subnet);
         fsutil::atomic_write(&p.server_conf(), conf.as_bytes(), 0o600)?;
 
         openvpn::delete_iface(crate::TUN_DEV).await?;
-        apply_nft(&self.tools.nft)
+        apply_nft(&self.tools.nft, subnet)
             .await
             .map_err(|e| fatal(format!("cannot load the nftables rules: {e:#}")))?;
 
@@ -508,6 +516,7 @@ impl Daemon {
         info!(
             run_id = self.run_id,
             dco_allowed = !self.disable_dco,
+            %subnet,
             "starting OpenVPN"
         );
         let child = openvpn::spawn(&self.tools.openvpn, &self.paths.server_conf())?;
