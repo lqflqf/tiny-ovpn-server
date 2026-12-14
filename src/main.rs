@@ -75,8 +75,9 @@ enum ProfileCommand {
     /// Add a profile. The command shows the ID of the new profile.
     Add {
         /// Name of the profile: 1 to 64 characters a-z, 0-9, '.', '_' or '-'.
+        /// [default: profile-<ID>]
         #[arg(value_parser = parse_name)]
-        name: String,
+        name: Option<String>,
         /// Lifetime of the certificate, 1 to 3650 days [default: 3650d].
         #[arg(long, value_name = "DAYS", value_parser = cli::parse_days)]
         expires: Option<i64>,
@@ -249,7 +250,7 @@ async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
             name,
             expires,
             note,
-        } => cli::profile_add(&paths, &name, expires, note.as_deref()).await?,
+        } => cli::profile_add(&paths, name.as_deref(), expires, note.as_deref()).await?,
         ProfileCommand::List => cli::profile_list(&cli::open_db(&paths)?, now())?,
         ProfileCommand::Show { id } => cli::profile_show(&cli::open_db(&paths)?, id, now())?,
         ProfileCommand::Export { id, output, proto } => {
@@ -376,7 +377,7 @@ mod tests {
         else {
             panic!("not profile add");
         };
-        assert_eq!(name, "alice");
+        assert_eq!(name.as_deref(), Some("alice"));
         assert_eq!(expires, Some(30));
         assert_eq!(note.as_deref(), Some("Alice"));
 
@@ -388,12 +389,24 @@ mod tests {
         };
         assert_eq!((expires, note), (None, None));
 
+        let Command::Profile {
+            command: ProfileCommand::Add { name, note, .. },
+        } = parse(&["profile", "add", "--note", "Carol"])
+            .unwrap()
+            .command
+        else {
+            panic!("not profile add");
+        };
+        assert_eq!((name, note.as_deref()), (None, Some("Carol")));
+        assert!(parse(&["profile", "add"]).is_ok());
+
         for bad in [
             &["profile", "add", "Alice"][..],
+            &["profile", "add", "profile-3"],
             &["profile", "add", "a", "--cipher", "AES-128-GCM"],
             &["profile", "add", "a", "--expires", "0d"],
             &["profile", "add", "a", "--expires", "3651d"],
-            &["profile", "add"],
+            &["profile", "add", "a", "b"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }

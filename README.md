@@ -171,7 +171,7 @@ its own tls-crypt-v2 key. One profile can connect from many devices at the
 same time.
 
 ```sh
-tovpn profile add <name> [--expires 3650d] [--note TEXT]
+tovpn profile add [name] [--expires 3650d] [--note TEXT]
 tovpn profile list
 tovpn profile show <id>
 tovpn profile export <id> [-o [FILE]] [--proto udp,tcp]
@@ -185,6 +185,12 @@ tovpn profile delete <id>
   ID. An ID is never used again, also after `delete`.
 - The name is a label. It must have 1 to 64 characters `a-z`, `0-9`, `.`,
   `_` or `-`, and start with `a-z` or `0-9`. Two profiles cannot have the same name.
+  `export -o` uses the name for the file name.
+- The name is optional. Without a name, the profile gets the name
+  `profile-<ID>`, for example `profile-3`. Thus, names of the form
+  `profile-<number>` are not permitted for `add`.
+- The note is optional free text, for example the user. It must have at most
+  200 characters and no control characters.
 - `add`, `renew`, `deactivate`, `activate` and `delete` need the daemon,
   because the daemon makes the keys, writes the CRL and disconnects the
   sessions. `list`, `show` and `export` read the database. They also work
@@ -202,10 +208,15 @@ $ tovpn profile add bob --expires 365d
 Profile 2 (bob) added. It expires on 2027-12-07.
 Export it with: tovpn profile export 2 -o bob.ovpn
 
+$ tovpn profile add --note "Carol, tablet"
+Profile 3 (profile-3) added. It expires on 2036-12-05.
+Export it with: tovpn profile export 3 -o profile-3.ovpn
+
 $ tovpn profile list
-ID  NAME   STATUS  EXPIRES     SESSIONS  NOTE
-1   alice  active  2036-12-05  2         Alice, laptop and phone
-2   bob    active  2027-12-07  0         -
+ID  NAME       STATUS  EXPIRES     SESSIONS  NOTE
+1   alice      active  2036-12-05  2         Alice, laptop and phone
+2   bob        active  2027-12-07  0         -
+3   profile-3  active  2036-12-05  0         Carol, tablet
 ```
 
 ### Lifetime

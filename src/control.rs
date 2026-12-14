@@ -25,7 +25,8 @@ pub enum Request {
     ServerRestart,
     SettingChanged(String),
     ProfileAdd {
-        name: String,
+        #[serde(default)]
+        name: Option<String>,
         #[serde(default)]
         expires_days: Option<i64>,
         #[serde(default)]
@@ -179,7 +180,16 @@ mod tests {
         assert_eq!(
             r,
             Request::ProfileAdd {
-                name: "alice".into(),
+                name: Some("alice".into()),
+                expires_days: None,
+                note: None
+            }
+        );
+        let r: Request = serde_json::from_str(r#"{"profile_add": {}}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::ProfileAdd {
+                name: None,
                 expires_days: None,
                 note: None
             }

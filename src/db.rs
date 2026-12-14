@@ -466,6 +466,14 @@ pub fn profile_set_status(conn: &Connection, id: i64, status: &str, now: i64) ->
     Ok(())
 }
 
+pub fn profile_set_name(conn: &Connection, id: i64, name: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE profiles SET name = ?2 WHERE id = ?1",
+        params![id, name],
+    )?;
+    Ok(())
+}
+
 pub fn profile_set_expiry(conn: &Connection, id: i64, expires_at: i64) -> Result<()> {
     conn.execute(
         "UPDATE profiles SET expires_at = ?2 WHERE id = ?1",

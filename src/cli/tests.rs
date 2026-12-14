@@ -378,7 +378,9 @@ async fn profile_commands_need_the_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let paths = test_paths(dir.path());
     for err in [
-        profile_add(&paths, "alice", None, None).await.unwrap_err(),
+        profile_add(&paths, Some("alice"), None, None)
+            .await
+            .unwrap_err(),
         profile_change(&paths, ProfileChange::Deactivate, 1)
             .await
             .unwrap_err(),

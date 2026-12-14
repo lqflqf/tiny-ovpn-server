@@ -365,14 +365,14 @@ fn expiry(p: &Profile, now: i64) -> String {
 /// Add a profile through the daemon. Return the output text.
 pub async fn profile_add(
     paths: &Paths,
-    name: &str,
+    name: Option<&str>,
     expires_days: Option<i64>,
     note: Option<&str>,
 ) -> Result<String> {
     let data = daemon_request(
         paths,
         &Request::ProfileAdd {
-            name: name.to_string(),
+            name: name.map(str::to_string),
             expires_days,
             note: note.map(str::to_string),
         },
