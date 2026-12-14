@@ -219,7 +219,7 @@ fn days_from_str_range() {
     use crate::test_util::{all_bytes, each_str};
     let check = |s: &str| {
         if let Ok(days) = days_from_str(s) {
-            assert!(profiles::days_in_range(days), "{s:?}");
+            assert!((1..=profiles::MAX_DAYS).contains(&days), "{s:?}");
         }
     };
     each_str(&all_bytes(), 3, check);

@@ -324,22 +324,27 @@ mod tests {
     }
 
     /// For all inputs up to 3 bytes, and for longer inputs from hex digits,
-    /// separators and other characters: the result is lowercase hex, has no
-    /// leading zero (`normalize_hex`), and does not change when the function
-    /// is applied again.
+    /// separators and other characters: the result agrees with the normal
+    /// form written with chars, and does not change when the function is
+    /// applied again.
     #[test]
     fn hex_normal_form_all_short_inputs() {
-        let is_lower_hex = |s: &str| s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         let check = |s: &str| {
-            let hex = normalize_hex(s);
-            assert!(
-                is_lower_hex(&hex) && (hex == "0" || !hex.starts_with('0')),
-                "{s:?}"
-            );
-            assert_eq!(normalize_hex(&hex), hex, "{s:?}");
+            let fp_spec: String = s
+                .chars()
+                .filter(char::is_ascii_hexdigit)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            let hex_spec = match fp_spec.trim_start_matches('0') {
+                "" => "0",
+                rest => rest,
+            };
             let fp = normalize_fingerprint(s);
-            assert!(is_lower_hex(&fp) && fp.len() <= s.len(), "{s:?}");
+            assert_eq!(fp, fp_spec, "{s:?}");
             assert_eq!(normalize_fingerprint(&fp), fp, "{s:?}");
+            let hex = normalize_hex(s);
+            assert_eq!(hex, hex_spec, "{s:?}");
+            assert_eq!(normalize_hex(&hex), hex, "{s:?}");
         };
         each_str(&all_bytes(), 3, check);
         each_str(b"0aF:g \xc3\xa9", 6, check);

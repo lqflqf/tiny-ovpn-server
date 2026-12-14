@@ -364,7 +364,7 @@ for longer strings from a small set of characters that the function examines.
 | `cli::days_from_str` | No panic. A result is in `1..=3650`. Each value in the range is accepted. |
 | `profiles::ca_expiry` | No overflow and the correct result for each combination of extreme times. |
 | `settings::is_hostname` | The result agrees with the hostname rules. The limits are 63 bytes for a label and 253 bytes for the name. |
-| `pki::normalize_hex`, `pki::normalize_fingerprint` | No panic. The result is lowercase hex, and `f(f(x)) == f(x)`. |
+| `pki::normalize_hex`, `pki::normalize_fingerprint` | No panic. The result agrees with the normal form: lowercase hex digits only, and no leading zeros for `normalize_hex`. `f(f(x)) == f(x)`. |
 
 ### Branches and CI
 
