@@ -76,8 +76,9 @@ pub(super) async fn run(ctx: Ctx, req: Request) -> Result<Outcome> {
             info!(id = p.id, profile = %p.name, "profile added");
             reply(Response::ok(&p))
         }
-        Request::ProfileRenew { id } => {
-            let (p, old) = profiles::renew(&ctx.db, &ctx.paths, &ctx.openvpn, id).await?;
+        Request::ProfileRenew { id, expires_days } => {
+            let (p, old) =
+                profiles::renew(&ctx.db, &ctx.paths, &ctx.openvpn, id, expires_days).await?;
             info!(id, profile = %p.name, "profile renewed");
             let paths = ctx.paths;
             ctx.db

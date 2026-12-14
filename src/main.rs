@@ -107,6 +107,9 @@ enum ProfileCommand {
     Renew {
         #[arg(value_parser = clap::value_parser!(i64).range(1..))]
         id: i64,
+        /// Lifetime of the new certificate, 1 to 3650 days [default: 3650d].
+        #[arg(long, value_name = "DAYS", value_parser = cli::parse_days)]
+        expires: Option<i64>,
     },
     /// Stop a profile. Its sessions are disconnected and cannot connect again.
     Deactivate {
@@ -273,8 +276,11 @@ async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
                 }
             }
         }
-        ProfileCommand::Renew { id } => {
-            cli::profile_change(&paths, ProfileChange::Renew, id).await?
+        ProfileCommand::Renew { id, expires } => {
+            let change = ProfileChange::Renew {
+                expires_days: expires,
+            };
+            cli::profile_change(&paths, change, id).await?
         }
         ProfileCommand::Deactivate { id } => {
             cli::profile_change(&paths, ProfileChange::Deactivate, id).await?
@@ -413,6 +419,27 @@ mod tests {
         }
         assert!(parse(&["profile", "revoke", "7"]).is_err());
         assert!(parse(&["profile", "list", "--json"]).is_err());
+    }
+
+    #[test]
+    fn renew_expires_argument() {
+        let expires = |args: &[&str]| match parse(args).unwrap().command {
+            Command::Profile {
+                command: ProfileCommand::Renew { expires, .. },
+            } => expires,
+            _ => panic!("not profile renew"),
+        };
+        assert_eq!(expires(&["profile", "renew", "7"]), None);
+        assert_eq!(
+            expires(&["profile", "renew", "7", "--expires", "30d"]),
+            Some(30)
+        );
+        for bad in ["0d", "3651", "x"] {
+            assert!(
+                parse(&["profile", "renew", "7", "--expires", bad]).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

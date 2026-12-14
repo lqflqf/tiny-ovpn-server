@@ -495,7 +495,10 @@ pub fn profile_export(
 /// A profile change through the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileChange {
-    Renew,
+    /// Renew with a lifetime in days (default 3650).
+    Renew {
+        expires_days: Option<i64>,
+    },
     Deactivate,
     Activate,
     Delete,
@@ -504,7 +507,7 @@ pub enum ProfileChange {
 /// Run `renew`, `deactivate`, `activate` or `delete`. Return the output text.
 pub async fn profile_change(paths: &Paths, change: ProfileChange, id: i64) -> Result<String> {
     let req = match change {
-        ProfileChange::Renew => Request::ProfileRenew { id },
+        ProfileChange::Renew { expires_days } => Request::ProfileRenew { id, expires_days },
         ProfileChange::Deactivate => Request::ProfileDeactivate { id },
         ProfileChange::Activate => Request::ProfileActivate { id },
         ProfileChange::Delete => Request::ProfileDelete { id },
@@ -522,7 +525,7 @@ fn format_change(change: ProfileChange, data: Value) -> Result<String> {
         plural(r.disconnected, "session")
     );
     let mut text = match change {
-        ProfileChange::Renew => format!(
+        ProfileChange::Renew { .. } => format!(
             "{who} renewed. It expires on {}. {disconnected}\n\
              Export the profile again and import it on all devices: the old file cannot connect now.\n",
             crate::format_date(p.expires_at)

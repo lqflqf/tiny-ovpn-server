@@ -81,7 +81,7 @@ fn auth_denies_bad_cases() {
     profiles::deactivate(&conn, 1).unwrap();
     assert_eq!(deny(&env(&cli.serial, "1"), now), "profile is inactive");
     profiles::activate(&conn, 1).unwrap();
-    let (_, old) = profiles::renew_with_key(&conn, &test_keys(), 1, "T2").unwrap();
+    let (_, old) = profiles::renew_with_key(&conn, &test_keys(), 1, 30, "T2").unwrap();
     assert_eq!(old, vec![cli.serial.clone()]);
     assert_eq!(
         deny(&env(&cli.serial, "1"), now),

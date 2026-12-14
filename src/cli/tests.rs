@@ -322,7 +322,7 @@ fn change_output() {
         "created_at": 0, "expires_at": 2_082_758_400, "deactivated_at": null, "note": null,
     });
     let data = json!({"profile": p, "disconnected": 2});
-    let text = format_change(ProfileChange::Renew, data.clone()).unwrap();
+    let text = format_change(ProfileChange::Renew { expires_days: None }, data.clone()).unwrap();
     assert!(
         text.starts_with(
             "Profile 7 (alice) renewed. It expires on 2036-01-01. \

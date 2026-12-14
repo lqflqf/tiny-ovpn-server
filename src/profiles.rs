@@ -264,13 +264,17 @@ fn active_profile(conn: &Connection, id: i64) -> Result<Profile> {
 }
 
 /// Make a new certificate and tls-crypt-v2 key for an active profile. The old
-/// certificates become `superseded`. Return the profile and the old serials.
+/// certificates become `superseded`. `days` is the lifetime of the new
+/// certificate (default 3650). Return the profile and the old serials.
 pub async fn renew(
     db: &DbWorker,
     paths: &Paths,
     openvpn: &str,
     id: i64,
+    days: Option<i64>,
 ) -> Result<(Profile, Vec<String>)> {
+    let days = days.unwrap_or(pki::CLIENT_CERT_DAYS);
+    validate_days(days)?;
     let keys = db
         .call(move |conn| {
             active_profile(conn, id)?;
@@ -278,29 +282,27 @@ pub async fn renew(
         })
         .await?;
     let now = crate::now();
-    check_ca_expiry(keys.ca_not_after, now + pki::CLIENT_CERT_DAYS * 86_400, now)?;
+    check_ca_expiry(keys.ca_not_after, now + days * 86_400, now)?;
     let tc2 = pki::genkey_tls_crypt_v2_client(openvpn, &paths.run_dir, &keys.tc2_server).await?;
-    db.call(move |conn| renew_with_key(conn, &keys, id, &tc2))
+    db.call(move |conn| renew_with_key(conn, &keys, id, days, &tc2))
         .await
 }
 
-/// Store a new certificate for an active profile. The caller made the
-/// tls-crypt-v2 client key.
+/// Store a new certificate with a lifetime of `days` for an active profile.
+/// The caller made the tls-crypt-v2 client key.
 pub fn renew_with_key(
     conn: &Connection,
     keys: &CaKeys,
     id: i64,
+    days: i64,
     tc2: &str,
 ) -> Result<(Profile, Vec<String>)> {
+    validate_days(days)?;
     let now = crate::now();
+    check_ca_expiry(keys.ca_not_after, now + days * 86_400, now)?;
     let tx = conn.unchecked_transaction()?;
     let profile = active_profile(&tx, id)?;
-    let issued = pki::issue_client(
-        &keys.ca_cert,
-        &keys.ca_key,
-        &profile.id.to_string(),
-        pki::CLIENT_CERT_DAYS,
-    )?;
+    let issued = pki::issue_client(&keys.ca_cert, &keys.ca_key, &profile.id.to_string(), days)?;
     check_ca_expiry(keys.ca_not_after, issued.not_after, now)?;
     let old: Vec<String> = db::certs_active(&tx, id)?
         .into_iter()
@@ -631,7 +633,8 @@ pub(crate) mod tests {
         };
         let p = add_with_key(&conn, &keys, &req, "T1").unwrap();
         let old = db::certs_active(&conn, p.id).unwrap().remove(0).serial;
-        let (renewed, retired) = renew_with_key(&conn, &keys, p.id, "T2").unwrap();
+        let (renewed, retired) =
+            renew_with_key(&conn, &keys, p.id, pki::CLIENT_CERT_DAYS, "T2").unwrap();
         assert_eq!(retired, vec![old.clone()]);
         assert!(renewed.expires_at > p.expires_at);
         let active = db::cert_active_keys(&conn, p.id).unwrap().unwrap();
@@ -643,10 +646,28 @@ pub(crate) mod tests {
         assert!(!crl[0].on_hold);
 
         deactivate(&conn, p.id).unwrap();
-        let err = renew_with_key(&conn, &keys, p.id, "T3")
+        let err = renew_with_key(&conn, &keys, p.id, 30, "T3")
             .unwrap_err()
             .to_string();
         assert!(err.contains("is inactive"), "{err}");
+    }
+
+    /// Near the expiry of the CA, the default lifetime is too long, but a
+    /// shorter one is permitted.
+    #[test]
+    fn renew_with_a_shorter_lifetime() {
+        let conn = db::open_in_memory().unwrap();
+        let mut keys = test_keys();
+        let p = add_with_key(&conn, &keys, &add_req("alice"), "T1").unwrap();
+        let now = crate::now();
+        keys.ca_not_after = now + 100 * 86_400 + 3600;
+        let err = renew_with_key(&conn, &keys, p.id, pki::CLIENT_CERT_DAYS, "T2")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--expires 100d or less"), "{err}");
+        let (renewed, _) = renew_with_key(&conn, &keys, p.id, 100, "T2").unwrap();
+        assert!((renewed.expires_at - now - 100 * 86_400).abs() < 60);
+        assert!(renew_with_key(&conn, &keys, p.id, 0, "T3").is_err());
     }
 
     #[test]

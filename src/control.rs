@@ -40,6 +40,8 @@ pub enum Request {
     },
     ProfileRenew {
         id: i64,
+        #[serde(default)]
+        expires_days: Option<i64>,
     },
     ProfileDeactivate {
         id: i64,
@@ -245,6 +247,14 @@ mod tests {
         );
         let r: Request = serde_json::from_str(r#"{"profile_deactivate": {"id": 7}}"#).unwrap();
         assert_eq!(r, Request::ProfileDeactivate { id: 7 });
+        let r: Request = serde_json::from_str(r#"{"profile_renew": {"id": 7}}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::ProfileRenew {
+                id: 7,
+                expires_days: None
+            }
+        );
     }
 
     #[tokio::test]

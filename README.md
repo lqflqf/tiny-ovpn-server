@@ -180,7 +180,7 @@ tovpn profile add [name] [--expires 3650d] [--note TEXT]
 tovpn profile list
 tovpn profile show <id>
 tovpn profile export <id> [-o [FILE]] [--proto udp,tcp]
-tovpn profile renew <id>
+tovpn profile renew <id> [--expires 3650d]
 tovpn profile deactivate <id>
 tovpn profile activate <id>
 tovpn profile delete <id>
@@ -227,10 +227,11 @@ ID  NAME       STATUS  EXPIRES     SESSIONS  NOTE
 ### Lifetime
 
 - `--expires` sets the lifetime of the certificate: 1 to 3650 days, for
-  example `365d` or `365`. The default is 3650 days (10 years).
+  example `365d` or `365`. The default is 3650 days (10 years). `add` and
+  `renew` accept it.
 - The CA is valid for 20 years from the first start. A client certificate
   cannot expire after the CA. If it would, `add` and `renew` stop and show the
-  last permitted date.
+  last permitted date. Then use a shorter `--expires`.
 - A profile has no data cipher. The server selects it with
   `server.data_cipher` (see [Data cipher](#data-cipher)).
 
