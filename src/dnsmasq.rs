@@ -33,17 +33,40 @@ pub async fn reload(service: &Path) -> Result<()> {
 
 /// dnsmasq state from `s6-svstat`: `up`, `down` or `unknown`.
 pub async fn state(service: &Path) -> &'static str {
-    let Ok(out) = Command::new("s6-svstat")
+    match Command::new("s6-svstat")
         .args(["-o", "up"])
         .arg(service)
         .output()
         .await
-    else {
+    {
+        Ok(out) => parse_state(out.status.success(), &out.stdout),
+        Err(_) => "unknown",
+    }
+}
+
+/// The state from the result of `s6-svstat -o up`. If the command failed,
+/// the state is not known.
+// ohmyrust:allow RAW_BOOL_PARAM reason="the bool is the success of the command, with the same name"
+fn parse_state(success: bool, stdout: &[u8]) -> &'static str {
+    if !success {
         return "unknown";
-    };
-    match String::from_utf8_lossy(&out.stdout).trim() {
+    }
+    match String::from_utf8_lossy(stdout).trim() {
         "true" => "up",
         "false" => "down",
         _ => "unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_from_s6_svstat() {
+        assert_eq!(parse_state(true, b"true\n"), "up");
+        assert_eq!(parse_state(true, b"false\n"), "down");
+        assert_eq!(parse_state(true, b""), "unknown");
+        assert_eq!(parse_state(false, b"false\n"), "unknown");
     }
 }

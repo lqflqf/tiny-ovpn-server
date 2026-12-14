@@ -7,6 +7,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,8 @@ use crate::openvpn::DcoState;
 
 /// Maximum size of a request line.
 const MAX_REQUEST: u64 = 64 * 1024;
+/// Maximum time to receive the request line. The CLI sends it at once.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A request from the CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,13 +142,17 @@ pub fn listen(path: &Path) -> Result<UnixListener> {
 
 /// Accept connections and send each request to `tx`.
 pub fn serve(listener: UnixListener, tx: mpsc::Sender<Incoming>) {
+    serve_with(listener, tx, READ_TIMEOUT);
+}
+
+fn serve_with(listener: UnixListener, tx: mpsc::Sender<Incoming>, read_timeout: Duration) {
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
                     let tx = tx.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = handle(stream, tx).await {
+                        if let Err(e) = handle(stream, tx, read_timeout).await {
                             tracing::debug!("control connection error: {e:#}");
                         }
                     });
@@ -159,12 +166,17 @@ pub fn serve(listener: UnixListener, tx: mpsc::Sender<Incoming>) {
     });
 }
 
-async fn handle(stream: UnixStream, tx: mpsc::Sender<Incoming>) -> Result<()> {
+async fn handle(
+    stream: UnixStream,
+    tx: mpsc::Sender<Incoming>,
+    read_timeout: Duration,
+) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
-    BufReader::new(read.take(MAX_REQUEST))
-        .read_line(&mut line)
-        .await?;
+    let mut reader = BufReader::new(read.take(MAX_REQUEST));
+    tokio::time::timeout(read_timeout, reader.read_line(&mut line))
+        .await
+        .context("the client did not send a request in time")??;
     let response = match serde_json::from_str::<Request>(line.trim()) {
         Ok(request) => {
             let (reply, rx) = oneshot::channel();
@@ -250,5 +262,21 @@ mod tests {
         let resp = request(&path, &Request::Status).await.unwrap();
         assert!(resp.ok);
         assert_eq!(resp.data.unwrap(), "Status");
+    }
+
+    /// The daemon closes a connection that sends no request.
+    #[tokio::test]
+    async fn idle_connection_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ctl.sock");
+        let (tx, _rx) = mpsc::channel(4);
+        serve_with(listen(&path).unwrap(), tx, Duration::from_millis(100));
+        let mut stream = UnixStream::connect(&path).await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut got))
+            .await
+            .expect("the daemon did not close the connection")
+            .unwrap();
+        assert!(got.is_empty());
     }
 }
