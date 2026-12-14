@@ -129,6 +129,27 @@ fn seeds_apply_only_to_a_new_db() {
     );
 }
 
+/// A DB from an earlier version has no row for a new setting. A change
+/// inserts the row.
+#[test]
+fn set_setting_inserts_a_missing_row() {
+    let conn = open_in_memory().unwrap();
+    conn.execute(
+        "DELETE FROM settings WHERE key = ?1",
+        [settings::VPN_SUBNET],
+    )
+    .unwrap();
+    set_setting(&conn, settings::VPN_SUBNET, "192.168.77.0/24").unwrap();
+    assert_eq!(
+        get_setting(&conn, settings::VPN_SUBNET).unwrap(),
+        "192.168.77.0/24"
+    );
+    assert_eq!(
+        reset_setting(&conn, settings::VPN_SUBNET).unwrap(),
+        "10.13.20.0/24"
+    );
+}
+
 #[test]
 fn unknown_schema_version_is_rejected() {
     let dir = tempfile::tempdir().unwrap();

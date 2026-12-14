@@ -13,6 +13,9 @@ use super::{AUTH_TIMEOUT, Daemon, Event};
 use crate::db;
 use crate::mgmt::{self, ClientEvent};
 
+/// A DB job that runs after a check that did not end in time.
+type Cleanup = Box<dyn FnOnce(&Connection) -> Result<()> + Send>;
+
 /// Result of a client check.
 pub(super) enum Check<T> {
     Done(T),
@@ -38,32 +41,44 @@ impl Daemon {
         true
     }
 
-    /// Run a DB check of a client on the DB thread, with a time limit, and
-    /// send the result to the main loop as an event. `on_timeout` runs on the
-    /// DB thread after the check if the time limit occurs.
+    /// Put a DB check of a client in the DB queue at once, so that it runs
+    /// before the DB jobs of later management events. Wait for the result in
+    /// a task, with a time limit, and send it to the main loop as an event.
+    /// After a time limit, run `on_timeout` on the DB thread. It runs after
+    /// the check.
     fn spawn_check<T, F>(
         &self,
         check: F,
-        on_timeout: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
+        on_timeout: Option<Cleanup>,
         event: impl FnOnce(Check<T>) -> Event + Send + 'static,
     ) where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
     {
+        let pending = self.db.enqueue(check);
         let db = self.db.clone();
         let events = self.events.clone();
         tokio::spawn(async move {
-            let result = match tokio::time::timeout(AUTH_TIMEOUT, db.call(check)).await {
-                Ok(Ok(d)) => Check::Done(d),
-                Ok(Err(e)) => Check::Unavailable(format!("database error: {e:#}")),
-                Err(_) => {
-                    db.submit("clean up after a database timeout", on_timeout)
-                        .await;
-                    Check::Unavailable("database timeout".into())
-                }
+            let mut cleanup = None;
+            let result = match pending {
+                Err(e) => Check::Unavailable(format!("database error: {e:#}")),
+                Ok(rx) => match tokio::time::timeout(AUTH_TIMEOUT, db::worker::receive(rx)).await {
+                    Ok(Ok(d)) => Check::Done(d),
+                    Ok(Err(e)) => Check::Unavailable(format!("database error: {e:#}")),
+                    Err(_) => {
+                        cleanup = on_timeout;
+                        Check::Unavailable("database timeout".into())
+                    }
+                },
             };
+            // Send the result first: the cleanup can wait for the DB.
             if events.send(event(result)).await.is_err() {
                 debug!("the main loop stopped; client check result not used");
+            }
+            if let Some(f) = cleanup
+                && let Err(e) = db.call(f).await
+            {
+                warn!("cannot clean up after a database timeout: {e:#}");
             }
         });
     }
@@ -81,7 +96,9 @@ impl Daemon {
             move |c| auth::connect_job(c, &job, crate::now()),
             // The check can open the session after the time limit. Close it
             // again: the daemon denies the client.
-            move |c| db::session_close(c, run_id, cid, crate::now(), None).map(|_| ()),
+            Some(Box::new(move |c| {
+                db::session_close(c, run_id, cid, crate::now(), None).map(|_| ())
+            })),
             move |check| Event::Connect {
                 run_id,
                 cid,
@@ -129,7 +146,7 @@ impl Daemon {
         let env = ev.env;
         self.spawn_check(
             move |c| auth_decision(c, &env, crate::now()),
-            |_| Ok(()),
+            None,
             move |check| Event::Reauth {
                 run_id,
                 cid,
@@ -168,7 +185,7 @@ impl Daemon {
         }
     }
 
-    pub(super) async fn on_established(&self, ev: &ClientEvent) {
+    pub(super) fn on_established(&self, ev: &ClientEvent) {
         let (run_id, cid) = (self.run_id, ev.cid);
         let vpn_ip = ev.env("ifconfig_pool_remote_ip").map(str::to_string);
         let real = addr(ev, "trusted_ip", "trusted_port");
@@ -177,14 +194,12 @@ impl Daemon {
             vpn_ip = vpn_ip.as_deref().unwrap_or("-"),
             "client established"
         );
-        self.db
-            .submit("update the session", move |c| {
-                db::session_established(c, run_id, cid, vpn_ip.as_deref(), real.as_deref())
-            })
-            .await;
+        self.db.submit("update the session", move |c| {
+            db::session_established(c, run_id, cid, vpn_ip.as_deref(), real.as_deref())
+        });
     }
 
-    pub(super) async fn on_disconnect(&self, ev: &ClientEvent) {
+    pub(super) fn on_disconnect(&self, ev: &ClientEvent) {
         let (run_id, cid) = (self.run_id, ev.cid);
         let bytes = match (
             ev.env("bytes_received").and_then(|v| v.parse().ok()),
@@ -193,16 +208,14 @@ impl Daemon {
             (Some(i), Some(o)) => Some((i, o)),
             _ => None,
         };
-        self.db
-            .submit("close the session", move |c| {
-                if db::session_close(c, run_id, cid, crate::now(), bytes)? {
-                    info!(cid, "client disconnected");
-                } else {
-                    debug!(cid, "disconnect of a client without a session");
-                }
-                Ok(())
-            })
-            .await;
+        self.db.submit("close the session", move |c| {
+            if db::session_close(c, run_id, cid, crate::now(), bytes)? {
+                info!(cid, "client disconnected");
+            } else {
+                debug!(cid, "disconnect of a client without a session");
+            }
+            Ok(())
+        });
     }
 }
 

@@ -12,6 +12,7 @@ mod maint;
 
 use std::os::fd::FromRawFd;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -50,6 +51,10 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
 const DAY: Duration = Duration::from_secs(86_400);
 const DCO_MAX_FAILURES: u32 = 3;
+/// At a shutdown, wait this long for the control requests that run.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// At an OpenVPN stop, wait this long for the DB to close the sessions.
+const CLOSE_SESSIONS_TIMEOUT: Duration = Duration::from_secs(1);
 const RUN_ID_KEY: &str = "run_id";
 
 /// External programs that the daemon runs. Tests use other programs.
@@ -337,6 +342,10 @@ struct Daemon {
     last_purge: Option<Instant>,
     /// True while a maintenance task runs.
     maint_running: bool,
+    /// Number of control tasks that did not send their result.
+    ctl_pending: usize,
+    /// Only one setting change applies at a time.
+    settings_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Daemon {
@@ -364,6 +373,8 @@ impl Daemon {
             crl_failed: false,
             last_purge: None,
             maint_running: false,
+            ctl_pending: 0,
+            settings_lock: Arc::default(),
         };
         (daemon, events_rx)
     }
@@ -393,6 +404,7 @@ impl Daemon {
             match exit {
                 Exit::Shutdown => {
                     info!("stopping");
+                    self.finish_ctl(&mut inputs).await;
                     self.stop_openvpn(true).await;
                     return Ok(());
                 }
@@ -421,6 +433,7 @@ impl Daemon {
             );
             if self.wait(backoff, &mut inputs).await {
                 info!("stopping");
+                self.finish_ctl(&mut inputs).await;
                 return Ok(());
             }
             backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -445,6 +458,24 @@ impl Daemon {
                     self.on_event(ev).await;
                 }
                 () = shutdown_requested(&mut inputs.shutdown) => return true,
+            }
+        }
+    }
+
+    /// Before a shutdown, wait for the control tasks that run, so that the
+    /// CLI gets their results. Wait at most [`DRAIN_TIMEOUT`].
+    async fn finish_ctl(&mut self, inputs: &mut Inputs) {
+        let deadline = tokio::time::sleep(DRAIN_TIMEOUT);
+        tokio::pin!(deadline);
+        while self.ctl_pending > 0 {
+            tokio::select! {
+                () = &mut deadline => {
+                    warn!(pending = self.ctl_pending, "control requests did not end before the shutdown");
+                    return;
+                }
+                Some(ev) = inputs.events_rx.recv() => {
+                    self.on_event(ev).await;
+                }
             }
         }
     }
@@ -618,14 +649,13 @@ impl Daemon {
         self.mgmt = None;
         self.dco = DcoState::default();
         remove_key_files(&self.paths);
-        match self
-            .db
-            .call(|c| db::sessions_close_all(c, crate::now()))
-            .await
-        {
-            Ok(0) => {}
-            Ok(n) => debug!(closed = n, "closed the sessions of the stopped OpenVPN"),
-            Err(e) => warn!("cannot close the sessions: {e:#}"),
+        let close = self.db.call(|c| db::sessions_close_all(c, crate::now()));
+        match tokio::time::timeout(CLOSE_SESSIONS_TIMEOUT, close).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(n)) => debug!(closed = n, "closed the sessions of the stopped OpenVPN"),
+            Ok(Err(e)) => warn!("cannot close the sessions: {e:#}"),
+            // The next OpenVPN start closes them.
+            Err(_) => warn!("cannot close the sessions: database timeout"),
         }
     }
 
@@ -655,20 +685,16 @@ impl Daemon {
             Message::Client(ev) => match ev.kind {
                 ClientEventKind::Connect => self.on_connect(ev),
                 ClientEventKind::Reauth => self.on_reauth(ev),
-                ClientEventKind::Established => self.on_established(&ev).await,
-                ClientEventKind::Disconnect => self.on_disconnect(&ev).await,
+                ClientEventKind::Established => self.on_established(&ev),
+                ClientEventKind::Disconnect => self.on_disconnect(&ev),
             },
             Message::ByteCount {
                 cid,
                 bytes_in,
                 bytes_out,
-            } => {
-                self.db
-                    .submit("store the byte counts", move |c| {
-                        db::session_bytes(c, run_id, cid, bytes_in, bytes_out)
-                    })
-                    .await;
-            }
+            } => self.db.submit("store the byte counts", move |c| {
+                db::session_bytes(c, run_id, cid, bytes_in, bytes_out)
+            }),
             Message::Hold(_) => self.send_logged("hold release").await,
             Message::Error(e) => warn!("management error: {e}"),
             Message::Success(s) => trace!("management: {s}"),
@@ -693,6 +719,7 @@ impl Daemon {
                 check,
             } => self.on_reauth_done(run_id, cid, kid, check).await,
             Event::Ctl { reply, result } => {
+                self.ctl_pending = self.ctl_pending.saturating_sub(1);
                 let response = self.on_ctl_done(result).await;
                 ctl::send_reply(reply, response);
             }

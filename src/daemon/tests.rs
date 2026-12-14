@@ -172,6 +172,7 @@ fn maintenance_jobs_are_independent() {
             crl_written: false,
             purged: true,
             restart: true,
+            checked_server_not_after: Some(now + 3 * 86_400),
         }
     );
     let row = db::pki_get(&conn).unwrap().unwrap();

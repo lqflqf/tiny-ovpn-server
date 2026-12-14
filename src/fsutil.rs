@@ -4,6 +4,7 @@ use std::fs::{self, FileTimes, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -46,10 +47,13 @@ fn atomic_write_with(
     let name = path
         .file_name()
         .with_context(|| format!("{} has no file name", path.display()))?;
+    // The counter makes the name unique also for two writes at the same time.
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let tmp = dir.join(format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{}",
         name.to_string_lossy(),
-        std::process::id()
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     let result = (|| -> Result<()> {
         let mut file = OpenOptions::new()

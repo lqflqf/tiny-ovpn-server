@@ -272,11 +272,24 @@ pub fn get_setting(conn: &Connection, key: &str) -> Result<String> {
 }
 
 /// Check and store a setting value. Return the stored (normal form) value.
+///
+/// A DB from an earlier version can have no row for a new setting. Then
+/// insert the row with the registry data.
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<String> {
+    let def = settings::find(key).with_context(|| format!("unknown setting '{key}'"))?;
     let value = settings::validate(key, value)?;
     conn.execute(
-        "UPDATE settings SET value = ?2, updated_at = ?3 WHERE key = ?1",
-        params![key, value, crate::now()],
+        "INSERT INTO settings (key, value, default_value, value_type, description, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![
+            key,
+            value,
+            def.default,
+            def.value_type.as_str(),
+            def.description,
+            crate::now()
+        ],
     )?;
     Ok(value)
 }

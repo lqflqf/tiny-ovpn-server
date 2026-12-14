@@ -359,8 +359,7 @@ async fn busy_db_does_not_stop_the_main_loop() {
     h.db.submit("block the DB thread", |_| {
         std::thread::sleep(AUTH_TIMEOUT + Duration::from_secs(1));
         Ok(())
-    })
-    .await;
+    });
     m.client(">CLIENT:CONNECT,0,1", &serial).await;
     m.send(&[">BYTECOUNT_CLI:0,1,2", ">HOLD:Waiting for hold release:0"])
         .await;
@@ -411,4 +410,70 @@ async fn lost_management_connection_restarts_openvpn() {
     m.send(&[">INFO:OpenVPN Management Interface Version 5"])
         .await;
     h.stop().await;
+}
+
+/// A DISCONNECT right after a CONNECT closes the session that the check of
+/// the CONNECT opens: the DB jobs run in the order of the events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_after_connect_closes_the_session() {
+    let h = start(true, false).await;
+    let mut m = h.accept().await;
+    let serial = h.serial().await;
+    // Hold the DB thread, so that both jobs wait in the queue.
+    h.db.submit("hold the DB thread", |_| {
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(())
+    });
+    m.client(">CLIENT:CONNECT,0,1", &serial).await;
+    m.send(&[">CLIENT:DISCONNECT,0", ">CLIENT:ENV,END"]).await;
+    m.expect("client-auth 0 1").await;
+    let counts =
+        h.db.call(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE disconnected_at IS NULL) FROM sessions",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(counts, (1, 0), "(sessions, open sessions)");
+    h.stop().await;
+}
+
+/// At a shutdown, a control request that runs gets its result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_waits_for_control_requests() {
+    let h = start(true, false).await;
+    let _m = h.accept().await;
+    h.db.submit("hold the DB thread", |_| {
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    });
+    let (reply, rx) = oneshot::channel();
+    let request = Request::ProfileDeactivate { id: 1 };
+    h.ctl.send(Incoming { request, reply }).await.unwrap();
+    // Let the main loop start the request before the shutdown.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.stop().await;
+    let r = rx.await.unwrap();
+    assert!(r.ok, "{r:?}");
+}
+
+/// A maintenance result for an earlier OpenVPN run does not restart OpenVPN.
+#[tokio::test]
+async fn maintenance_restart_applies_only_to_the_examined_run() {
+    let (conn, _) = pki_db();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::with_roots(dir.path().join("data"), dir.path());
+    let db = DbWorker::start(conn).unwrap();
+    let (mut daemon, _events) = Daemon::new(paths, db, logging::init(), fake_tools());
+    daemon.running_server_not_after = Some(2_000);
+    let report = |checked| maint::Report {
+        restart: true,
+        checked_server_not_after: Some(checked),
+        ..maint::Report::default()
+    };
+    assert!(!daemon.on_maintenance_done(report(1_000)));
+    assert!(daemon.on_maintenance_done(report(2_000)));
 }

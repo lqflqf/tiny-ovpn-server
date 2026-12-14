@@ -5,6 +5,7 @@
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use serde_json::json;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::oneshot;
 
@@ -26,6 +27,9 @@ pub(super) struct Ctx {
     pub paths: Paths,
     pub openvpn: String,
     pub log: logging::Handle,
+    /// Only one setting change applies at a time, so that the last value
+    /// in the DB is the value that applies.
+    pub settings_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Result of a control task.
@@ -178,6 +182,7 @@ fn after_crl_change(
 }
 
 async fn setting_changed(ctx: &Ctx, key: &str) -> Result<()> {
+    let _applying = ctx.settings_lock.lock().await;
     let read = |key: &'static str| ctx.db.call(move |conn| db::get_setting(conn, key));
     match key {
         settings::LOG_LEVEL => {
@@ -282,6 +287,7 @@ impl Daemon {
             paths: self.paths.clone(),
             openvpn: self.tools.openvpn.clone(),
             log: self.log.clone(),
+            settings_lock: Arc::clone(&self.settings_lock),
         }
     }
 
@@ -312,6 +318,7 @@ impl Daemon {
                 });
             }
             request => {
+                self.ctl_pending += 1;
                 let ctx = self.ctl_ctx();
                 let events = self.events.clone();
                 tokio::spawn(async move {

@@ -35,11 +35,17 @@ pub(super) struct Report {
     pub purged: bool,
     /// OpenVPN must restart to use a new server certificate.
     pub restart: bool,
+    /// The expiry of the running server certificate that the maintenance
+    /// examined. A restart applies only if OpenVPN still uses it.
+    pub checked_server_not_after: Option<i64>,
 }
 
 /// Run the jobs that are due, then renew the server certificate if necessary.
 pub(super) fn run_jobs(conn: &Connection, paths: &Paths, due: Due, now: i64) -> Report {
-    let mut report = Report::default();
+    let mut report = Report {
+        checked_server_not_after: due.running_server_not_after,
+        ..Report::default()
+    };
     if due.crl {
         match profiles::rebuild_crl(conn, paths) {
             Ok(()) => {
@@ -129,11 +135,16 @@ impl Daemon {
         if report.purged {
             self.last_purge = Some(Instant::now());
         }
-        if report.restart {
-            warn!(
-                "the server certificate of OpenVPN expires soon; restarting OpenVPN to use the new one"
-            );
+        if !report.restart {
+            return false;
         }
-        report.restart
+        if report.checked_server_not_after != self.running_server_not_after {
+            debug!("the maintenance examined an earlier OpenVPN run; no restart");
+            return false;
+        }
+        warn!(
+            "the server certificate of OpenVPN expires soon; restarting OpenVPN to use the new one"
+        );
+        true
     }
 }

@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use rusqlite::Connection;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
 /// Maximum number of jobs in the queue. When the queue is full, the callers
@@ -36,28 +37,39 @@ impl DbWorker {
         Ok(Self { tx })
     }
 
-    /// Run `f` on the DB thread and wait for its result.
+    /// Run `f` on the DB thread and wait for its result. If the queue is
+    /// full, wait until it has space.
     pub async fn call<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
     {
-        let (tx, rx) = oneshot::channel();
+        let (job, rx) = job_with_result(f);
         self.tx
-            .send(Box::new(move |conn| {
-                if tx.send(f(conn)).is_err() {
-                    tracing::debug!("the caller of a DB job stopped waiting");
-                }
-            }))
+            .send(job)
             .await
             .map_err(|_| anyhow!("the DB thread stopped"))?;
-        rx.await.map_err(|_| anyhow!("the DB thread stopped"))?
+        receive(rx).await
     }
 
-    /// Run `f` on the DB thread, but do not wait for its result. Log an error
-    /// with `what`, for example "close the session". Wait only if the queue
-    /// is full.
-    pub async fn submit<F>(&self, what: &'static str, f: F)
+    /// Put `f` in the queue at once, without a wait, and give a receiver for
+    /// its result ([`receive`]). Thus the jobs that one task puts in the queue
+    /// with `enqueue` and [`Self::submit`] run in that order. Return an error
+    /// if the queue is full.
+    pub fn enqueue<T, F>(&self, f: F) -> Result<oneshot::Receiver<Result<T>>>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+    {
+        let (job, rx) = job_with_result(f);
+        self.tx.try_send(job).map_err(queue_error)?;
+        Ok(rx)
+    }
+
+    /// Put `f` in the queue at once, without a wait, and do not wait for its
+    /// result. Log an error with `what`, for example "close the session". If
+    /// the queue is full, the job is not done.
+    pub fn submit<F>(&self, what: &'static str, f: F)
     where
         F: FnOnce(&Connection) -> Result<()> + Send + 'static,
     {
@@ -66,9 +78,35 @@ impl DbWorker {
                 tracing::warn!("cannot {what}: {e:#}");
             }
         });
-        if self.tx.send(job).await.is_err() {
-            tracing::warn!("cannot {what}: the DB thread stopped");
+        if let Err(e) = self.tx.try_send(job) {
+            tracing::warn!("cannot {what}: {:#}", queue_error(e));
         }
+    }
+}
+
+/// Wait for the result of a job from [`DbWorker::enqueue`].
+pub async fn receive<T>(rx: oneshot::Receiver<Result<T>>) -> Result<T> {
+    rx.await.map_err(|_| anyhow!("the DB thread stopped"))?
+}
+
+fn job_with_result<T, F>(f: F) -> (Job, oneshot::Receiver<Result<T>>)
+where
+    T: Send + 'static,
+    F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+{
+    let (tx, rx) = oneshot::channel();
+    let job: Job = Box::new(move |conn| {
+        if tx.send(f(conn)).is_err() {
+            tracing::debug!("the caller of a DB job stopped waiting");
+        }
+    });
+    (job, rx)
+}
+
+fn queue_error(e: TrySendError<Job>) -> anyhow::Error {
+    match e {
+        TrySendError::Full(_) => anyhow!("the DB queue is full"),
+        TrySendError::Closed(_) => anyhow!("the DB thread stopped"),
     }
 }
 
@@ -86,8 +124,7 @@ mod tests {
             db.submit("insert", move |c| {
                 c.execute("INSERT INTO t (v) VALUES (?1)", [v])?;
                 Ok(())
-            })
-            .await;
+            });
         }
         let got: Vec<i64> = db
             .call(|c| {
@@ -100,5 +137,31 @@ mod tests {
         assert_eq!(got, (0..20).collect::<Vec<_>>());
         let err = db.call(|_| -> Result<()> { Err(anyhow!("boom")) }).await;
         assert_eq!(err.unwrap_err().to_string(), "boom");
+    }
+
+    /// `enqueue` does not wait: it fails if the queue is full.
+    #[tokio::test]
+    async fn enqueue_fails_when_the_queue_is_full() {
+        let db = DbWorker::start(Connection::open_in_memory().unwrap()).unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let blocked = db
+            .enqueue(move |_| {
+                wait.recv()?;
+                Ok(())
+            })
+            .unwrap();
+        // The thread can take the first job from the queue before it blocks.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let mut queued = Vec::new();
+        for _ in 0..QUEUE {
+            queued.push(db.enqueue(|_| Ok(1)).unwrap());
+        }
+        let err = db.enqueue(|_| Ok(1)).unwrap_err();
+        assert_eq!(err.to_string(), "the DB queue is full");
+        release.send(()).unwrap();
+        receive(blocked).await.unwrap();
+        for rx in queued {
+            assert_eq!(receive(rx).await.unwrap(), 1);
+        }
     }
 }
