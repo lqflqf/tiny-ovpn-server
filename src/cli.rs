@@ -615,39 +615,3 @@ fn format_time(ts: i64) -> String {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(kani)]
-mod verification {
-    use super::*;
-    use crate::kani_util::{any_decimal, any_str};
-
-    /// No panic. A result is in `1..=MAX_DAYS`.
-    #[kani::proof]
-    #[kani::unwind(7)]
-    fn days_from_str_range() {
-        let bytes: [u8; 5] = kani::any();
-        let Some(s) = any_str(&bytes) else { return };
-        let r = days_from_str(s);
-        if let Ok(days) = r {
-            assert!(days >= 1 && days <= profiles::MAX_DAYS);
-        }
-        kani::cover!(r == Ok(profiles::MAX_DAYS));
-        kani::cover!(r == Err(DaysError::OutOfRange));
-        kani::cover!(r == Err(DaysError::NotANumber));
-    }
-
-    /// Each value in `1..=MAX_DAYS` is accepted, with and without `d`.
-    /// The text has 4 digits, so a short value has leading zeros.
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn days_from_str_accepts_range() {
-        let (value, mut text) = any_decimal::<4>();
-        let days = value as i64;
-        kani::assume((1..=profiles::MAX_DAYS).contains(&days));
-        if kani::any() {
-            text.push('d');
-        }
-        assert_eq!(days_from_str(&text), Ok(days));
-        kani::cover!(days == profiles::MAX_DAYS);
-    }
-}

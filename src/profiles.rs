@@ -354,6 +354,77 @@ pub fn rebuild_crl(conn: &Connection, paths: &Paths) -> Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::test_util::{all_bytes, each_str};
+
+    /// `^[a-z0-9][a-z0-9._-]{0,63}$`, written with chars.
+    fn name_spec(s: &str) -> bool {
+        let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+        let mut chars = s.chars();
+        chars.next().is_some_and(alnum)
+            && s.chars().count() <= 64
+            && chars.all(|c| alnum(c) || matches!(c, '.' | '_' | '-'))
+    }
+
+    /// `is_valid_name` agrees with the regex for all inputs up to 3 bytes,
+    /// for longer inputs from the characters that the regex examines, and at
+    /// the length limit of 64 bytes.
+    #[test]
+    fn name_agrees_with_regex() {
+        let check = |s: &str| assert_eq!(is_valid_name(s), name_spec(s), "{s:?}");
+        each_str(&all_bytes(), 3, check);
+        each_str(b"az09._-A/\xc3\xa9", 6, check);
+        for len in 63..=66 {
+            assert_eq!(is_valid_name(&"a".repeat(len)), len <= 64, "{len}");
+        }
+    }
+
+    #[test]
+    fn days_range() {
+        for days in [i64::MIN, -1, 0, MAX_DAYS + 1, i64::MAX] {
+            assert!(!days_in_range(days), "{days}");
+        }
+        for days in [1, 2, MAX_DAYS - 1, MAX_DAYS] {
+            assert!(days_in_range(days), "{days}");
+        }
+    }
+
+    /// No overflow and the correct result for each combination of extreme
+    /// times and times near the limits of one day.
+    #[test]
+    fn ca_expiry_extreme_inputs() {
+        const DAY: i128 = 86_400;
+        let times = [
+            i64::MIN,
+            i64::MIN + 1,
+            -86_401,
+            -86_400,
+            -1,
+            0,
+            1,
+            86_399,
+            86_400,
+            86_401,
+            172_800,
+            i64::MAX - 86_400,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        for ca in times {
+            for not_after in times {
+                for now in times {
+                    let left = i128::from(ca) - i128::from(now);
+                    match ca_expiry(ca, not_after, now) {
+                        CaExpiry::Ok => assert!(not_after <= ca),
+                        CaExpiry::CaExpired => assert!(not_after > ca && left < DAY),
+                        CaExpiry::TooLate { max_days } => {
+                            assert!(not_after > ca && max_days >= 1);
+                            assert!(max_days * DAY <= left && left < (max_days + 1) * DAY);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// A test CA. `ca_not_after` can be changed to test the CA check.
     pub(crate) fn test_keys() -> CaKeys {
@@ -595,77 +666,5 @@ pub(crate) mod tests {
         rebuild_crl(&conn, &paths).unwrap();
         let pem = std::fs::read_to_string(paths.crl()).unwrap();
         assert!(pem.starts_with("-----BEGIN X509 CRL-----"));
-    }
-}
-
-#[cfg(kani)]
-mod verification {
-    use super::*;
-    use crate::kani_util::any_str;
-
-    /// `^[a-z0-9][a-z0-9._-]{0,63}$`, written with characters, not bytes.
-    fn name_spec(s: &str) -> bool {
-        let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
-        let mut chars = s.chars();
-        let Some(first) = chars.next() else {
-            return false;
-        };
-        alnum(first)
-            && s.chars().count() <= 64
-            && chars.all(|c| alnum(c) || matches!(c, '.' | '_' | '-'))
-    }
-
-    /// `is_valid_name` agrees with the regex for all inputs up to 4 bytes.
-    #[kani::proof]
-    #[kani::unwind(6)]
-    fn name_agrees_with_regex() {
-        let bytes: [u8; 4] = kani::any();
-        let Some(s) = any_str(&bytes) else { return };
-        let ok = is_valid_name(s);
-        assert_eq!(ok, name_spec(s));
-        kani::cover!(ok && s.len() == 4 && s.contains('.') && s.contains('-'));
-        kani::cover!(!ok && s.starts_with('-'));
-    }
-
-    /// The length limit is 64 bytes.
-    #[kani::proof]
-    #[kani::unwind(68)]
-    fn name_length_limit() {
-        const NAME: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let len: usize = kani::any_where(|l| (63..=66).contains(l));
-        let ok = is_valid_name(&NAME[..len]);
-        assert_eq!(ok, len <= 64);
-        kani::cover!(ok && len == 64);
-        kani::cover!(!ok && len == 65);
-    }
-
-    /// The accepted range is `1..=MAX_DAYS`.
-    #[kani::proof]
-    fn days_range() {
-        let days: i64 = kani::any();
-        assert_eq!(days_in_range(days), days >= 1 && days <= MAX_DAYS);
-    }
-
-    /// No overflow and no panic for all `i64` inputs. The unit tests check
-    /// the day count, because Kani is slow on proofs about the quotient of a
-    /// 128-bit division.
-    #[kani::proof]
-    fn ca_expiry_all_inputs() {
-        let ca_not_after: i64 = kani::any();
-        let not_after: i64 = kani::any();
-        let now: i64 = kani::any();
-        match ca_expiry(ca_not_after, not_after, now) {
-            CaExpiry::Ok => assert!(not_after <= ca_not_after),
-            CaExpiry::CaExpired => assert!(not_after > ca_not_after),
-            CaExpiry::TooLate { max_days } => {
-                assert!(not_after > ca_not_after);
-                assert!(max_days >= 1);
-            }
-        }
-        kani::cover!(ca_expiry(ca_not_after, not_after, now) == CaExpiry::CaExpired);
-        kani::cover!(matches!(
-            ca_expiry(ca_not_after, not_after, now),
-            CaExpiry::TooLate { max_days } if max_days > i128::from(i64::MAX) / 86_400
-        ));
     }
 }

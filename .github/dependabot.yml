@@ -1,5 +1,5 @@
-# Weekly updates. Examine the updates of ohmyrust and Kani by hand: their
-# versions are pinned in ci.yml, not by Dependabot.
+# Weekly updates. Examine the updates of ohmyrust by hand: its version is
+# pinned in ci.yml, not by Dependabot.
 version: 2
 updates:
   - package-ecosystem: github-actions
