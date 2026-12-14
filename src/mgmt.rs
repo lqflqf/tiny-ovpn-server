@@ -124,8 +124,8 @@ fn parse_client_header(rest: &str) -> Option<ClientEvent> {
 
 /// Parse `KIND,CID[,KID]` of a `>CLIENT:` line. CONNECT and REAUTH have a KID.
 fn parse_client_fields(rest: &str) -> Option<(ClientEventKind, u64, Option<u64>)> {
-    // Work on bytes: the management interface sends ASCII, and Kani is very
-    // slow on UTF-8 decoding and on the Unicode whitespace of `str::trim`.
+    // Work on bytes and trim only ASCII whitespace: the management interface
+    // sends ASCII.
     let mut parts = rest.as_bytes().split(|b| *b == b',');
     let kind = match parts.next()? {
         b"CONNECT" => ClientEventKind::Connect,
@@ -271,6 +271,7 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::{all_bytes, each_str};
 
     fn feed_all(p: &mut Parser, lines: &[&str]) -> Vec<Message> {
         lines.iter().filter_map(|l| p.feed(l)).collect()
@@ -382,38 +383,59 @@ mod tests {
         assert_eq!(cmd_client_kill(4, true), "client-kill 4 HALT");
         assert_eq!(cmd_client_kill(4, false), "client-kill 4");
     }
-}
 
-#[cfg(kani)]
-mod verification {
-    use super::*;
-    use crate::kani_util::any_str;
-
-    /// The escape of each byte is correct. Thus the output of `quote_bytes`
-    /// (`"`, the escapes in order, `"`) starts and ends with `"`, has no CR or
-    /// LF, and has a `\` before each `"` and `\` of the content: each escape
-    /// is one byte other than `"`, `\`, CR and LF, or `\` and one of `"` and
-    /// `\`. Kani is very slow on the complete function, because the length of
-    /// the output depends on the input. The unit tests check it.
-    #[kani::proof]
-    fn quote_escape_byte() {
-        let b: u8 = kani::any();
-        let (escaped, len) = escape_byte(b);
-        assert!(len <= 2);
-        match len {
-            0 => assert!(b == b'\n' || b == b'\r'),
-            1 => assert!(escaped[0] == b && !matches!(b, b'"' | b'\\' | b'\n' | b'\r')),
-            _ => assert!(escaped[0] == b'\\' && escaped[1] == b && matches!(b, b'"' | b'\\')),
+    /// Read a quoted string back as the management interface reads it.
+    /// Return `None` if the string is not `"`, escaped content, `"`.
+    fn unquote(q: &str) -> Option<String> {
+        let mut chars = q.strip_prefix('"')?.chars();
+        let mut out = String::new();
+        loop {
+            match chars.next()? {
+                '"' => return chars.next().is_none().then_some(out),
+                '\\' => match chars.next()? {
+                    c @ ('"' | '\\') => out.push(c),
+                    _ => return None,
+                },
+                '\r' | '\n' => return None,
+                c => out.push(c),
+            }
         }
     }
 
-    /// No panic for any input.
-    #[kani::proof]
-    #[kani::unwind(8)]
-    fn client_fields_no_panic() {
-        let bytes: [u8; 6] = kani::any();
-        let Some(s) = any_str(&bytes) else { return };
-        let r = parse_client_fields(s);
-        kani::cover!(r.is_none());
+    /// For all inputs up to 3 bytes, and for longer inputs from the special
+    /// characters: the output is one quoted string with no CR or LF, and its
+    /// content is the input without CR and LF.
+    #[test]
+    fn quote_round_trip() {
+        let check = |s: &str| {
+            let expected: String = s.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
+            assert_eq!(unquote(&quote(s)).as_deref(), Some(&*expected), "{s:?}");
+        };
+        each_str(&all_bytes(), 3, check);
+        each_str(b"a\"\\\r\n \xc3\xa9", 6, check);
+    }
+
+    /// No panic for all inputs up to 3 bytes, and for each kind followed by
+    /// short field text. A result has a KID only for CONNECT and REAUTH.
+    #[test]
+    fn client_fields_all_short_inputs() {
+        use ClientEventKind::*;
+        each_str(&all_bytes(), 3, |s| {
+            assert_eq!(parse_client_fields(s), None)
+        });
+        let (mut some, mut none) = (0, 0);
+        for kind in ["CONNECT", "REAUTH", "ESTABLISHED", "DISCONNECT", "CONNEC"] {
+            each_str(b"09, -+x\xc3\xa9", 5, |rest| {
+                match parse_client_fields(&format!("{kind}{rest}")) {
+                    Some((k, _, kid)) => {
+                        some += 1;
+                        assert_eq!(kid.is_some(), matches!(k, Connect | Reauth));
+                    }
+                    None => none += 1,
+                }
+            });
+        }
+        assert!(some > 0 && none > 0);
+        assert_eq!(parse_client_fields("CONNECT,18446744073709551616,1"), None);
     }
 }

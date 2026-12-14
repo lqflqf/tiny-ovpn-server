@@ -212,6 +212,32 @@ fn expires_argument() {
     assert!(parse_days("-5d").is_err());
 }
 
+/// No panic for all short inputs, and a result is always in the range.
+/// Each value in the range is accepted, also with leading zeros and `d`.
+#[test]
+fn days_from_str_range() {
+    use crate::test_util::{all_bytes, each_str};
+    let check = |s: &str| {
+        if let Ok(days) = days_from_str(s) {
+            assert!((1..=profiles::MAX_DAYS).contains(&days), "{s:?}");
+        }
+    };
+    each_str(&all_bytes(), 3, check);
+    each_str(b"0139d-+ a\xc3\xa9", 5, check);
+    for days in 1..=profiles::MAX_DAYS {
+        for text in [format!("{days}"), format!("{days:04}")] {
+            assert_eq!(days_from_str(&text), Ok(days));
+            assert_eq!(days_from_str(&format!("{text}d")), Ok(days));
+        }
+    }
+    for text in ["0", "3651", "-1", "9223372036854775807"] {
+        assert_eq!(days_from_str(text), Err(DaysError::OutOfRange), "{text}");
+    }
+    for text in ["", "d", "dd", "1dd", "9223372036854775808", "1 "] {
+        assert_eq!(days_from_str(text), Err(DaysError::NotANumber), "{text}");
+    }
+}
+
 #[test]
 fn profile_list_and_show() {
     let c = profile_db();
