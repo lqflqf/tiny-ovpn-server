@@ -12,6 +12,9 @@ use zeroize::Zeroizing;
 
 use crate::settings::{self, SettingDef};
 
+pub mod worker;
+pub use worker::DbWorker;
+
 /// The value of `user_version` after the schema is written. Version 0 is an empty DB.
 const SCHEMA_VERSION: usize = 1;
 

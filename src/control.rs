@@ -14,6 +14,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::db::Profile;
+use crate::openvpn::DcoState;
+
 /// Maximum size of a request line.
 const MAX_REQUEST: u64 = 64 * 1024;
 
@@ -51,6 +54,40 @@ pub enum Request {
     SessionKill {
         id: i64,
     },
+}
+
+/// Data of the response to [`Request::Status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusInfo {
+    pub version: String,
+    /// True if OpenVPN runs and the daemon has its management connection.
+    pub openvpn_running: bool,
+    pub dco: DcoState,
+    /// dnsmasq state: `up`, `down` or `unknown`.
+    pub dnsmasq: String,
+    /// Number of open sessions.
+    pub sessions: usize,
+    /// Expiry of the server certificate that OpenVPN uses. If OpenVPN does
+    /// not run, the expiry of the certificate in the DB.
+    pub server_cert_not_after: i64,
+    /// Expiry of a newer server certificate in the DB. It applies at the next
+    /// OpenVPN start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_server_cert_not_after: Option<i64>,
+    pub ca_not_after: i64,
+    pub public_host: String,
+    pub healthy: bool,
+}
+
+/// Data of the response to a profile change (renew, deactivate, activate, delete).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileChangeResult {
+    pub profile: Profile,
+    /// Number of sessions that the daemon sent a disconnect command to.
+    pub disconnected: usize,
+    /// Number of sessions that the daemon cannot send a disconnect command to.
+    #[serde(default)]
+    pub not_disconnected: usize,
 }
 
 /// A response to the CLI.

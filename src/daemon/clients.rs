@@ -1,0 +1,215 @@
+//! Client events from the management interface: CONNECT, REAUTH,
+//! ESTABLISHED and DISCONNECT.
+//!
+//! The checks of CONNECT and REAUTH run on the DB thread. Their results come
+//! back to the main loop as events, and the main loop answers OpenVPN.
+
+use anyhow::Result;
+use rusqlite::Connection;
+use tracing::{debug, info, warn};
+
+use super::auth::{self, Decision, auth_decision};
+use super::{AUTH_TIMEOUT, Daemon, Event};
+use crate::db;
+use crate::mgmt::{self, ClientEvent};
+
+/// Result of a client check.
+pub(super) enum Check<T> {
+    Done(T),
+    /// The DB did not answer in time, or failed.
+    Unavailable(String),
+}
+
+impl Daemon {
+    /// Authorize a new client and send its `data-ciphers` list. Return
+    /// false if the command was not sent. If the write fails, the management
+    /// connection is closed and not used again. OpenVPN then restarts, and
+    /// the daemon closes all sessions.
+    async fn send_client_auth(&mut self, cid: u64, kid: u64, ciphers: &str) -> bool {
+        let Some(m) = self.mgmt.as_mut() else {
+            debug!("no management connection; command not sent");
+            return false;
+        };
+        if let Err(e) = m.send_client_auth(cid, kid, ciphers).await {
+            warn!(cid, "{e:#}; closing the management connection");
+            self.mgmt = None;
+            return false;
+        }
+        true
+    }
+
+    /// Run a DB check of a client on the DB thread, with a time limit, and
+    /// send the result to the main loop as an event. `on_timeout` runs on the
+    /// DB thread after the check if the time limit occurs.
+    fn spawn_check<T, F>(
+        &self,
+        check: F,
+        on_timeout: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
+        event: impl FnOnce(Check<T>) -> Event + Send + 'static,
+    ) where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+    {
+        let db = self.db.clone();
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let result = match tokio::time::timeout(AUTH_TIMEOUT, db.call(check)).await {
+                Ok(Ok(d)) => Check::Done(d),
+                Ok(Err(e)) => Check::Unavailable(format!("database error: {e:#}")),
+                Err(_) => {
+                    db.submit("clean up after a database timeout", on_timeout)
+                        .await;
+                    Check::Unavailable("database timeout".into())
+                }
+            };
+            if events.send(event(result)).await.is_err() {
+                debug!("the main loop stopped; client check result not used");
+            }
+        });
+    }
+
+    pub(super) fn on_connect(&self, ev: ClientEvent) {
+        let (run_id, cid, kid) = (self.run_id, ev.cid, ev.kid.unwrap_or(0));
+        let real = addr(&ev, "untrusted_ip", "untrusted_port");
+        let job = auth::Connect {
+            run_id,
+            cid,
+            env: ev.env,
+            real: real.clone(),
+        };
+        self.spawn_check(
+            move |c| auth::connect_job(c, &job, crate::now()),
+            // The check can open the session after the time limit. Close it
+            // again: the daemon denies the client.
+            move |c| db::session_close(c, run_id, cid, crate::now(), None).map(|_| ()),
+            move |check| Event::Connect {
+                run_id,
+                cid,
+                kid,
+                real,
+                check,
+            },
+        );
+    }
+
+    pub(super) async fn on_connect_done(
+        &mut self,
+        run_id: i64,
+        cid: u64,
+        kid: u64,
+        real: Option<String>,
+        check: Check<(Decision, String)>,
+    ) {
+        if run_id != self.run_id {
+            debug!(cid, "check result of an earlier OpenVPN run; not used");
+            return;
+        }
+        let real = real.as_deref().unwrap_or("-");
+        match check {
+            Check::Done((Decision::Allow { profile_name, .. }, ciphers)) => {
+                if self.send_client_auth(cid, kid, &ciphers).await {
+                    info!(profile = %profile_name, real, cid, %ciphers, "client connected");
+                }
+            }
+            Check::Done((Decision::Deny(reason), _)) => {
+                info!(real, %reason, "client denied");
+                self.send_logged(&mgmt::cmd_client_deny(cid, kid, &reason, false))
+                    .await;
+            }
+            Check::Unavailable(reason) => {
+                warn!(%reason, "client denied for a short time");
+                self.send_logged(&mgmt::cmd_client_deny(cid, kid, &reason, true))
+                    .await;
+            }
+        }
+    }
+
+    pub(super) fn on_reauth(&self, ev: ClientEvent) {
+        let (run_id, cid, kid) = (self.run_id, ev.cid, ev.kid.unwrap_or(0));
+        let env = ev.env;
+        self.spawn_check(
+            move |c| auth_decision(c, &env, crate::now()),
+            |_| Ok(()),
+            move |check| Event::Reauth {
+                run_id,
+                cid,
+                kid,
+                check,
+            },
+        );
+    }
+
+    pub(super) async fn on_reauth_done(
+        &mut self,
+        run_id: i64,
+        cid: u64,
+        kid: u64,
+        check: Check<Decision>,
+    ) {
+        if run_id != self.run_id {
+            debug!(cid, "check result of an earlier OpenVPN run; not used");
+            return;
+        }
+        match check {
+            Check::Done(Decision::Allow { .. }) => {
+                self.send_logged(&mgmt::cmd_client_auth(cid, kid)).await;
+            }
+            Check::Done(Decision::Deny(reason)) => {
+                info!(cid, %reason, "client denied at re-authentication");
+                self.send_logged(&mgmt::cmd_client_deny(cid, kid, &reason, false))
+                    .await;
+                self.send_logged(&mgmt::cmd_client_kill(cid, true)).await;
+            }
+            Check::Unavailable(reason) => {
+                // The session was authorized before. Keep it.
+                warn!(cid, %reason, "cannot check the client at re-authentication; keeping the session");
+                self.send_logged(&mgmt::cmd_client_auth(cid, kid)).await;
+            }
+        }
+    }
+
+    pub(super) async fn on_established(&self, ev: &ClientEvent) {
+        let (run_id, cid) = (self.run_id, ev.cid);
+        let vpn_ip = ev.env("ifconfig_pool_remote_ip").map(str::to_string);
+        let real = addr(ev, "trusted_ip", "trusted_port");
+        debug!(
+            cid,
+            vpn_ip = vpn_ip.as_deref().unwrap_or("-"),
+            "client established"
+        );
+        self.db
+            .submit("update the session", move |c| {
+                db::session_established(c, run_id, cid, vpn_ip.as_deref(), real.as_deref())
+            })
+            .await;
+    }
+
+    pub(super) async fn on_disconnect(&self, ev: &ClientEvent) {
+        let (run_id, cid) = (self.run_id, ev.cid);
+        let bytes = match (
+            ev.env("bytes_received").and_then(|v| v.parse().ok()),
+            ev.env("bytes_sent").and_then(|v| v.parse().ok()),
+        ) {
+            (Some(i), Some(o)) => Some((i, o)),
+            _ => None,
+        };
+        self.db
+            .submit("close the session", move |c| {
+                if db::session_close(c, run_id, cid, crate::now(), bytes)? {
+                    info!(cid, "client disconnected");
+                } else {
+                    debug!(cid, "disconnect of a client without a session");
+                }
+                Ok(())
+            })
+            .await;
+    }
+}
+
+fn addr(ev: &ClientEvent, ip: &str, port: &str) -> Option<String> {
+    let ip = ev.env(ip)?;
+    Some(match ev.env(port) {
+        Some(p) => format!("{ip}:{p}"),
+        None => ip.to_string(),
+    })
+}

@@ -132,7 +132,7 @@ pub fn has_dco_error(lines: &[String]) -> bool {
 }
 
 /// DCO state of the running OpenVPN.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DcoState {
     pub active: bool,
     pub reason: String,

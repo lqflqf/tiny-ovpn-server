@@ -322,23 +322,31 @@ fn change_output() {
         "created_at": 0, "expires_at": 2_082_758_400, "deactivated_at": null, "note": null,
     });
     let data = json!({"profile": p, "disconnected": 2});
-    let text = format_change(ProfileChange::Renew, &data).unwrap();
+    let text = format_change(ProfileChange::Renew, data.clone()).unwrap();
     assert!(
         text.starts_with(
-            "Profile 7 (alice) renewed. It expires on 2036-01-01. 2 sessions disconnected."
+            "Profile 7 (alice) renewed. It expires on 2036-01-01. \
+             The daemon sent a disconnect command to 2 sessions."
         ),
         "{text}"
     );
+    assert!(!text.contains("Warning"), "{text}");
     let data = json!({"profile": p, "disconnected": 1});
-    let text = format_change(ProfileChange::Deactivate, &data).unwrap();
+    let text = format_change(ProfileChange::Deactivate, data.clone()).unwrap();
     assert!(
-        text.contains("deactivated. 1 session disconnected."),
+        text.contains("deactivated. The daemon sent a disconnect command to 1 session."),
         "{text}"
     );
     assert!(text.contains("tovpn profile activate 7"), "{text}");
-    let text = format_change(ProfileChange::Delete, &data).unwrap();
+    let text = format_change(ProfileChange::Delete, data).unwrap();
     assert_eq!(text, "Profile 7 (alice) deleted.\n");
-    assert!(format_change(ProfileChange::Activate, &json!({})).is_err());
+    let data = json!({"profile": p, "disconnected": 0, "not_disconnected": 3});
+    let text = format_change(ProfileChange::Deactivate, data).unwrap();
+    assert!(
+        text.contains("Warning: the daemon cannot send a disconnect command to 3 sessions."),
+        "{text}"
+    );
+    assert!(format_change(ProfileChange::Activate, json!({})).is_err());
 }
 
 #[test]
@@ -391,23 +399,27 @@ async fn profile_commands_need_the_daemon() {
     }
 }
 
-fn status_data(openvpn: &str, healthy: bool) -> Value {
-    json!({
-        "version": "2.7.10-r1",
-        "openvpn": openvpn,
-        "dco": {"active": false, "reason": "kernel module ovpn is missing on the host"},
-        "dnsmasq": "up",
-        "sessions": 2,
-        "server_cert_not_after": 1_798_761_600,
-        "ca_not_after": 2_082_758_400,
-        "public_host": "",
-        "healthy": healthy,
-    })
+fn status_info(openvpn_running: bool, healthy: bool) -> StatusInfo {
+    StatusInfo {
+        version: "2.7.10-r1".into(),
+        openvpn_running,
+        dco: crate::openvpn::DcoState {
+            active: false,
+            reason: "kernel module ovpn is missing on the host".into(),
+        },
+        dnsmasq: "up".into(),
+        sessions: 2,
+        server_cert_not_after: 1_798_761_600,
+        next_server_cert_not_after: None,
+        ca_not_after: 2_082_758_400,
+        public_host: String::new(),
+        healthy,
+    }
 }
 
 #[test]
 fn status_output() {
-    let s = format_status(Some(&status_data("running", true))).unwrap();
+    let s = format_status(Some(&status_info(true, true)));
     assert!(s.healthy);
     for part in [
         "daemon:      running",
@@ -422,14 +434,35 @@ fn status_output() {
     ] {
         assert!(s.text.contains(part), "missing '{part}' in:\n{}", s.text);
     }
+    assert!(!s.text.contains("next server cert"), "{}", s.text);
 
-    let s = format_status(Some(&status_data("stopped", false))).unwrap();
+    let s = format_status(Some(&status_info(false, false)));
     assert!(!s.healthy);
+    assert!(s.text.contains("openvpn:     stopped"), "{}", s.text);
     assert!(s.text.contains("health:      not healthy"));
 
-    let s = format_status(None).unwrap();
+    let next = StatusInfo {
+        next_server_cert_not_after: Some(1_830_297_600),
+        ..status_info(true, true)
+    };
+    let s = format_status(Some(&next));
+    assert!(
+        s.text.contains(
+            "next server cert: expires 2028-01-01 00:00 UTC; it applies at the next OpenVPN start"
+        ),
+        "{}",
+        s.text
+    );
+
+    let s = format_status(None);
     assert!(!s.healthy);
     assert_eq!(s.text, "daemon: not running\nhealth: not healthy\n");
+}
 
-    assert!(format_status(Some(&json!({}))).is_err());
+#[test]
+fn status_info_wire_format() {
+    let info = status_info(true, true);
+    let v = serde_json::to_value(&info).unwrap();
+    assert!(v.get("next_server_cert_not_after").is_none());
+    assert_eq!(serde_json::from_value::<StatusInfo>(v).unwrap(), info);
 }

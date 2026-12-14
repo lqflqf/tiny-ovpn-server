@@ -19,7 +19,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::control::{self, Request};
+use crate::control::{self, ProfileChangeResult, Request, StatusInfo};
 use crate::db::{self, Profile, Session};
 use crate::paths::Paths;
 use crate::profiles;
@@ -210,78 +210,90 @@ pub struct Status {
 
 /// Get the server status from the daemon.
 pub async fn server_status(paths: &Paths) -> Result<Status> {
-    let data = match send(paths, &Request::Status).await? {
-        Reply::Done(v) => Some(v),
+    let info = match send(paths, &Request::Status).await? {
+        Reply::Done(v) => Some(
+            serde_json::from_value::<StatusInfo>(v).context("invalid status from the daemon")?,
+        ),
         Reply::DaemonDown => None,
     };
-    format_status(data.as_ref()).context("invalid status from the daemon")
+    Ok(format_status(info.as_ref()))
 }
 
 /// Make the `server status` output. `None` means that the daemon does not run.
-pub fn format_status(data: Option<&Value>) -> Result<Status> {
+pub fn format_status(info: Option<&StatusInfo>) -> Status {
     let mut lines: Vec<(&str, String)> = Vec::new();
-    let healthy = match data {
+    let healthy = match info {
         None => {
             lines.push(("daemon", "not running".into()));
             false
         }
-        Some(d) => {
-            let text = |k: &str| -> Result<String> {
-                d.get(k)
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .with_context(|| format!("field '{k}' is missing"))
-            };
-            let int = |k: &str| -> Result<i64> {
-                d.get(k)
-                    .and_then(Value::as_i64)
-                    .with_context(|| format!("field '{k}' is missing"))
-            };
-            let dco = d.get("dco").context("field 'dco' is missing")?;
-            let dco_active = dco.get("active").and_then(Value::as_bool).unwrap_or(false);
-            let dco_reason = dco.get("reason").and_then(Value::as_str).unwrap_or("");
-            let public_host = text("public_host")?;
+        Some(s) => {
             lines.push(("daemon", "running".into()));
-            lines.push(("version", text("version")?));
-            lines.push(("openvpn", text("openvpn")?));
+            lines.push(("version", s.version.clone()));
+            lines.push((
+                "openvpn",
+                if s.openvpn_running {
+                    "running"
+                } else {
+                    "stopped"
+                }
+                .into(),
+            ));
             lines.push((
                 "dco",
                 format!(
-                    "{} ({dco_reason})",
-                    if dco_active { "active" } else { "inactive" }
+                    "{} ({})",
+                    if s.dco.active { "active" } else { "inactive" },
+                    s.dco.reason
                 ),
             ));
-            lines.push(("dnsmasq", text("dnsmasq")?));
-            lines.push(("sessions", int("sessions")?.to_string()));
+            lines.push(("dnsmasq", s.dnsmasq.clone()));
+            lines.push(("sessions", s.sessions.to_string()));
             lines.push((
                 "public host",
-                if public_host.is_empty() {
+                if s.public_host.is_empty() {
                     "not set (run `tovpn config set server.public_host HOST`)".into()
                 } else {
-                    public_host
+                    s.public_host.clone()
                 },
             ));
             lines.push((
                 "server cert",
-                format!("expires {}", format_time(int("server_cert_not_after")?)),
+                format!("expires {}", format_time(s.server_cert_not_after)),
             ));
+            if let Some(next) = s.next_server_cert_not_after {
+                lines.push((
+                    "next server cert",
+                    format!(
+                        "expires {}; it applies at the next OpenVPN start",
+                        format_time(next)
+                    ),
+                ));
+            }
             lines.push((
                 "CA cert",
-                format!("expires {}", format_time(int("ca_not_after")?)),
+                format!("expires {}", format_time(s.ca_not_after)),
             ));
-            d.get("healthy").and_then(Value::as_bool).unwrap_or(false)
+            s.healthy
         }
     };
     lines.push((
         "health",
         if healthy { "healthy" } else { "not healthy" }.into(),
     ));
+    Status {
+        text: labeled(&lines),
+        healthy,
+    }
+}
+
+/// Make `label: value` lines with the values in one column.
+fn labeled(lines: &[(&str, String)]) -> String {
     let width = lines.iter().map(|(l, _)| l.len()).max().unwrap_or(0) + 1;
-    let text = lines
+    lines
         .iter()
         .map(|(label, value)| format!("{:width$} {value}\n", format!("{label}:")))
-        .collect();
-    Ok(Status { text, healthy })
+        .collect()
 }
 
 /// Send a request that needs the daemon. Return the response data.
@@ -320,7 +332,7 @@ fn days_from_str(value: &str) -> Result<i64, DaysError> {
     Ok(days)
 }
 
-fn plural(n: u64, word: &str) -> String {
+fn plural(n: usize, word: &str) -> String {
     if n == 1 {
         format!("1 {word}")
     } else {
@@ -436,11 +448,7 @@ pub fn profile_show(conn: &Connection, id: i64, now: i64) -> Result<String> {
         ("sessions", sessions.to_string()),
         ("note", p.note.unwrap_or_else(|| "-".into())),
     ]);
-    let width = lines.iter().map(|(l, _)| l.len()).max().unwrap_or(0) + 1;
-    Ok(lines
-        .iter()
-        .map(|(label, value)| format!("{:width$} {value}\n", format!("{label}:")))
-        .collect())
+    Ok(labeled(&lines))
 }
 
 /// Make the `.ovpn` file of a profile with one `<connection>` block for each
@@ -501,23 +509,19 @@ pub async fn profile_change(paths: &Paths, change: ProfileChange, id: i64) -> Re
         ProfileChange::Activate => Request::ProfileActivate { id },
         ProfileChange::Delete => Request::ProfileDelete { id },
     };
-    format_change(change, &daemon_request(paths, &req).await?)
+    format_change(change, daemon_request(paths, &req).await?)
 }
 
-fn format_change(change: ProfileChange, data: &Value) -> Result<String> {
-    let p: Profile = serde_json::from_value(
-        data.get("profile")
-            .cloned()
-            .context("field 'profile' is missing")?,
-    )
-    .context("invalid response from the daemon")?;
-    let n = data
-        .get("disconnected")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+fn format_change(change: ProfileChange, data: Value) -> Result<String> {
+    let r: ProfileChangeResult =
+        serde_json::from_value(data).context("invalid response from the daemon")?;
+    let p = &r.profile;
     let who = format!("Profile {} ({})", p.id, p.name);
-    let disconnected = format!("{} disconnected.", plural(n, "session"));
-    Ok(match change {
+    let disconnected = format!(
+        "The daemon sent a disconnect command to {}.",
+        plural(r.disconnected, "session")
+    );
+    let mut text = match change {
         ProfileChange::Renew => format!(
             "{who} renewed. It expires on {}. {disconnected}\n\
              Export the profile again and import it on all devices: the old file cannot connect now.\n",
@@ -532,7 +536,15 @@ fn format_change(change: ProfileChange, data: &Value) -> Result<String> {
             format!("{who} activated. The same .ovpn file can connect again.\n")
         }
         ProfileChange::Delete => format!("{who} deleted.\n"),
-    })
+    };
+    if r.not_disconnected > 0 {
+        text.push_str(&format!(
+            "Warning: the daemon cannot send a disconnect command to {}. \
+             Run `tovpn server restart` to disconnect all sessions.\n",
+            plural(r.not_disconnected, "session")
+        ));
+    }
+    Ok(text)
 }
 
 /// Output of `session list`.
@@ -603,7 +615,7 @@ fn format_bytes(n: i64) -> String {
 pub async fn session_kill(paths: &Paths, id: i64) -> Result<String> {
     daemon_request(paths, &Request::SessionKill { id }).await?;
     Ok(format!(
-        "Session {id} is disconnected. The client connects again in a few seconds.\n\
+        "The daemon sent a disconnect command to session {id}. The client connects again in a few seconds.\n\
          To stop a profile, use: tovpn profile deactivate <id>\n"
     ))
 }

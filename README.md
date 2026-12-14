@@ -160,8 +160,11 @@ tovpn server restart
 
 - `server status` shows the daemon state, the OpenVPN state, the DCO state and
   its reason, the dnsmasq state, the number of sessions and the expiry dates of
-  the server and CA certificates. The exit code is 0 only if the server is
-  healthy: OpenVPN and dnsmasq run. The Docker `HEALTHCHECK` uses this exit code.
+  the server and CA certificates. The server certificate is the one that the
+  running OpenVPN uses. If the daemon made a new server certificate, the line
+  `next server cert` shows its expiry: it applies at the next OpenVPN start.
+  The exit code is 0 only if the server is healthy: OpenVPN and dnsmasq run.
+  The Docker `HEALTHCHECK` uses this exit code.
 - `server restart` restarts OpenVPN. All sessions are disconnected. Use it to
   try DCO again after a fallback to userspace mode, for example after you
   installed the `ovpn` module on the host.
@@ -287,6 +290,9 @@ tovpn profile export 1 -o --proto tcp
 | Remove a profile | `profile deactivate <id>`, then `profile delete <id>` | The profile, its certificates, its keys and its sessions are deleted. The name can be used again. |
 
 - `delete` works only for an inactive profile.
+- `deactivate` and `renew` show the number of sessions that the daemon sent a
+  disconnect command to. If the daemon cannot send the command (for example,
+  OpenVPN restarts at that time), the output shows a warning.
 - `deactivate` puts the certificate in the CRL (reason `certificateHold`) and
   `activate` removes it. The daemon also checks the profile status at each
   connection.
@@ -307,7 +313,8 @@ ID  PROFILE  NAME   REAL ADDRESS       VPN IP      IN        OUT        CONNECTE
 42  1        alice  198.51.100.4:443   10.13.20.3  64.0 KiB  2.0 MiB    2026-12-07 10:30 UTC
 
 $ tovpn session kill 42
-Session 42 is disconnected. The client connects again in a few seconds.
+The daemon sent a disconnect command to session 42. The client connects again in a few seconds.
+To stop a profile, use: tovpn profile deactivate <id>
 ```
 
 - `session list` needs the daemon. `IN` is the data from the client, `OUT` is

@@ -1,23 +1,13 @@
 //! Profile operations that the daemon runs for the CLI: add, renew,
 //! deactivate, activate, delete, and the CRL.
 
-use std::sync::{Arc, Mutex, MutexGuard};
-
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use zeroize::Zeroizing;
 
-use crate::db::{self, NewCert, NewProfile, Profile};
+use crate::db::{self, DbWorker, NewCert, NewProfile, Profile};
 use crate::paths::Paths;
 use crate::pki;
-
-/// Shared DB connection.
-pub type Db = Arc<Mutex<Connection>>;
-
-/// Lock the shared DB connection.
-pub fn lock(db: &Db) -> Result<MutexGuard<'_, Connection>> {
-    db.lock().map_err(|_| anyhow!("the DB lock is poisoned"))
-}
 
 /// Maximum certificate lifetime for `--expires`.
 pub const MAX_DAYS: i64 = 3650;
@@ -187,19 +177,22 @@ fn check_name_free(conn: &Connection, name: &str) -> Result<()> {
 }
 
 /// Make a new profile with a client certificate and a tls-crypt-v2 client key.
-pub async fn add(db: &Db, paths: &Paths, openvpn: &str, req: &AddRequest) -> Result<Profile> {
-    let p = plan(req)?;
-    let keys = {
-        let conn = lock(db)?;
-        if let Some(name) = p.name {
-            check_name_free(&conn, name)?;
-        }
-        ca_keys(&conn)?
-    };
+pub async fn add(db: &DbWorker, paths: &Paths, openvpn: &str, req: AddRequest) -> Result<Profile> {
+    let days = plan(&req)?.days;
+    let name = req.name.clone();
+    let keys = db
+        .call(move |conn| {
+            if let Some(name) = &name {
+                check_name_free(conn, name)?;
+            }
+            ca_keys(conn)
+        })
+        .await?;
     let now = crate::now();
-    check_ca_expiry(keys.ca_not_after, now + p.days * 86_400, now)?;
+    check_ca_expiry(keys.ca_not_after, now + days * 86_400, now)?;
     let tc2 = pki::genkey_tls_crypt_v2_client(openvpn, &paths.run_dir, &keys.tc2_server).await?;
-    add_with_key(&*lock(db)?, &keys, req, &tc2)
+    db.call(move |conn| add_with_key(conn, &keys, &req, &tc2))
+        .await
 }
 
 /// Store a new profile. The caller made the tls-crypt-v2 client key.
@@ -273,20 +266,22 @@ fn active_profile(conn: &Connection, id: i64) -> Result<Profile> {
 /// Make a new certificate and tls-crypt-v2 key for an active profile. The old
 /// certificates become `superseded`. Return the profile and the old serials.
 pub async fn renew(
-    db: &Db,
+    db: &DbWorker,
     paths: &Paths,
     openvpn: &str,
     id: i64,
 ) -> Result<(Profile, Vec<String>)> {
-    let keys = {
-        let conn = lock(db)?;
-        active_profile(&conn, id)?;
-        ca_keys(&conn)?
-    };
+    let keys = db
+        .call(move |conn| {
+            active_profile(conn, id)?;
+            ca_keys(conn)
+        })
+        .await?;
     let now = crate::now();
     check_ca_expiry(keys.ca_not_after, now + pki::CLIENT_CERT_DAYS * 86_400, now)?;
     let tc2 = pki::genkey_tls_crypt_v2_client(openvpn, &paths.run_dir, &keys.tc2_server).await?;
-    renew_with_key(&*lock(db)?, &keys, id, &tc2)
+    db.call(move |conn| renew_with_key(conn, &keys, id, &tc2))
+        .await
 }
 
 /// Store a new certificate for an active profile. The caller made the

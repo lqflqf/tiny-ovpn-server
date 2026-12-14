@@ -1,29 +1,35 @@
-// ohmyrust:allow LARGE_FILE_LOC reason="the supervisor state machine is one unit; the tests are already in daemon/tests.rs"
 //! The `tovpn serve` daemon.
+//!
+//! The main loop starts and supervises OpenVPN, and handles the management
+//! events, the control requests and the maintenance. It does not wait for the
+//! DB: the DB thread ([`DbWorker`]) runs the DB jobs, and the tasks that wait
+//! for them send an [`Event`] back to the main loop.
 
-use std::collections::HashMap;
+mod auth;
+mod clients;
+mod ctl;
+mod maint;
+
 use std::os::fd::FromRawFd;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::Connection;
-use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
-use tokio::signal::unix::{Signal, SignalKind, signal};
-use tokio::sync::mpsc;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, error, info, trace, warn};
 
-use crate::control::{self, Incoming, Request, Response};
-use crate::db::{self, Session};
+pub use auth::{Decision, auth_decision, connect_decision};
+
+use crate::control::{self, Incoming, Response};
+use crate::db::{self, DbWorker};
 use crate::error::{fatal, is_fatal};
-use crate::mgmt::{self, ClientEvent, ClientEventKind, Message};
+use crate::mgmt::{self, ClientEventKind, Message};
 use crate::openvpn::{self, DcoState};
 use crate::orphan;
 use crate::paths::Paths;
-use crate::profiles::{self, Db, lock};
 use crate::{dnsmasq, fsutil, logging, pki, render, settings};
 
 /// Daemon options.
@@ -40,15 +46,31 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 const STOP_TIMEOUT: Duration = Duration::from_secs(6);
 const STABLE_RUN: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
 const DAY: Duration = Duration::from_secs(86_400);
 const DCO_MAX_FAILURES: u32 = 3;
-const SESSION_HISTORY_SECS: i64 = 30 * 86_400;
 const RUN_ID_KEY: &str = "run_id";
+
+/// External programs that the daemon runs. Tests use other programs.
+#[derive(Debug, Clone)]
+struct Tools {
+    openvpn: String,
+    nft: String,
+}
+
+impl Default for Tools {
+    fn default() -> Self {
+        Self {
+            openvpn: openvpn::OPENVPN_BIN.to_string(),
+            nft: "nft".to_string(),
+        }
+    }
+}
 
 /// Run the daemon until SIGTERM or SIGINT.
 pub async fn run(opts: Options, log: logging::Handle) -> Result<()> {
     fsutil::set_umask(0o077);
-    run_with(Paths::from_env(), opts, log, openvpn::OPENVPN_BIN).await
+    run_with(Paths::from_env(), opts, log, Tools::default()).await
 }
 
 /// Stop an orphaned OpenVPN and delete the key files. The s6 `finish` script runs this.
@@ -58,7 +80,7 @@ pub fn cleanup(paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-async fn run_with(paths: Paths, opts: Options, log: logging::Handle, bin: &str) -> Result<()> {
+async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tools) -> Result<()> {
     info!(version = crate::version(), "starting");
     check_run_dir(&paths)?;
     fsutil::ensure_dir(&paths.crl_dir, 0o755).map_err(|e| fatal(format!("{e:#}")))?;
@@ -70,40 +92,36 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, bin: &str) 
         .map_err(anyhow::Error::from)
         .and_then(|r| r)
         .map_err(|e| fatal(format!("cannot open the DB: {e:#}")))?;
-    let level = db::get_setting(&conn, settings::LOG_LEVEL)?;
+    let db = DbWorker::start(conn).map_err(|e| fatal(format!("{e:#}")))?;
+    let level = db.call(|c| db::get_setting(c, settings::LOG_LEVEL)).await?;
     if let Err(e) = log.set_level(&level) {
         warn!("{e:#}");
     }
-    let db: Db = Arc::new(Mutex::new(conn));
 
-    init_pki(&db, &paths, bin).await?;
-    renew_server_cert(&*lock(&db)?)?;
-    profiles::rebuild_crl(&*lock(&db)?, &paths).context("cannot write the CRL")?;
-    let upstreams = db::get_setting(&*lock(&db)?, settings::DNS_UPSTREAMS)?;
+    init_pki(&db, &paths, &tools.openvpn).await?;
+    let p = paths.clone();
+    let upstreams = db
+        .call(move |c| {
+            maint::renew_server_cert(c)?;
+            crate::profiles::rebuild_crl(c, &p).context("cannot write the CRL")?;
+            db::get_setting(c, settings::DNS_UPSTREAMS)
+        })
+        .await?;
     dnsmasq::write_servers(&paths, &upstreams).context("cannot write the dnsmasq servers file")?;
+    // Tell s6 that the daemon is ready only after the control socket exists.
+    let listener = control::listen(&paths.ctl_sock())?;
     notify_ready(opts.notify_fd);
 
     let (ctl_tx, ctl_rx) = mpsc::channel(32);
-    control::serve(control::listen(&paths.ctl_sock())?, ctl_tx);
-
-    let mut daemon = Daemon {
-        paths,
-        db,
-        log,
-        bin: bin.to_string(),
-        run_id: 0,
-        mgmt: None,
-        child: None,
-        dco: DcoState::default(),
-        dco_failures: 0,
-        disable_dco: false,
-        running_server_not_after: None,
-        last_crl: Instant::now(),
-        crl_failed: false,
-        last_purge: Instant::now() - DAY,
-    };
-    let result = daemon.main_loop(ctl_rx).await;
-    let _ = fsutil::remove_if_exists(&daemon.paths.ctl_sock());
+    control::serve(listener, ctl_tx);
+    let shutdown = shutdown_on_signal()?;
+    let (mut daemon, events_rx) = Daemon::new(paths, db, log, tools);
+    let result = daemon
+        .main_loop(Inputs::new(ctl_rx, events_rx, shutdown))
+        .await;
+    if let Err(e) = fsutil::remove_if_exists(&daemon.paths.ctl_sock()) {
+        debug!("{e:#}");
+    }
     info!("stopped");
     result
 }
@@ -129,40 +147,26 @@ fn check_run_dir(paths: &Paths) -> Result<()> {
     fsutil::ensure_dir(dir, 0o700).map_err(|e| fatal(format!("{e:#}")))
 }
 
-async fn init_pki(db: &Db, paths: &Paths, bin: &str) -> Result<()> {
-    if db::pki_get(&*lock(db)?)?.is_some() {
+async fn init_pki(db: &DbWorker, paths: &Paths, bin: &str) -> Result<()> {
+    if db.call(|c| Ok(db::pki_get(c)?.is_some())).await? {
         return Ok(());
     }
     info!("empty DB: making the CA, the server certificate and the tls-crypt-v2 server key");
     let ca = pki::generate_ca()?;
     let srv = pki::issue_server(&ca.cert_pem, &ca.key_pem)?;
     let tc2 = pki::genkey_tls_crypt_v2_server(bin, &paths.run_dir).await?;
-    db::pki_insert(
-        &*lock(db)?,
-        &db::PkiRow {
-            ca_cert: ca.cert_pem,
-            ca_key: ca.key_pem,
-            server_cert: srv.cert_pem,
-            server_key: srv.key_pem,
-            server_not_after: srv.not_after,
-            tls_crypt_v2_server_key: tc2,
-            crl_number: 0,
-        },
-    )
-    .map_err(|e| fatal(format!("cannot store the PKI: {e:#}")))
-}
-
-/// Make a new server certificate if the current one expires in 30 days or less.
-/// Return true if a new certificate was made.
-fn renew_server_cert(conn: &Connection) -> Result<bool> {
-    let row = db::pki_get(conn)?.context("the PKI is not initialized")?;
-    if row.server_not_after - crate::now() > pki::SERVER_RENEW_DAYS * 86_400 {
-        return Ok(false);
-    }
-    let srv = pki::issue_server(&row.ca_cert, &row.ca_key)?;
-    db::pki_update_server(conn, &srv.cert_pem, &srv.key_pem, srv.not_after)?;
-    info!("made a new server certificate; it applies at the next OpenVPN start");
-    Ok(true)
+    let row = db::PkiRow {
+        ca_cert: ca.cert_pem,
+        ca_key: ca.key_pem,
+        server_cert: srv.cert_pem,
+        server_key: srv.key_pem,
+        server_not_after: srv.not_after,
+        tls_crypt_v2_server_key: tc2,
+        crl_number: 0,
+    };
+    db.call(move |c| db::pki_insert(c, &row))
+        .await
+        .map_err(|e| fatal(format!("cannot store the PKI: {e:#}")))
 }
 
 fn notify_ready(fd: Option<i32>) {
@@ -177,6 +181,29 @@ fn notify_ready(fd: Option<i32>) {
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     if let Err(e) = std::io::Write::write_all(&mut file, b"\n") {
         warn!("cannot write to the readiness file descriptor: {e}");
+    }
+}
+
+/// Watch SIGTERM and SIGINT. The value changes to true at the first signal.
+fn shutdown_on_signal() -> Result<watch::Receiver<bool>> {
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = sigterm.recv() => {}
+            _ = sigint.recv() => {}
+        }
+        tx.send_replace(true);
+    });
+    Ok(rx)
+}
+
+/// Wait until a shutdown is requested. A closed channel also requests a
+/// shutdown, because no signal can arrive after that.
+async fn shutdown_requested(rx: &mut watch::Receiver<bool>) {
+    if rx.wait_for(|stop| *stop).await.is_err() {
+        debug!("the shutdown channel is closed");
     }
 }
 
@@ -195,14 +222,14 @@ fn remove_key_files(paths: &Paths) {
     }
 }
 
-async fn apply_nft() -> Result<()> {
-    let mut child = Command::new("nft")
+async fn apply_nft(nft: &str) -> Result<()> {
+    let mut child = Command::new(nft)
         .args(["-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .context("cannot run nft")?;
+        .with_context(|| format!("cannot run {nft}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(render::nft_ruleset().as_bytes()).await?;
     }
@@ -215,79 +242,56 @@ async fn apply_nft() -> Result<()> {
     }
     Ok(())
 }
-
-/// Result of the certificate check for a client.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Decision {
-    Allow {
-        profile_id: i64,
-        profile_name: String,
-        serial: String,
+/// A result that a task sends back to the main loop.
+enum Event {
+    /// The check of a CONNECT is done.
+    Connect {
+        run_id: i64,
+        cid: u64,
+        kid: u64,
+        real: Option<String>,
+        check: clients::Check<(Decision, String)>,
     },
-    Deny(String),
+    /// The check of a REAUTH is done.
+    Reauth {
+        run_id: i64,
+        cid: u64,
+        kid: u64,
+        check: clients::Check<Decision>,
+    },
+    /// A control task is done.
+    Ctl {
+        reply: oneshot::Sender<Response>,
+        result: Result<ctl::Outcome>,
+    },
+    /// The maintenance is done.
+    Maintenance(maint::Report),
 }
 
-/// Check the client certificate from the management environment against the DB.
-pub fn auth_decision(
-    conn: &Connection,
-    env: &HashMap<String, String>,
-    now: i64,
-) -> Result<Decision> {
-    let get = |k: &str| env.get(k).map(String::as_str).unwrap_or("");
-    let serial = pki::normalize_hex(get("tls_serial_hex_0"));
-    let fp = pki::normalize_fingerprint(get("tls_digest_sha256_0"));
-    if get("tls_serial_hex_0").is_empty() && fp.is_empty() {
-        return Ok(Decision::Deny("no client certificate".into()));
-    }
-    let Some(cert) = db::cert_lookup(conn, &serial, &fp)? else {
-        return Ok(Decision::Deny("unknown certificate".into()));
-    };
-    if cert.status != "active" {
-        return Ok(Decision::Deny(format!("certificate is {}", cert.status)));
-    }
-    if cert.not_after <= now {
-        return Ok(Decision::Deny("certificate has expired".into()));
-    }
-    let Some(profile) = db::profile_by_id(conn, cert.profile_id)? else {
-        return Ok(Decision::Deny("unknown profile".into()));
-    };
-    if profile.status != "active" {
-        return Ok(Decision::Deny(format!("profile is {}", profile.status)));
-    }
-    if profile.expires_at <= now {
-        return Ok(Decision::Deny("profile has expired".into()));
-    }
-    let cn = get("common_name");
-    if !cn.is_empty() && cn != profile.id.to_string() {
-        return Ok(Decision::Deny(
-            "common name does not match the profile".into(),
-        ));
-    }
-    Ok(Decision::Allow {
-        profile_id: profile.id,
-        profile_name: profile.name,
-        serial: cert.serial,
-    })
+/// The inputs of the main loop.
+struct Inputs {
+    ctl_rx: mpsc::Receiver<Incoming>,
+    events_rx: mpsc::Receiver<Event>,
+    shutdown: watch::Receiver<bool>,
+    maint: tokio::time::Interval,
 }
 
-/// Check a new client ([`auth_decision`]) and get its `data-ciphers` list
-/// from `server.data_cipher`. A stored value that is not valid is an error,
-/// so the daemon denies the client for a short time.
-pub fn connect_decision(
-    conn: &Connection,
-    env: &HashMap<String, String>,
-    now: i64,
-) -> Result<(Decision, String)> {
-    let preferred = db::get_setting(conn, settings::DATA_CIPHER)?;
-    let ciphers = settings::data_ciphers(&preferred)
-        .with_context(|| format!("invalid value of {}", settings::DATA_CIPHER))?;
-    Ok((auth_decision(conn, env, now)?, ciphers))
-}
-
-enum Check<T> {
-    Done(T),
-    /// The DB did not answer in time, or failed.
-    Unavailable(String),
+impl Inputs {
+    fn new(
+        ctl_rx: mpsc::Receiver<Incoming>,
+        events_rx: mpsc::Receiver<Event>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Self {
+        let first = tokio::time::Instant::now() + MAINTENANCE_INTERVAL;
+        let mut maint = tokio::time::interval_at(first, MAINTENANCE_INTERVAL);
+        maint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self {
+            ctl_rx,
+            events_rx,
+            shutdown,
+            maint,
+        }
+    }
 }
 
 enum Exit {
@@ -299,9 +303,10 @@ enum Exit {
 
 struct Daemon {
     paths: Paths,
-    db: Db,
+    db: DbWorker,
     log: logging::Handle,
-    bin: String,
+    tools: Tools,
+    events: mpsc::Sender<Event>,
     run_id: i64,
     mgmt: Option<mgmt::Connection>,
     child: Option<openvpn::Child>,
@@ -314,36 +319,59 @@ struct Daemon {
     /// True if the last CRL write after a profile change failed. The hourly
     /// maintenance then writes the CRL again.
     crl_failed: bool,
-    last_purge: Instant,
+    /// Time of the last deletion of old sessions. `None`: not done yet.
+    last_purge: Option<Instant>,
+    /// True while a maintenance task runs.
+    maint_running: bool,
 }
 
 impl Daemon {
-    async fn main_loop(&mut self, mut ctl_rx: mpsc::Receiver<Incoming>) -> Result<()> {
-        let mut sigterm = signal(SignalKind::terminate())?;
-        let mut sigint = signal(SignalKind::interrupt())?;
-        let mut maint = tokio::time::interval(Duration::from_secs(3600));
-        maint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        maint.tick().await;
+    fn new(
+        paths: Paths,
+        db: DbWorker,
+        log: logging::Handle,
+        tools: Tools,
+    ) -> (Self, mpsc::Receiver<Event>) {
+        let (events, events_rx) = mpsc::channel(64);
+        let daemon = Self {
+            paths,
+            db,
+            log,
+            tools,
+            events,
+            run_id: 0,
+            mgmt: None,
+            child: None,
+            dco: DcoState::default(),
+            dco_failures: 0,
+            disable_dco: false,
+            running_server_not_after: None,
+            last_crl: Instant::now(),
+            crl_failed: false,
+            last_purge: None,
+            maint_running: false,
+        };
+        (daemon, events_rx)
+    }
+
+    async fn main_loop(&mut self, mut inputs: Inputs) -> Result<()> {
         let mut backoff = Duration::from_secs(1);
         loop {
             let started = Instant::now();
-            let exit = match self.start_openvpn().await {
-                Ok((mgmt_rx, dco_rx)) => {
-                    self.supervise(
-                        mgmt_rx,
-                        dco_rx,
-                        &mut ctl_rx,
-                        &mut sigterm,
-                        &mut sigint,
-                        &mut maint,
-                    )
-                    .await
-                }
-                Err(e) if is_fatal(&e) => {
+            // A shutdown request stops the start-up, so that the daemon
+            // stops before the s6 `timeout-kill`.
+            let start = tokio::select! {
+                r = self.start_openvpn() => Some(r),
+                () = shutdown_requested(&mut inputs.shutdown) => None,
+            };
+            let exit = match start {
+                None => Exit::Shutdown,
+                Some(Ok((mgmt_rx, dco_rx))) => self.supervise(mgmt_rx, dco_rx, &mut inputs).await,
+                Some(Err(e)) if is_fatal(&e) => {
                     self.stop_openvpn(false).await;
                     return Err(e);
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     error!("cannot start OpenVPN: {e:#}");
                     Exit::ChildExited("start failed".into())
                 }
@@ -377,10 +405,7 @@ impl Daemon {
                 seconds = backoff.as_secs(),
                 "waiting before the next OpenVPN start"
             );
-            if self
-                .wait(backoff, &mut ctl_rx, &mut sigterm, &mut sigint)
-                .await
-            {
+            if self.wait(backoff, &mut inputs).await {
                 info!("stopping");
                 return Ok(());
             }
@@ -388,26 +413,24 @@ impl Daemon {
         }
     }
 
-    /// Wait, but answer control requests. Return true on SIGTERM or SIGINT.
-    async fn wait(
-        &mut self,
-        delay: Duration,
-        ctl_rx: &mut mpsc::Receiver<Incoming>,
-        sigterm: &mut Signal,
-        sigint: &mut Signal,
-    ) -> bool {
+    /// Wait, but answer control requests. Return true on a shutdown request.
+    async fn wait(&mut self, delay: Duration, inputs: &mut Inputs) -> bool {
         let sleep = tokio::time::sleep(delay);
         tokio::pin!(sleep);
         loop {
             tokio::select! {
-                _ = &mut sleep => return false,
-                Some(inc) = ctl_rx.recv() => {
-                    if self.on_ctl(inc).await {
+                () = &mut sleep => return false,
+                Some(inc) = inputs.ctl_rx.recv() => {
+                    if self.on_ctl(inc) {
                         return false;
                     }
                 }
-                _ = sigterm.recv() => return true,
-                _ = sigint.recv() => return true,
+                // OpenVPN starts again after the wait, so a restart request
+                // from the maintenance has no effect here.
+                Some(ev) = inputs.events_rx.recv() => {
+                    self.on_event(ev).await;
+                }
+                () = shutdown_requested(&mut inputs.shutdown) => return true,
             }
         }
     }
@@ -438,7 +461,10 @@ impl Daemon {
         let pid_file = self.paths.pid_file();
         tokio::task::spawn_blocking(move || orphan::kill_orphan(&pid_file)).await??;
 
-        let row = db::pki_get(&*lock(&self.db)?)?.context("the PKI is not initialized")?;
+        let row = self
+            .db
+            .call(|c| db::pki_get(c)?.context("the PKI is not initialized"))
+            .await?;
         let p = &self.paths;
         fsutil::atomic_write(&p.ca_cert(), row.ca_cert.as_bytes(), 0o600)?;
         fsutil::atomic_write(&p.server_cert(), row.server_cert.as_bytes(), 0o600)?;
@@ -452,17 +478,20 @@ impl Daemon {
         fsutil::atomic_write(&p.server_conf(), conf.as_bytes(), 0o600)?;
 
         openvpn::delete_iface(crate::TUN_DEV).await?;
-        apply_nft()
+        apply_nft(&self.tools.nft)
             .await
             .map_err(|e| fatal(format!("cannot load the nftables rules: {e:#}")))?;
 
-        {
-            let conn = lock(&self.db)?;
-            self.run_id = db::next_counter(&conn, RUN_ID_KEY)?;
-            let closed = db::sessions_close_all(&conn, crate::now())?;
-            if closed > 0 {
-                debug!(closed, "closed sessions of the previous OpenVPN run");
-            }
+        let (run_id, closed) = self
+            .db
+            .call(|c| {
+                let run_id = db::next_counter(c, RUN_ID_KEY)?;
+                Ok((run_id, db::sessions_close_all(c, crate::now())?))
+            })
+            .await?;
+        self.run_id = run_id;
+        if closed > 0 {
+            debug!(closed, "closed sessions of the previous OpenVPN run");
         }
 
         info!(
@@ -470,11 +499,18 @@ impl Daemon {
             dco_allowed = !self.disable_dco,
             "starting OpenVPN"
         );
-        let child = openvpn::spawn(&self.bin, &self.paths.server_conf())?;
+        let child = openvpn::spawn(&self.tools.openvpn, &self.paths.server_conf())?;
         let recent = child.recent.clone();
+        let mut exited = child.exited.clone();
         self.child = Some(child);
-        let (mut conn, rx) =
-            mgmt::Connection::connect(&self.paths.mgmt_sock(), MGMT_CONNECT_TIMEOUT).await?;
+        // Stop at once if OpenVPN stops before its management socket is ready.
+        let mgmt_sock = self.paths.mgmt_sock();
+        let (mut conn, rx) = tokio::select! {
+            r = mgmt::Connection::connect(&mgmt_sock, MGMT_CONNECT_TIMEOUT) => r?,
+            status = exit_status(&mut exited) => {
+                bail!("OpenVPN stopped during start-up ({status})");
+            }
+        };
         conn.send("bytecount 60").await?;
         conn.send("hold release").await?;
         self.mgmt = Some(conn);
@@ -495,10 +531,7 @@ impl Daemon {
         &mut self,
         mut mgmt_rx: mpsc::Receiver<Message>,
         mut dco_rx: mpsc::Receiver<DcoState>,
-        ctl_rx: &mut mpsc::Receiver<Incoming>,
-        sigterm: &mut Signal,
-        sigint: &mut Signal,
-        maint: &mut tokio::time::Interval,
+        inputs: &mut Inputs,
     ) -> Exit {
         let Some(mut exited) = self.child.as_ref().map(|c| c.exited.clone()) else {
             return Exit::ChildExited("not started".into());
@@ -523,12 +556,14 @@ impl Daemon {
                         return Exit::MgmtLost;
                     }
                 },
-                r = exited.wait_for(Option::is_some) => {
-                    let status = r.ok().and_then(|s| s.clone()).unwrap_or_default();
-                    return Exit::ChildExited(status);
+                status = exit_status(&mut exited) => return Exit::ChildExited(status),
+                Some(inc) = inputs.ctl_rx.recv() => {
+                    if self.on_ctl(inc) {
+                        return Exit::Restart;
+                    }
                 }
-                Some(inc) = ctl_rx.recv() => {
-                    if self.on_ctl(inc).await {
+                Some(ev) = inputs.events_rx.recv() => {
+                    if self.on_event(ev).await {
                         return Exit::Restart;
                     }
                 }
@@ -536,13 +571,8 @@ impl Daemon {
                     info!(active = state.active, reason = %state.reason, "DCO state");
                     self.dco = state;
                 }
-                _ = maint.tick() => {
-                    if self.maintenance().await {
-                        return Exit::Restart;
-                    }
-                }
-                _ = sigterm.recv() => return Exit::Shutdown,
-                _ = sigint.recv() => return Exit::Shutdown,
+                _ = inputs.maint.tick() => self.start_maintenance(),
+                () = shutdown_requested(&mut inputs.shutdown) => return Exit::Shutdown,
             }
         }
     }
@@ -552,448 +582,118 @@ impl Daemon {
         if let Some(mut child) = self.child.take()
             && !child.has_exited()
         {
-            {
-                let mut asked = false;
-                if graceful && let Some(m) = self.mgmt.as_mut() {
-                    asked = m.send("signal SIGTERM").await.is_ok();
-                }
-                if !asked {
-                    child.signal(libc::SIGTERM);
-                }
-                if !child.wait_exit(STOP_TIMEOUT).await {
-                    warn!("OpenVPN did not stop in time; sending SIGKILL");
-                    child.signal(libc::SIGKILL);
-                    child.wait_exit(Duration::from_secs(2)).await;
-                }
+            let mut asked = false;
+            if graceful && let Some(m) = self.mgmt.as_mut() {
+                asked = m.send("signal SIGTERM").await.is_ok();
+            }
+            if !asked {
+                child.signal(libc::SIGTERM);
+            }
+            if !child.wait_exit(STOP_TIMEOUT).await {
+                warn!("OpenVPN did not stop in time; sending SIGKILL");
+                child.signal(libc::SIGKILL);
+                child.wait_exit(Duration::from_secs(2)).await;
             }
         }
         self.mgmt = None;
         self.dco = DcoState::default();
         remove_key_files(&self.paths);
-        match lock(&self.db).and_then(|c| db::sessions_close_all(&c, crate::now())) {
+        match self
+            .db
+            .call(|c| db::sessions_close_all(c, crate::now()))
+            .await
+        {
             Ok(0) => {}
             Ok(n) => debug!(closed = n, "closed the sessions of the stopped OpenVPN"),
             Err(e) => warn!("cannot close the sessions: {e:#}"),
         }
     }
 
-    async fn send(&mut self, cmd: &str) {
-        match self.mgmt.as_mut() {
-            Some(m) => {
-                if let Err(e) = m.send(cmd).await {
-                    warn!("cannot send a management command: {e:#}");
-                }
-            }
-            None => debug!("no management connection; command not sent"),
+    /// Send a management command. If the write fails, close the management
+    /// connection: it is not usable now. OpenVPN then restarts.
+    async fn send(&mut self, cmd: &str) -> Result<()> {
+        let Some(m) = self.mgmt.as_mut() else {
+            bail!("OpenVPN has no management connection");
+        };
+        if let Err(e) = m.send(cmd).await {
+            self.mgmt = None;
+            return Err(e.context("cannot send a management command; closing the connection"));
         }
+        Ok(())
     }
 
-    /// Authorize a new client and send its `data-ciphers` list. Return
-    /// false if the command was not sent. If the write fails, the management
-    /// connection is closed and not used again. OpenVPN then restarts, and
-    /// the daemon closes all sessions.
-    async fn send_client_auth(&mut self, cid: u64, kid: u64, ciphers: &str) -> bool {
-        let Some(m) = self.mgmt.as_mut() else {
-            debug!("no management connection; command not sent");
-            return false;
-        };
-        if let Err(e) = m.send_client_auth(cid, kid, ciphers).await {
-            warn!(cid, "{e:#}; closing the management connection");
-            self.mgmt = None;
-            return false;
+    /// Send a management command. Log an error.
+    async fn send_logged(&mut self, cmd: &str) {
+        if let Err(e) = self.send(cmd).await {
+            warn!("{e:#}");
         }
-        true
     }
 
     async fn on_mgmt(&mut self, msg: Message) {
+        let run_id = self.run_id;
         match msg {
             Message::Client(ev) => match ev.kind {
-                ClientEventKind::Connect => self.on_connect(ev).await,
-                ClientEventKind::Reauth => self.on_reauth(ev).await,
-                ClientEventKind::Established => self.on_established(&ev),
-                ClientEventKind::Disconnect => self.on_disconnect(&ev),
+                ClientEventKind::Connect => self.on_connect(ev),
+                ClientEventKind::Reauth => self.on_reauth(ev),
+                ClientEventKind::Established => self.on_established(&ev).await,
+                ClientEventKind::Disconnect => self.on_disconnect(&ev).await,
             },
             Message::ByteCount {
                 cid,
                 bytes_in,
                 bytes_out,
             } => {
-                if let Err(e) = lock(&self.db)
-                    .and_then(|c| db::session_bytes(&c, self.run_id, cid, bytes_in, bytes_out))
-                {
-                    warn!("cannot store byte counts: {e:#}");
-                }
+                self.db
+                    .submit("store the byte counts", move |c| {
+                        db::session_bytes(c, run_id, cid, bytes_in, bytes_out)
+                    })
+                    .await;
             }
-            Message::Hold(_) => self.send("hold release").await,
+            Message::Hold(_) => self.send_logged("hold release").await,
             Message::Error(e) => warn!("management error: {e}"),
             Message::Success(s) => trace!("management: {s}"),
             Message::Info(s) | Message::Other(s) => trace!("management: {s}"),
         }
     }
 
-    /// Run a DB check of a client in a blocking task, with a time limit.
-    async fn check<T: Send + 'static>(
-        &self,
-        ev: &ClientEvent,
-        f: fn(&Connection, &HashMap<String, String>, i64) -> Result<T>,
-    ) -> Check<T> {
-        let db = self.db.clone();
-        let env = ev.env.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            let conn = lock(&db)?;
-            f(&conn, &env, crate::now())
-        });
-        match tokio::time::timeout(AUTH_TIMEOUT, task).await {
-            Err(_) => Check::Unavailable("database timeout".into()),
-            Ok(Err(e)) => Check::Unavailable(format!("internal error: {e}")),
-            Ok(Ok(Err(e))) => Check::Unavailable(format!("database error: {e:#}")),
-            Ok(Ok(Ok(d))) => Check::Done(d),
+    /// Handle an event. Return true if OpenVPN must restart.
+    async fn on_event(&mut self, ev: Event) -> bool {
+        match ev {
+            Event::Connect {
+                run_id,
+                cid,
+                kid,
+                real,
+                check,
+            } => self.on_connect_done(run_id, cid, kid, real, check).await,
+            Event::Reauth {
+                run_id,
+                cid,
+                kid,
+                check,
+            } => self.on_reauth_done(run_id, cid, kid, check).await,
+            Event::Ctl { reply, result } => {
+                let response = self.on_ctl_done(result).await;
+                ctl::send_reply(reply, response);
+            }
+            Event::Maintenance(report) => return self.on_maintenance_done(report),
         }
-    }
-
-    async fn on_connect(&mut self, ev: ClientEvent) {
-        let kid = ev.kid.unwrap_or(0);
-        let real = addr(&ev, "untrusted_ip", "untrusted_port");
-        match self.check(&ev, connect_decision).await {
-            Check::Done((
-                Decision::Allow {
-                    profile_id,
-                    profile_name,
-                    serial,
-                },
-                ciphers,
-            )) => {
-                let stored = lock(&self.db).and_then(|c| {
-                    db::session_open(
-                        &c,
-                        self.run_id,
-                        ev.cid,
-                        profile_id,
-                        &serial,
-                        real.as_deref(),
-                        crate::now(),
-                    )
-                });
-                if let Err(e) = stored {
-                    warn!("cannot store the session: {e:#}");
-                    self.send(&mgmt::cmd_client_deny(ev.cid, kid, "database error", true))
-                        .await;
-                    return;
-                }
-                if !self.send_client_auth(ev.cid, kid, &ciphers).await {
-                    return;
-                }
-                info!(
-                    profile = %profile_name,
-                    real = real.as_deref().unwrap_or("-"),
-                    cid = ev.cid,
-                    %ciphers,
-                    "client connected"
-                );
-            }
-            Check::Done((Decision::Deny(reason), _)) => {
-                info!(real = real.as_deref().unwrap_or("-"), %reason, "client denied");
-                self.send(&mgmt::cmd_client_deny(ev.cid, kid, &reason, false))
-                    .await;
-            }
-            Check::Unavailable(reason) => {
-                warn!(%reason, "client denied for a short time");
-                self.send(&mgmt::cmd_client_deny(ev.cid, kid, &reason, true))
-                    .await;
-            }
-        }
-    }
-
-    async fn on_reauth(&mut self, ev: ClientEvent) {
-        let kid = ev.kid.unwrap_or(0);
-        match self.check(&ev, auth_decision).await {
-            Check::Done(Decision::Allow { .. }) => {
-                self.send(&mgmt::cmd_client_auth(ev.cid, kid)).await;
-            }
-            Check::Done(Decision::Deny(reason)) => {
-                info!(cid = ev.cid, %reason, "client denied at re-authentication");
-                self.send(&mgmt::cmd_client_deny(ev.cid, kid, &reason, false))
-                    .await;
-                self.send(&mgmt::cmd_client_kill(ev.cid, true)).await;
-            }
-            Check::Unavailable(reason) => {
-                // The session was authorized before. Keep it.
-                warn!(cid = ev.cid, %reason, "cannot check the client at re-authentication; keeping the session");
-                self.send(&mgmt::cmd_client_auth(ev.cid, kid)).await;
-            }
-        }
-    }
-
-    fn on_established(&self, ev: &ClientEvent) {
-        let vpn_ip = ev.env("ifconfig_pool_remote_ip");
-        let real = addr(ev, "trusted_ip", "trusted_port");
-        let r = lock(&self.db).and_then(|c| {
-            db::session_established(&c, self.run_id, ev.cid, vpn_ip, real.as_deref())
-        });
-        if let Err(e) = r {
-            warn!("cannot update the session: {e:#}");
-        }
-        debug!(
-            cid = ev.cid,
-            vpn_ip = vpn_ip.unwrap_or("-"),
-            "client established"
-        );
-    }
-
-    fn on_disconnect(&self, ev: &ClientEvent) {
-        let bytes = match (
-            ev.env("bytes_received").and_then(|v| v.parse().ok()),
-            ev.env("bytes_sent").and_then(|v| v.parse().ok()),
-        ) {
-            (Some(i), Some(o)) => Some((i, o)),
-            _ => None,
-        };
-        match lock(&self.db)
-            .and_then(|c| db::session_close(&c, self.run_id, ev.cid, crate::now(), bytes))
-        {
-            Ok(true) => info!(cid = ev.cid, "client disconnected"),
-            Ok(false) => debug!(cid = ev.cid, "disconnect of a client without a session"),
-            Err(e) => warn!("cannot close the session: {e:#}"),
-        }
-    }
-
-    /// Send `client-kill` to the sessions of the current OpenVPN run. Return their number.
-    // ohmyrust:allow RAW_BOOL_PARAM reason="private method; halt adds the HALT keyword of client-kill"
-    async fn kill_sessions(&mut self, sessions: Vec<Session>, halt: bool) -> usize {
-        let mut n = 0;
-        for s in sessions {
-            if s.run_id == self.run_id {
-                self.send(&mgmt::cmd_client_kill(s.mgmt_cid, halt)).await;
-                n += 1;
-            }
-        }
-        n
-    }
-
-    /// Answer a control request. Return true if OpenVPN must restart.
-    async fn on_ctl(&mut self, inc: Incoming) -> bool {
-        debug!(request = ?inc.request, "control request");
-        let restart = matches!(inc.request, Request::ServerRestart);
-        let response = match self.handle(inc.request).await {
-            Ok(r) => r,
-            Err(e) => Response::err(format!("{e:#}")),
-        };
-        if inc.reply.send(response).is_err() {
-            debug!("the control client closed the connection before the reply");
-        }
-        restart
-    }
-
-    async fn handle(&mut self, req: Request) -> Result<Response> {
-        Ok(match req {
-            Request::Status => Response::ok(self.status().await?),
-            Request::ServerRestart => {
-                self.disable_dco = false;
-                self.dco_failures = 0;
-                Response::ok(json!({"restarting": true}))
-            }
-            Request::SettingChanged(key) => {
-                self.setting_changed(&key).await?;
-                Response::ok(json!({"key": key}))
-            }
-            Request::ProfileAdd {
-                name,
-                expires_days,
-                note,
-            } => {
-                let req = profiles::AddRequest {
-                    name,
-                    days: expires_days,
-                    note,
-                };
-                let p = profiles::add(&self.db, &self.paths, &self.bin, &req).await?;
-                info!(id = p.id, profile = %p.name, "profile added");
-                Response::ok(&p)
-            }
-            Request::ProfileRenew { id } => {
-                let (p, old) = profiles::renew(&self.db, &self.paths, &self.bin, id).await?;
-                info!(id, profile = %p.name, "profile renewed");
-                let n = self
-                    .after_crl_change(|conn| {
-                        let mut out = Vec::new();
-                        for serial in &old {
-                            out.extend(db::sessions_open(conn, None, Some(serial))?);
-                        }
-                        Ok(out)
-                    })
-                    .await?;
-                Response::ok(json!({"profile": p, "disconnected": n}))
-            }
-            Request::ProfileDeactivate { id } => {
-                let p = profiles::deactivate(&*lock(&self.db)?, id)?;
-                info!(id, profile = %p.name, "profile deactivated");
-                let n = self
-                    .after_crl_change(|conn| db::sessions_open(conn, Some(id), None))
-                    .await?;
-                Response::ok(json!({"profile": p, "disconnected": n}))
-            }
-            Request::ProfileActivate { id } => {
-                let p = profiles::activate(&*lock(&self.db)?, id)?;
-                info!(id, profile = %p.name, "profile activated");
-                self.after_crl_change(|_| Ok(Vec::new())).await?;
-                Response::ok(json!({"profile": p, "disconnected": 0}))
-            }
-            Request::ProfileDelete { id } => {
-                let p = profiles::delete(&*lock(&self.db)?, id)?;
-                info!(id, profile = %p.name, "profile deleted");
-                self.after_crl_change(|_| Ok(Vec::new())).await?;
-                Response::ok(json!({"profile": p, "disconnected": 0}))
-            }
-            Request::SessionList { profile } => {
-                let conn = lock(&self.db)?;
-                if let Some(id) = profile {
-                    profiles::get(&conn, id)?;
-                }
-                Response::ok(db::sessions_open(&conn, profile, None)?)
-            }
-            Request::SessionKill { id } => {
-                let s = db::session_by_id(&*lock(&self.db)?, id)?
-                    .with_context(|| format!("no session {id}"))?;
-                if s.disconnected_at.is_some() || s.run_id != self.run_id {
-                    bail!("session {id} is not active");
-                }
-                self.send(&mgmt::cmd_client_kill(s.mgmt_cid, false)).await;
-                info!(session = id, profile = %s.profile_name, "session kicked");
-                Response::ok(json!({"killed": id}))
-            }
-        })
-    }
-
-    /// After a DB change that changes the CRL: write the CRL, then disconnect
-    /// the affected sessions with HALT. Return the number of disconnected sessions.
-    ///
-    /// The sessions are disconnected also if the CRL write fails, because the
-    /// DB change is committed and the client-auth check uses the DB.
-    async fn after_crl_change(
-        &mut self,
-        sessions: impl FnOnce(&Connection) -> Result<Vec<Session>>,
-    ) -> Result<usize> {
-        let (crl, list) = {
-            let conn = lock(&self.db)?;
-            let crl = profiles::rebuild_crl(&conn, &self.paths);
-            match &crl {
-                Ok(()) => {
-                    self.last_crl = Instant::now();
-                    self.crl_failed = false;
-                }
-                Err(e) => {
-                    error!("cannot write the CRL: {e:#}; the daemon tries again in one hour");
-                    self.crl_failed = true;
-                }
-            }
-            (crl, sessions(&conn)?)
-        };
-        let n = self.kill_sessions(list, true).await;
-        crl.with_context(|| {
-            format!(
-                "the change is saved and {n} session(s) are disconnected, but the daemon \
-                 cannot write the CRL. It tries again in one hour"
-            )
-        })?;
-        Ok(n)
-    }
-
-    async fn setting_changed(&mut self, key: &str) -> Result<()> {
-        match key {
-            settings::LOG_LEVEL => {
-                let level = db::get_setting(&*lock(&self.db)?, key)?;
-                self.log.set_level(&level)?;
-                info!(%level, "log level changed");
-            }
-            settings::DNS_UPSTREAMS => {
-                let upstreams = db::get_setting(&*lock(&self.db)?, key)?;
-                dnsmasq::write_servers(&self.paths, &upstreams)?;
-                dnsmasq::reload(&self.paths.dnsmasq_service).await?;
-                info!(%upstreams, "DNS upstream servers changed");
-            }
-            settings::DATA_CIPHER => {
-                info!("data cipher preference changed; it applies to new connections");
-            }
-            k if settings::find(k).is_some() => {
-                debug!(key = k, "setting applies at the next profile export");
-            }
-            _ => bail!("unknown setting '{key}'"),
-        }
-        Ok(())
-    }
-
-    async fn status(&self) -> Result<serde_json::Value> {
-        let (pki_row, sessions, public_host) = {
-            let conn = lock(&self.db)?;
-            (
-                db::pki_get(&conn)?.context("the PKI is not initialized")?,
-                db::sessions_open(&conn, None, None)?.len(),
-                db::get_setting(&conn, settings::PUBLIC_HOST)?,
-            )
-        };
-        let openvpn_running =
-            self.mgmt.is_some() && self.child.as_ref().is_some_and(|c| !c.has_exited());
-        let dnsmasq_state = dnsmasq::state(&self.paths.dnsmasq_service).await;
-        Ok(json!({
-            "version": crate::version(),
-            "openvpn": if openvpn_running { "running" } else { "stopped" },
-            "dco": self.dco,
-            "dnsmasq": dnsmasq_state,
-            "sessions": sessions,
-            "server_cert_not_after": pki_row.server_not_after,
-            "ca_not_after": pki::cert_not_after(&pki_row.ca_cert)?,
-            "public_host": public_host,
-            "healthy": openvpn_running && dnsmasq_state == "up",
-        }))
-    }
-
-    /// Hourly jobs. Return true if OpenVPN must restart.
-    async fn maintenance(&mut self) -> bool {
-        match self.maintenance_inner() {
-            Ok(restart) => restart,
-            Err(e) => {
-                error!("maintenance failed: {e:#}");
-                false
-            }
-        }
-    }
-
-    fn maintenance_inner(&mut self) -> Result<bool> {
-        let conn = lock(&self.db)?;
-        let now = crate::now();
-        if self.crl_failed || self.last_crl.elapsed() >= DAY {
-            profiles::rebuild_crl(&conn, &self.paths)?;
-            self.last_crl = Instant::now();
-            self.crl_failed = false;
-            debug!("signed a new CRL");
-        }
-        if self.last_purge.elapsed() >= DAY {
-            let n = db::sessions_purge(&conn, now - SESSION_HISTORY_SECS)?;
-            self.last_purge = Instant::now();
-            debug!(deleted = n, "deleted old sessions");
-        }
-        renew_server_cert(&conn)?;
-        let row = db::pki_get(&conn)?.context("the PKI is not initialized")?;
-        if let Some(running) = self.running_server_not_after
-            && running - now <= pki::SERVER_FORCE_RESTART_DAYS * 86_400
-            && row.server_not_after > running
-        {
-            warn!(
-                "the server certificate of OpenVPN expires soon; restarting OpenVPN to use the new one"
-            );
-            return Ok(true);
-        }
-        Ok(false)
+        false
     }
 }
 
-fn addr(ev: &ClientEvent, ip: &str, port: &str) -> Option<String> {
-    let ip = ev.env(ip)?;
-    Some(match ev.env(port) {
-        Some(p) => format!("{ip}:{p}"),
-        None => ip.to_string(),
-    })
+/// Wait until OpenVPN stops. Return its exit status text.
+async fn exit_status(exited: &mut watch::Receiver<Option<String>>) -> String {
+    // Copy the value, so that the borrow of the channel ends here.
+    exited
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|s| s.clone())
+        .unwrap_or_default()
 }
 
+#[cfg(test)]
+mod loop_tests;
 #[cfg(test)]
 mod tests;
