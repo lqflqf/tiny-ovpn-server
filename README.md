@@ -66,7 +66,7 @@ image on the same OpenVPN version.
 
 ## Configuration
 
-There is one environment variable:
+This environment variable sets the location of the database:
 
 | Variable | Default | Use |
 |---|---|---|
@@ -88,6 +88,30 @@ certificate and the tls-crypt-v2 server key. It also gets the public IPv4
 address of the host from `https://ifconfig.me/ip` (through IPv4 only). It uses
 this address as the value and the default value of `server.public_host`. If the
 request fails, `server.public_host` stays empty and the log shows a warning.
+
+### First values from the environment
+
+An environment variable can give the first value of a setting. The name is
+`TOVPN_`, then the key in uppercase with `_` for `.`:
+
+| Variable | Setting |
+|---|---|
+| `TOVPN_SERVER_PUBLIC_HOST` | `server.public_host` |
+| `TOVPN_SERVER_UDP_PORT` | `server.udp_port` |
+| `TOVPN_SERVER_TCP_PORT` | `server.tcp_port` |
+| `TOVPN_SERVER_DATA_CIPHER` | `server.data_cipher` |
+| `TOVPN_DNS_UPSTREAMS` | `dns.upstreams` |
+| `TOVPN_LOG_LEVEL` | `log.level` |
+
+- The daemon uses these variables only when it makes the database. After
+  that, the database has the values: change them with `tovpn config set`. If
+  the database exists, the log tells that the variables are not used.
+- With `TOVPN_SERVER_PUBLIC_HOST`, the daemon does not ask ifconfig.me. The
+  value is also the default value of `server.public_host`.
+- For the other settings, `config reset` sets the built-in default, not the
+  value from the variable.
+- The daemon checks each value as `config set` does. If a value is not valid,
+  the container stops with exit code 100. An empty variable is ignored.
 
 ### Settings commands
 

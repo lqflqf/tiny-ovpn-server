@@ -85,14 +85,25 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tool
     check_run_dir(&paths)?;
     fsutil::ensure_dir(&paths.crl_dir, 0o755).map_err(|e| fatal(format!("{e:#}")))?;
     fsutil::ensure_dir(&paths.dnsmasq_dir, 0o755).map_err(|e| fatal(format!("{e:#}")))?;
+    let seeds =
+        settings::seeds_from(|name| std::env::var(name).ok()).map_err(|e| fatal(format!("{e}")))?;
+    let seed_names: Vec<String> = seeds.iter().map(|(k, _)| settings::env_name(k)).collect();
     // A new DB asks ifconfig.me for the public address, so do not block the runtime.
     let db_path = paths.db();
-    let conn = tokio::task::spawn_blocking(move || db::open(&db_path))
+    let opened = tokio::task::spawn_blocking(move || db::open(&db_path, &seeds))
         .await
         .map_err(anyhow::Error::from)
         .and_then(|r| r)
         .map_err(|e| fatal(format!("cannot open the DB: {e:#}")))?;
-    let db = DbWorker::start(conn).map_err(|e| fatal(format!("{e:#}")))?;
+    if opened.created && !seed_names.is_empty() {
+        info!(variables = %seed_names.join(","), "new DB: used the settings from the environment");
+    } else if !seed_names.is_empty() {
+        info!(
+            variables = %seed_names.join(","),
+            "the DB exists, so the settings from the environment are not used; use `tovpn config set`"
+        );
+    }
+    let db = DbWorker::start(opened.conn).map_err(|e| fatal(format!("{e:#}")))?;
     let level = db.call(|c| db::get_setting(c, settings::LOG_LEVEL)).await?;
     if let Err(e) = log.set_level(&level) {
         warn!("{e:#}");

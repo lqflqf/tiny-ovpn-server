@@ -179,6 +179,37 @@ pub fn data_ciphers(preferred: &str) -> Option<String> {
     Some(list.join(":"))
 }
 
+/// Name of the environment variable that gives the first value of a
+/// setting: `TOVPN_`, then the key in uppercase with `_` for `.`. For
+/// example, `server.udp_port` gives `TOVPN_SERVER_UDP_PORT`.
+pub fn env_name(key: &str) -> String {
+    format!("TOVPN_{}", key.to_ascii_uppercase().replace('.', "_"))
+}
+
+/// The first values of the settings from the environment ([`env_name`]).
+/// `get` reads one variable. An empty variable is ignored. Return the values
+/// in normal form, in registry order.
+pub fn seeds_from(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<(&'static str, String)>, SettingError> {
+    let mut out = Vec::new();
+    for def in SETTINGS {
+        let name = env_name(def.key);
+        let Some(value) = get(&name).filter(|v| !v.trim().is_empty()) else {
+            continue;
+        };
+        let value = validate(def.key, &value).map_err(|e| match e {
+            SettingError::InvalidValue { reason, .. } => SettingError::InvalidValue {
+                key: name.clone(),
+                reason,
+            },
+            other => other,
+        })?;
+        out.push((def.key, value));
+    }
+    Ok(out)
+}
+
 /// Parse the `dns.upstreams` value.
 pub fn parse_upstreams(value: &str) -> Vec<Ipv4Addr> {
     value
@@ -238,6 +269,38 @@ mod tests {
         let name = |last: usize| format!("{0}.{0}.{0}.{1}", label(63), label(last));
         assert!(is_hostname(&name(61)));
         assert!(!is_hostname(&name(62)));
+    }
+
+    #[test]
+    fn seeds_from_the_environment() {
+        assert_eq!(env_name(UDP_PORT), "TOVPN_SERVER_UDP_PORT");
+        assert_eq!(env_name(DNS_UPSTREAMS), "TOVPN_DNS_UPSTREAMS");
+        let env = |vars: &[(&str, &str)]| {
+            let vars: Vec<(String, String)> = vars
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |name: &str| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        };
+        assert_eq!(seeds_from(env(&[])).unwrap(), Vec::new());
+        assert_eq!(
+            seeds_from(env(&[
+                ("TOVPN_LOG_LEVEL", "DEBUG"),
+                ("TOVPN_SERVER_PUBLIC_HOST", "VPN.example.com"),
+                ("TOVPN_SERVER_TCP_PORT", " "),
+                ("TOVPN_DATA_DIR", "/x"),
+            ]))
+            .unwrap(),
+            vec![
+                (PUBLIC_HOST, "vpn.example.com".to_string()),
+                (LOG_LEVEL, "debug".to_string()),
+            ]
+        );
+        let err = seeds_from(env(&[("TOVPN_SERVER_UDP_PORT", "0")])).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid value for TOVPN_SERVER_UDP_PORT: use a port from 1 to 65535"
+        );
     }
 
     #[test]

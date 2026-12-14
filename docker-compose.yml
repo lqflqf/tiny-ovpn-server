@@ -24,6 +24,12 @@ services:
       # change the host port here and the setting.
       - "1194:443/udp"
       - "443:443/tcp"
+    # Optional: first values of the settings. They apply only when the daemon
+    # makes the database. See "First values from the environment" in README.md.
+    # environment:
+    #   TOVPN_SERVER_PUBLIC_HOST: vpn.example.com
+    #   TOVPN_SERVER_UDP_PORT: "1194"
+    #   TOVPN_SERVER_TCP_PORT: "443"
     volumes:
       - ./data:/data
     tmpfs:

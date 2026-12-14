@@ -81,14 +81,24 @@ CREATE TABLE state (
 );
 "#;
 
+/// An open DB.
+#[derive(Debug)]
+pub struct Opened {
+    pub conn: Connection,
+    /// True if this call made the DB.
+    pub created: bool,
+}
+
 /// Open the DB, create the data directory, write the schema and seed the settings.
 ///
-/// If the DB is new, set `server.public_host` to the public IPv4 address from
-/// ifconfig.me. This can take some seconds and blocks the thread.
+/// If the DB is new, store the values in `seeds` (key and value in normal
+/// form, see [`settings::seeds_from`]). If `seeds` has no
+/// `server.public_host`, set it to the public IPv4 address from ifconfig.me.
+/// This can take some seconds and blocks the thread.
 ///
 /// The caller must set the umask to 077 before it calls this function.
-pub fn open(path: &Path) -> Result<Connection> {
-    open_with(path, detect_public_host)
+pub fn open(path: &Path, seeds: &[(&'static str, String)]) -> Result<Opened> {
+    open_with(path, seeds, detect_public_host)
 }
 
 fn detect_public_host() -> Option<String> {
@@ -108,7 +118,11 @@ fn detect_public_host() -> Option<String> {
 }
 
 /// Like [`open`], but `detect` gives the public host for a new DB.
-pub fn open_with(path: &Path, detect: impl FnOnce() -> Option<String>) -> Result<Connection> {
+pub fn open_with(
+    path: &Path,
+    seeds: &[(&'static str, String)],
+    detect: impl FnOnce() -> Option<String>,
+) -> Result<Opened> {
     if let Some(dir) = path.parent() {
         crate::fsutil::ensure_dir(dir, 0o700)?;
     }
@@ -118,13 +132,13 @@ pub fn open_with(path: &Path, detect: impl FnOnce() -> Option<String>) -> Result
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    init(&conn, detect)?;
+    let created = init(&conn, seeds, detect)?;
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.as_os_str().to_owned();
         p.push(suffix);
         crate::fsutil::chmod_if_exists(Path::new(&p), 0o600)?;
     }
-    Ok(conn)
+    Ok(Opened { conn, created })
 }
 
 /// Open a DB that the daemon made. Do not create or seed it.
@@ -152,7 +166,7 @@ pub fn open_existing(path: &Path) -> Result<Connection> {
 pub fn open_in_memory() -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    init(&conn, || None)?;
+    init(&conn, &[], || None)?;
     Ok(conn)
 }
 
@@ -162,18 +176,32 @@ fn schema_version(conn: &Connection) -> Result<usize> {
 }
 
 /// Write the schema to a new DB and seed the settings in one transaction.
+/// Return true if the DB is new.
 ///
-/// For a new DB, call `detect` before the transaction, and store the public
-/// host in the same transaction. If the process stops before the commit, the
-/// DB stays at version 0 and the next start tries again.
-fn init(conn: &Connection, detect: impl FnOnce() -> Option<String>) -> Result<()> {
+/// For a new DB, store the `seeds`. If they have no public host, call
+/// `detect` before the transaction. Store the public host in the same
+/// transaction. If the process stops before the commit, the DB stays at
+/// version 0 and the next start tries again.
+fn init(
+    conn: &Connection,
+    seeds: &[(&'static str, String)],
+    detect: impl FnOnce() -> Option<String>,
+) -> Result<bool> {
     let version = schema_version(conn)?;
     let is_new = match version {
         0 => true,
         SCHEMA_VERSION => false,
         v => bail!("the DB schema version {v} is not supported"),
     };
-    let host = if is_new { detect() } else { None };
+    let seeded_host = seeds
+        .iter()
+        .find(|(k, _)| *k == settings::PUBLIC_HOST)
+        .map(|(_, v)| v.clone());
+    let host = if is_new {
+        seeded_host.or_else(detect)
+    } else {
+        None
+    };
     let tx = conn.unchecked_transaction()?;
     if is_new {
         tx.execute_batch(SCHEMA)
@@ -181,11 +209,16 @@ fn init(conn: &Connection, detect: impl FnOnce() -> Option<String>) -> Result<()
         tx.pragma_update(None, "user_version", SCHEMA_VERSION as i64)?;
     }
     seed_settings(&tx)?;
+    if is_new {
+        for (key, value) in seeds.iter().filter(|(k, _)| *k != settings::PUBLIC_HOST) {
+            set_setting(&tx, key, value)?;
+        }
+    }
     if let Some(host) = host {
         init_public_host(&tx, &host)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(is_new)
 }
 
 fn seed_settings(conn: &Connection) -> Result<()> {
