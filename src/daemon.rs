@@ -482,7 +482,7 @@ impl Daemon {
         let Some(child) = self.child.as_ref() else {
             return;
         };
-        if self.disable_dco || !openvpn::has_dco_error(&child.recent_lines()) {
+        if self.disable_dco || !openvpn::has_dco_error(&child.recent.snapshot()) {
             return;
         }
         self.dco_failures += 1;

@@ -21,24 +21,43 @@ const RECENT_LINES: usize = 64;
 /// Log line from OpenVPN when the kernel has no DCO module.
 const DCO_MISSING_NOTE: &str = "Kernel support for ovpn-dco missing";
 
-/// A running OpenVPN process.
-pub struct Child {
-    pub pid: u32,
-    /// `Some(status text)` when the process has stopped.
-    pub exited: watch::Receiver<Option<String>>,
-    /// Recent log lines.
-    pub recent: Arc<Mutex<VecDeque<String>>>,
-}
+/// After OpenVPN stops, wait this long for its last output lines.
+const LOG_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
-impl Child {
-    /// Copy of the recent log lines.
-    pub fn recent_lines(&self) -> Vec<String> {
-        self.recent
+/// The last [`RECENT_LINES`] log lines of OpenVPN. Clones share the lines.
+#[derive(Debug, Clone, Default)]
+pub struct RecentLines(Arc<Mutex<VecDeque<String>>>);
+
+impl RecentLines {
+    fn push(&self, line: String) {
+        if let Ok(mut r) = self.0.lock() {
+            if r.len() == RECENT_LINES {
+                r.pop_front();
+            }
+            r.push_back(line);
+        }
+    }
+
+    /// Copy of the lines, oldest first.
+    pub fn snapshot(&self) -> Vec<String> {
+        self.0
             .lock()
             .map(|r| r.iter().cloned().collect())
             .unwrap_or_default()
     }
+}
 
+/// A running OpenVPN process.
+pub struct Child {
+    pub pid: u32,
+    /// `Some(status text)` when the process has stopped. Then `recent`
+    /// contains the last output lines.
+    pub exited: watch::Receiver<Option<String>>,
+    /// Recent log lines.
+    pub recent: RecentLines,
+}
+
+impl Child {
     /// Return true if the process has stopped.
     pub fn has_exited(&self) -> bool {
         self.exited.borrow().is_some()
@@ -79,12 +98,13 @@ pub fn spawn(openvpn: &str, conf: &Path) -> Result<Child> {
         .spawn()
         .with_context(|| format!("cannot start {openvpn}"))?;
     let pid = child.id().context("OpenVPN has no process ID")?;
-    let recent = Arc::new(Mutex::new(VecDeque::with_capacity(RECENT_LINES)));
+    let recent = RecentLines::default();
+    let mut forwarders = Vec::new();
     if let Some(out) = child.stdout.take() {
-        tokio::spawn(forward_lines(out, recent.clone()));
+        forwarders.push(tokio::spawn(forward_lines(out, recent.clone())));
     }
     if let Some(err) = child.stderr.take() {
-        tokio::spawn(forward_lines(err, recent.clone()));
+        forwarders.push(tokio::spawn(forward_lines(err, recent.clone())));
     }
     let (tx, exited) = watch::channel(None);
     tokio::spawn(async move {
@@ -92,6 +112,19 @@ pub fn spawn(openvpn: &str, conf: &Path) -> Result<Child> {
             Ok(status) => describe(status),
             Err(e) => format!("wait failed: {e}"),
         };
+        // Read the last output lines before the exit is known, so that the
+        // daemon finds a DCO error in them.
+        let drained = tokio::time::timeout(LOG_DRAIN_TIMEOUT, async {
+            for f in forwarders {
+                if let Err(e) = f.await {
+                    tracing::debug!("OpenVPN output task failed: {e}");
+                }
+            }
+        })
+        .await;
+        if drained.is_err() {
+            tracing::debug!("the OpenVPN output did not end in time");
+        }
         tx.send_replace(Some(text));
     });
     Ok(Child {
@@ -110,19 +143,14 @@ fn describe(status: ExitStatus) -> String {
     }
 }
 
-async fn forward_lines(r: impl AsyncRead + Unpin, recent: Arc<Mutex<VecDeque<String>>>) {
+async fn forward_lines(r: impl AsyncRead + Unpin, recent: RecentLines) {
     let mut lines = BufReader::new(r).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         {
             let mut out = std::io::stdout().lock();
             let _ = writeln!(out, "openvpn {line}");
         }
-        if let Ok(mut r) = recent.lock() {
-            if r.len() == RECENT_LINES {
-                r.pop_front();
-            }
-            r.push_back(line);
-        }
+        recent.push(line);
     }
 }
 
@@ -154,11 +182,7 @@ impl Default for DcoState {
 
 /// Find the DCO state: wait until the interface exists, then read its type.
 // ohmyrust:allow RAW_BOOL_PARAM reason="the bool is the disable-dco state of the daemon, with the same name"
-pub async fn detect_dco(
-    dev: &str,
-    recent: Arc<Mutex<VecDeque<String>>>,
-    disabled: bool,
-) -> DcoState {
+pub async fn detect_dco(dev: &str, recent: RecentLines, disabled: bool) -> DcoState {
     let sys = Path::new("/sys/class/net").join(dev);
     for _ in 0..150 {
         if sys.exists() {
@@ -167,10 +191,7 @@ pub async fn detect_dco(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let kind = link_kind(dev).await;
-    let recent: Vec<String> = recent
-        .lock()
-        .map(|r| r.iter().cloned().collect())
-        .unwrap_or_default();
+    let recent = recent.snapshot();
     if kind.as_deref() == Some("ovpn") {
         return DcoState {
             active: true,
@@ -240,5 +261,34 @@ mod tests {
         assert!(has_dco_error(&err));
         let bind = vec!["TCP/UDP: Socket bind failed on local address [AF_INET]0.0.0.0:443: Address already in use".to_string()];
         assert!(!has_dco_error(&bind));
+    }
+
+    #[test]
+    fn recent_lines_keep_the_last_lines() {
+        let recent = RecentLines::default();
+        for i in 0..RECENT_LINES + 3 {
+            recent.clone().push(i.to_string());
+        }
+        let lines = recent.snapshot();
+        assert_eq!(lines.len(), RECENT_LINES);
+        assert_eq!(lines.first().map(String::as_str), Some("3"));
+    }
+
+    /// When the exit is known, the last output lines are in `recent`. The
+    /// script stops before its last line arrives.
+    #[tokio::test]
+    async fn exit_is_known_after_the_last_lines() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("openvpn");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n(sleep 0.2; echo 'ERROR: cannot create DCO interface') &\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = spawn(script.to_str().unwrap(), Path::new("/dev/null")).unwrap();
+        assert!(child.wait_exit(Duration::from_secs(10)).await);
+        assert!(has_dco_error(&child.recent.snapshot()));
     }
 }
