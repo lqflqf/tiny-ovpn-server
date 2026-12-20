@@ -441,6 +441,52 @@ async fn disconnect_after_connect_closes_the_session() {
     h.stop().await;
 }
 
+/// A DISCONNECT when the DB queue is full is not lost: the daemon closes
+/// the session when the queue has space again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_with_a_full_db_queue_closes_the_session() {
+    let h = start(true, false).await;
+    let mut m = h.accept().await;
+    let serial = h.serial().await;
+    m.client(">CLIENT:CONNECT,0,1", &serial).await;
+    m.expect("client-auth 0 1").await;
+
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let blocked =
+        h.db.enqueue(move |_| {
+            wait.recv()?;
+            Ok(())
+        })
+        .unwrap();
+    // The DB thread can take the first job from the queue before it blocks.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    while h.db.enqueue(|_| Ok(())).is_ok() {}
+    m.send(&[">CLIENT:DISCONNECT,0", ">CLIENT:ENV,END"]).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    release.send(()).unwrap();
+    db::worker::receive(blocked).await.unwrap();
+
+    let open = || {
+        h.db.call(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM sessions WHERE disconnected_at IS NULL",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+    };
+    let mut got = -1;
+    for _ in 0..150 {
+        got = open().await.unwrap();
+        if got == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(got, 0, "open sessions");
+    h.stop().await;
+}
+
 /// At a shutdown, a control request that runs gets its result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_waits_for_control_requests() {

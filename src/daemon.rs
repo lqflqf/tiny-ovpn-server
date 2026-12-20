@@ -56,6 +56,8 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// At an OpenVPN stop, wait this long for the DB to close the sessions.
 const CLOSE_SESSIONS_TIMEOUT: Duration = Duration::from_secs(1);
 const RUN_ID_KEY: &str = "run_id";
+/// Try again the session closes that did not fit in the DB queue at this interval.
+const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// External programs that the daemon runs. Tests use other programs.
 #[derive(Debug, Clone)]
@@ -291,6 +293,8 @@ struct Inputs {
     events_rx: mpsc::Receiver<Event>,
     shutdown: watch::Receiver<bool>,
     maint: tokio::time::Interval,
+    /// Ticks for the session closes that wait for space in the DB queue.
+    retry: tokio::time::Interval,
 }
 
 impl Inputs {
@@ -302,11 +306,14 @@ impl Inputs {
         let first = tokio::time::Instant::now() + MAINTENANCE_INTERVAL;
         let mut maint = tokio::time::interval_at(first, MAINTENANCE_INTERVAL);
         maint.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut retry = tokio::time::interval(RETRY_INTERVAL);
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         Self {
             ctl_rx,
             events_rx,
             shutdown,
             maint,
+            retry,
         }
     }
 }
@@ -338,6 +345,8 @@ struct Daemon {
     crl_failed: bool,
     /// Time of the last deletion of old sessions. `None`: not done yet.
     last_purge: Option<Instant>,
+    /// Session closes that did not fit in the DB queue.
+    pending_closes: Vec<clients::Close>,
     /// True while a maintenance task runs.
     maint_running: bool,
     /// Number of control tasks that did not send their result.
@@ -370,6 +379,7 @@ impl Daemon {
             last_crl: Instant::now(),
             crl_failed: false,
             last_purge: None,
+            pending_closes: Vec::new(),
             maint_running: false,
             ctl_pending: 0,
             settings_lock: Arc::default(),
@@ -628,6 +638,7 @@ impl Daemon {
                     self.dco = state;
                 }
                 _ = inputs.maint.tick() => self.start_maintenance(),
+                _ = inputs.retry.tick(), if !self.pending_closes.is_empty() => self.retry_closes(),
                 () = shutdown_requested(&mut inputs.shutdown) => return Exit::Shutdown,
             }
         }
@@ -707,9 +718,12 @@ impl Daemon {
                 cid,
                 bytes_in,
                 bytes_out,
-            } => self.db.submit("store the byte counts", move |c| {
-                db::session_bytes(c, run_id, cid, bytes_in, bytes_out)
-            }),
+            } => {
+                // A lost byte count is not important: the next one comes in 60 s.
+                self.db.submit("store the byte counts", move |c| {
+                    db::session_bytes(c, run_id, cid, bytes_in, bytes_out)
+                });
+            }
             Message::Hold(_) => self.send_logged("hold release").await,
             Message::Error(e) => warn!("management error: {e}"),
             Message::Success(s) => trace!("management: {s}"),

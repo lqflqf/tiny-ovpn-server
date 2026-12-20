@@ -16,6 +16,15 @@ use crate::mgmt::{self, ClientEvent};
 /// A DB job that runs after a check that did not end in time.
 type Cleanup = Box<dyn FnOnce(&Connection) -> Result<()> + Send>;
 
+/// A session close: a DISCONNECT event at time `at`, with the byte counts.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Close {
+    run_id: i64,
+    cid: u64,
+    at: i64,
+    bytes: Option<(u64, u64)>,
+}
+
 /// Result of a client check.
 pub(super) enum Check<T> {
     Done(T),
@@ -199,8 +208,7 @@ impl Daemon {
         });
     }
 
-    pub(super) fn on_disconnect(&self, ev: &ClientEvent) {
-        let (run_id, cid) = (self.run_id, ev.cid);
+    pub(super) fn on_disconnect(&mut self, ev: &ClientEvent) {
         let bytes = match (
             ev.env("bytes_received").and_then(|v| v.parse().ok()),
             ev.env("bytes_sent").and_then(|v| v.parse().ok()),
@@ -208,14 +216,51 @@ impl Daemon {
             (Some(i), Some(o)) => Some((i, o)),
             _ => None,
         };
+        let close = Close {
+            run_id: self.run_id,
+            cid: ev.cid,
+            at: crate::now(),
+            bytes,
+        };
+        if !self.submit_close(close) {
+            warn!(cid = ev.cid, "the daemon tries again to close the session");
+            self.pending_closes.push(close);
+        }
+    }
+
+    /// Put a session close in the DB queue. Return false if the queue is full.
+    fn submit_close(&self, close: Close) -> bool {
         self.db.submit("close the session", move |c| {
-            if db::session_close(c, run_id, cid, crate::now(), bytes)? {
+            let Close {
+                run_id,
+                cid,
+                at,
+                bytes,
+            } = close;
+            if db::session_close(c, run_id, cid, at, bytes)? {
                 info!(cid, "client disconnected");
             } else {
                 debug!(cid, "disconnect of a client without a session");
             }
             Ok(())
-        });
+        })
+    }
+
+    /// Try again the session closes that did not fit in the DB queue, in
+    /// order. Stop at the first close that does not fit.
+    pub(super) fn retry_closes(&mut self) {
+        let mut pending = std::mem::take(&mut self.pending_closes).into_iter();
+        while let Some(close) = pending.next() {
+            // Each OpenVPN start closes all sessions of the earlier runs.
+            if close.run_id != self.run_id {
+                continue;
+            }
+            if !self.submit_close(close) {
+                self.pending_closes.push(close);
+                self.pending_closes.extend(pending);
+                return;
+            }
+        }
     }
 }
 

@@ -68,8 +68,8 @@ impl DbWorker {
 
     /// Put `f` in the queue at once, without a wait, and do not wait for its
     /// result. Log an error with `what`, for example "close the session". If
-    /// the queue is full, the job is not done.
-    pub fn submit<F>(&self, what: &'static str, f: F)
+    /// the queue is full, the job is not done: return false.
+    pub fn submit<F>(&self, what: &'static str, f: F) -> bool
     where
         F: FnOnce(&Connection) -> Result<()> + Send + 'static,
     {
@@ -78,8 +78,12 @@ impl DbWorker {
                 tracing::warn!("cannot {what}: {e:#}");
             }
         });
-        if let Err(e) = self.tx.try_send(job) {
-            tracing::warn!("cannot {what}: {:#}", queue_error(e));
+        match self.tx.try_send(job) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("cannot {what}: {:#}", queue_error(e));
+                false
+            }
         }
     }
 }
