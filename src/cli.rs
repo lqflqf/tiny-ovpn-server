@@ -47,44 +47,21 @@ fn find(key: &str) -> Result<&'static SettingDef> {
 
 /// Output of `config list`.
 pub fn config_list(conn: &Connection) -> Result<String> {
-    let rows = db::list_settings(conn)?;
-    let show = |v: &str| {
-        if v.is_empty() {
-            "-".to_string()
-        } else {
-            v.to_string()
-        }
-    };
-    let table: Vec<[String; 4]> = rows
-        .into_iter()
-        .map(|r| [r.key, show(&r.value), show(&r.default_value), r.description])
-        .collect();
-    let header = [
-        "KEY".to_string(),
-        "VALUE".to_string(),
-        "DEFAULT".to_string(),
-        "DESCRIPTION".to_string(),
+    let show = |v: String| if v.is_empty() { "-".to_string() } else { v };
+    let mut rows = vec![
+        ["KEY", "VALUE", "DEFAULT", "DESCRIPTION"]
+            .map(String::from)
+            .to_vec(),
     ];
-    let mut width = [0usize; 3];
-    for row in std::iter::once(&header).chain(&table) {
-        for (w, cell) in width.iter_mut().zip(row) {
-            *w = (*w).max(cell.len());
-        }
+    for r in db::list_settings(conn)? {
+        rows.push(vec![
+            r.key,
+            show(r.value),
+            show(r.default_value),
+            r.description,
+        ]);
     }
-    let mut out = String::new();
-    for row in std::iter::once(&header).chain(&table) {
-        out.push_str(&format!(
-            "{:w0$}  {:w1$}  {:w2$}  {}\n",
-            row[0],
-            row[1],
-            row[2],
-            row[3],
-            w0 = width[0],
-            w1 = width[1],
-            w2 = width[2],
-        ));
-    }
-    Ok(out)
+    Ok(table(&rows))
 }
 
 /// Value of one setting.
@@ -481,7 +458,7 @@ pub fn profile_export(
     let tcp_port = port(settings::TCP_PORT)?;
     let keys = db::cert_active_keys(conn, id)?
         .with_context(|| format!("profile {id} has no active certificate"))?;
-    let pki = db::pki_get(conn)?.context("the PKI is not initialized")?;
+    let pki = db::pki_require(conn)?;
     let conf = render::client_conf(&ClientConf {
         profile_id: p.id,
         profile_name: &p.name,

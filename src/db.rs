@@ -257,18 +257,28 @@ pub struct SettingRow {
     pub description: String,
 }
 
-/// Get a setting value. Return the default value if the row is missing.
-pub fn get_setting(conn: &Connection, key: &str) -> Result<String> {
-    let def: &SettingDef =
-        settings::find(key).with_context(|| format!("unknown setting '{key}'"))?;
-    let value: Option<String> = conn
+/// The registry definition of a setting.
+fn setting_def(key: &str) -> Result<&'static SettingDef> {
+    settings::find(key).with_context(|| format!("unknown setting '{key}'"))
+}
+
+/// The value and the default value of a setting. Return the registry default
+/// for both if the row is missing.
+fn setting_values(conn: &Connection, key: &str) -> Result<(String, String)> {
+    let def = setting_def(key)?;
+    let row: Option<(String, String)> = conn
         .query_row(
-            "SELECT value FROM settings WHERE key = ?1",
+            "SELECT value, default_value FROM settings WHERE key = ?1",
             params![key],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(value.unwrap_or_else(|| def.default.to_string()))
+    Ok(row.unwrap_or_else(|| (def.default.to_string(), def.default.to_string())))
+}
+
+/// Get a setting value. Return the default value if the row is missing.
+pub fn get_setting(conn: &Connection, key: &str) -> Result<String> {
+    Ok(setting_values(conn, key)?.0)
 }
 
 /// Check and store a setting value. Return the stored (normal form) value.
@@ -276,7 +286,7 @@ pub fn get_setting(conn: &Connection, key: &str) -> Result<String> {
 /// A DB from an earlier version can have no row for a new setting. Then
 /// insert the row with the registry data.
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<String> {
-    let def = settings::find(key).with_context(|| format!("unknown setting '{key}'"))?;
+    let def = setting_def(key)?;
     let value = settings::validate(key, value)?;
     conn.execute(
         "INSERT INTO settings (key, value, default_value, value_type, description, updated_at)
@@ -297,15 +307,7 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<String> 
 /// Get the default value of a setting from the DB. Return the registry
 /// default if the row is missing.
 pub fn default_setting(conn: &Connection, key: &str) -> Result<String> {
-    let def = settings::find(key).with_context(|| format!("unknown setting '{key}'"))?;
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT default_value FROM settings WHERE key = ?1",
-            params![key],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(value.unwrap_or_else(|| def.default.to_string()))
+    Ok(setting_values(conn, key)?.1)
 }
 
 /// Set a setting back to its default value.
@@ -324,18 +326,26 @@ fn init_public_host(conn: &Connection, host: &str) -> Result<()> {
     Ok(())
 }
 
-/// All settings, in registry order.
+/// All settings, in registry order. A missing row gives the registry default.
 pub fn list_settings(conn: &Connection) -> Result<Vec<SettingRow>> {
-    let mut out = Vec::new();
-    for def in settings::SETTINGS {
-        out.push(SettingRow {
-            key: def.key.to_string(),
-            value: get_setting(conn, def.key)?,
-            default_value: default_setting(conn, def.key)?,
-            description: def.description.to_string(),
-        });
-    }
-    Ok(out)
+    let mut stmt = conn.prepare("SELECT key, value, default_value FROM settings")?;
+    let mut stored: std::collections::HashMap<String, (String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(settings::SETTINGS
+        .iter()
+        .map(|def| {
+            let (value, default_value) = stored
+                .remove(def.key)
+                .unwrap_or_else(|| (def.default.to_string(), def.default.to_string()));
+            SettingRow {
+                key: def.key.to_string(),
+                value,
+                default_value,
+                description: def.description.to_string(),
+            }
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -387,6 +397,11 @@ pub fn pki_get(conn: &Connection) -> Result<Option<PkiRow>> {
             },
         )
         .optional()?)
+}
+
+/// The `pki` row. Return an error if the PKI is not initialized.
+pub fn pki_require(conn: &Connection) -> Result<PkiRow> {
+    pki_get(conn)?.context("the PKI is not initialized")
 }
 
 pub fn pki_insert(conn: &Connection, row: &PkiRow) -> Result<()> {

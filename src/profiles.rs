@@ -92,7 +92,7 @@ fn ca_expiry(ca_not_after: i64, not_after: i64, now: i64) -> CaExpiry {
     if not_after <= ca_not_after {
         return CaExpiry::Ok;
     }
-    let max_days = (i128::from(ca_not_after) - i128::from(now)) / 86_400;
+    let max_days = (i128::from(ca_not_after) - i128::from(now)) / i128::from(crate::SECS_PER_DAY);
     if max_days < 1 {
         CaExpiry::CaExpired
     } else {
@@ -125,7 +125,7 @@ pub struct CaKeys {
 }
 
 fn ca_keys(conn: &Connection) -> Result<CaKeys> {
-    let pki = db::pki_get(conn)?.context("the PKI is not initialized")?;
+    let pki = db::pki_require(conn)?;
     Ok(CaKeys {
         ca_not_after: pki::cert_not_after(&pki.ca_cert)?,
         ca_cert: pki.ca_cert,
@@ -189,7 +189,7 @@ pub async fn add(db: &DbWorker, paths: &Paths, openvpn: &str, req: AddRequest) -
         })
         .await?;
     let now = crate::now();
-    check_ca_expiry(keys.ca_not_after, now + days * 86_400, now)?;
+    check_ca_expiry(keys.ca_not_after, now + days * crate::SECS_PER_DAY, now)?;
     let tc2 = pki::genkey_tls_crypt_v2_client(openvpn, &paths.run_dir, &keys.tc2_server).await?;
     db.call(move |conn| add_with_key(conn, &keys, &req, &tc2))
         .await
@@ -204,7 +204,7 @@ pub fn add_with_key(
 ) -> Result<Profile> {
     let p = plan(req)?;
     let now = crate::now();
-    check_ca_expiry(keys.ca_not_after, now + p.days * 86_400, now)?;
+    check_ca_expiry(keys.ca_not_after, now + p.days * crate::SECS_PER_DAY, now)?;
     let tx = conn.unchecked_transaction()?;
     if let Some(name) = p.name {
         check_name_free(&tx, name)?;
@@ -216,7 +216,7 @@ pub fn add_with_key(
         &NewProfile {
             name: p.name.unwrap_or(""),
             created_at: now,
-            expires_at: now + p.days * 86_400,
+            expires_at: now + p.days * crate::SECS_PER_DAY,
             note: p.note,
         },
     )?;
@@ -282,7 +282,7 @@ pub async fn renew(
         })
         .await?;
     let now = crate::now();
-    check_ca_expiry(keys.ca_not_after, now + days * 86_400, now)?;
+    check_ca_expiry(keys.ca_not_after, now + days * crate::SECS_PER_DAY, now)?;
     let tc2 = pki::genkey_tls_crypt_v2_client(openvpn, &paths.run_dir, &keys.tc2_server).await?;
     db.call(move |conn| renew_with_key(conn, &keys, id, days, &tc2))
         .await
@@ -299,7 +299,7 @@ pub fn renew_with_key(
 ) -> Result<(Profile, Vec<String>)> {
     validate_days(days)?;
     let now = crate::now();
-    check_ca_expiry(keys.ca_not_after, now + days * 86_400, now)?;
+    check_ca_expiry(keys.ca_not_after, now + days * crate::SECS_PER_DAY, now)?;
     let tx = conn.unchecked_transaction()?;
     let profile = active_profile(&tx, id)?;
     let issued = pki::issue_client(&keys.ca_cert, &keys.ca_key, &profile.id.to_string(), days)?;
@@ -355,7 +355,7 @@ pub fn delete(conn: &Connection, id: i64) -> Result<Profile> {
 
 /// Sign a new CRL and write it to `/run/openvpn/crl.pem`.
 pub fn rebuild_crl(conn: &Connection, paths: &Paths) -> Result<()> {
-    let pki_row = db::pki_get(conn)?.context("the PKI is not initialized")?;
+    let pki_row = db::pki_require(conn)?;
     let entries: Vec<pki::CrlEntry> = db::certs_for_crl(conn, crate::now())?
         .into_iter()
         .map(|c| pki::CrlEntry {

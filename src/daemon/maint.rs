@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rusqlite::Connection;
 use tracing::{debug, error, info, warn};
 
@@ -13,7 +13,7 @@ use crate::paths::Paths;
 use crate::{db, pki, profiles};
 
 /// Delete closed sessions after this time.
-const SESSION_HISTORY_SECS: i64 = 30 * 86_400;
+const SESSION_HISTORY_SECS: i64 = 30 * crate::SECS_PER_DAY;
 
 /// The jobs that are due.
 #[derive(Debug, Clone, Copy)]
@@ -77,8 +77,8 @@ pub(super) fn run_jobs(conn: &Connection, paths: &Paths, due: Due, now: i64) -> 
 /// Make a new server certificate if the current one expires in 30 days or less.
 /// Return true if a new certificate was made.
 pub(super) fn renew_server_cert(conn: &Connection) -> Result<bool> {
-    let row = db::pki_get(conn)?.context("the PKI is not initialized")?;
-    if row.server_not_after - crate::now() > pki::SERVER_RENEW_DAYS * 86_400 {
+    let row = db::pki_require(conn)?;
+    if row.server_not_after - crate::now() > pki::SERVER_RENEW_DAYS * crate::SECS_PER_DAY {
         return Ok(false);
     }
     let srv = pki::issue_server(&row.ca_cert, &row.ca_key)?;
@@ -93,8 +93,11 @@ fn restart_due(conn: &Connection, running: Option<i64>, now: i64) -> Result<bool
     let Some(running) = running else {
         return Ok(false);
     };
-    let row = db::pki_get(conn)?.context("the PKI is not initialized")?;
-    Ok(running - now <= pki::SERVER_FORCE_RESTART_DAYS * 86_400 && row.server_not_after > running)
+    let row = db::pki_require(conn)?;
+    Ok(
+        running - now <= pki::SERVER_FORCE_RESTART_DAYS * crate::SECS_PER_DAY
+            && row.server_not_after > running,
+    )
 }
 
 impl Daemon {

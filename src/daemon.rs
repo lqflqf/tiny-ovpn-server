@@ -49,7 +49,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(6);
 const STABLE_RUN: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
-const DAY: Duration = Duration::from_secs(86_400);
+const DAY: Duration = Duration::from_secs(crate::SECS_PER_DAY.unsigned_abs());
 const DCO_MAX_FAILURES: u32 = 3;
 /// At a shutdown, wait this long for the control requests that run.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -233,9 +233,7 @@ fn remove_key_files(paths: &Paths) {
         paths.server_conf(),
         paths.pid_file(),
     ] {
-        if let Err(e) = fsutil::remove_if_exists(&p) {
-            warn!("{e:#}");
-        }
+        fsutil::remove_file_logged(&p);
     }
 }
 
@@ -509,7 +507,7 @@ impl Daemon {
         let (row, subnet, mtu) = self
             .db
             .call(|c| {
-                let row = db::pki_get(c)?.context("the PKI is not initialized")?;
+                let row = db::pki_require(c)?;
                 Ok((
                     row,
                     db::get_setting(c, settings::VPN_SUBNET)?,

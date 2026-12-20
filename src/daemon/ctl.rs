@@ -218,7 +218,7 @@ pub(super) async fn status(ctx: Ctx, snap: Snapshot) -> Result<StatusInfo> {
     let (stored_not_after, ca_cert, sessions, public_host) = ctx
         .db
         .call(|conn| {
-            let row = db::pki_get(conn)?.context("the PKI is not initialized")?;
+            let row = db::pki_require(conn)?;
             Ok((
                 row.server_not_after,
                 row.ca_cert,
