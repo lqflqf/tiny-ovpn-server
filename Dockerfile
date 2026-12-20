@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Image of tiny-ovpn-server: OpenVPN, the tovpn daemon and dnsmasq under s6-overlay.
 
-ARG ALPINE_VERSION=3.24
+ARG ALPINE_VERSION=3.25
 # The same Rust version as rust-toolchain.toml.
 ARG RUST_VERSION=1.100.1
 # openvpn-bump.yml updates these two values. The SHA256 is of the tarball
