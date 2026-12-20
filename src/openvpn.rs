@@ -53,11 +53,16 @@ impl Child {
     /// Send a signal to the process.
     pub fn signal(&self, sig: libc::c_int) {
         if let Ok(pid) = libc::pid_t::try_from(self.pid) {
-            // SAFETY: kill has no memory safety requirements.
-            unsafe {
-                libc::kill(pid, sig);
-            }
+            send_signal(pid, sig);
         }
+    }
+}
+
+/// Send a signal to a process. Errors are ignored: the process can be gone.
+pub fn send_signal(pid: libc::pid_t, sig: libc::c_int) {
+    // SAFETY: kill has no memory safety requirements.
+    unsafe {
+        libc::kill(pid, sig);
     }
 }
 

@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 
+use crate::openvpn::send_signal;
+
 /// Stop an OpenVPN process that a previous daemon started (orphan).
 ///
 /// The PID comes from the OpenVPN pid file. Only a process named `openvpn` is
@@ -26,28 +28,25 @@ pub fn kill_orphan(pid_file: &Path) -> Result<bool> {
         return Ok(false);
     }
     tracing::warn!(pid, "stopping an orphaned OpenVPN process");
-    // SAFETY: kill has no memory safety requirements.
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
-    for _ in 0..30 {
-        if !is_openvpn(pid) {
+    for (sig, tries) in [(libc::SIGTERM, 30), (libc::SIGKILL, 10)] {
+        send_signal(pid, sig);
+        if wait_gone(pid, tries) {
             return Ok(true);
         }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    // SAFETY: kill has no memory safety requirements. `pid` is a positive pid_t
-    // from the PID file, and is_openvpn() showed that it is an OpenVPN process.
-    unsafe {
-        libc::kill(pid, libc::SIGKILL);
-    }
-    for _ in 0..10 {
-        if !is_openvpn(pid) {
-            return Ok(true);
-        }
-        std::thread::sleep(Duration::from_millis(100));
     }
     bail!("cannot stop the orphaned OpenVPN process {pid}")
+}
+
+/// Wait until `pid` is not an OpenVPN process. Examine it `tries` times,
+/// each 100 ms. Return false if it is still there.
+fn wait_gone(pid: libc::pid_t, tries: u32) -> bool {
+    for _ in 0..tries {
+        if !is_openvpn(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
 }
 
 fn is_openvpn(pid: libc::pid_t) -> bool {
