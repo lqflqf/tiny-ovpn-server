@@ -664,17 +664,27 @@ impl Daemon {
         }
     }
 
-    /// Send a management command. If the write fails, close the management
-    /// connection: it is not usable now. OpenVPN then restarts.
-    async fn send(&mut self, cmd: &str) -> Result<()> {
-        let Some(m) = self.mgmt.as_mut() else {
-            bail!("OpenVPN has no management connection");
-        };
-        if let Err(e) = m.send(cmd).await {
+    /// Run `write` on the management connection. Return `None` if there is
+    /// no connection. If the write fails, close the connection: it is not
+    /// usable now. OpenVPN then restarts, and the daemon closes all sessions.
+    async fn write_mgmt(
+        &mut self,
+        write: impl AsyncFnOnce(&mut mgmt::Connection) -> Result<()>,
+    ) -> Option<Result<()>> {
+        let m = self.mgmt.as_mut()?;
+        let result = write(m).await;
+        if result.is_err() {
             self.mgmt = None;
-            return Err(e.context("cannot send a management command; closing the connection"));
         }
-        Ok(())
+        Some(result)
+    }
+
+    /// Send a management command ([`Self::write_mgmt`]).
+    async fn send(&mut self, cmd: &str) -> Result<()> {
+        match self.write_mgmt(async |m| m.send(cmd).await).await {
+            None => bail!("OpenVPN has no management connection"),
+            Some(r) => r.context("cannot send a management command; closing the connection"),
+        }
     }
 
     /// Send a management command. Log an error.

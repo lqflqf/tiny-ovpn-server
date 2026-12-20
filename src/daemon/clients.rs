@@ -24,21 +24,21 @@ pub(super) enum Check<T> {
 }
 
 impl Daemon {
-    /// Authorize a new client and send its `data-ciphers` list. Return
-    /// false if the command was not sent. If the write fails, the management
-    /// connection is closed and not used again. OpenVPN then restarts, and
-    /// the daemon closes all sessions.
+    /// Authorize a new client and send its `data-ciphers` list
+    /// ([`Daemon::write_mgmt`]). Return false if the command was not sent.
     async fn send_client_auth(&mut self, cid: u64, kid: u64, ciphers: &str) -> bool {
-        let Some(m) = self.mgmt.as_mut() else {
-            debug!("no management connection; command not sent");
-            return false;
-        };
-        if let Err(e) = m.send_client_auth(cid, kid, ciphers).await {
-            warn!(cid, "{e:#}; closing the management connection");
-            self.mgmt = None;
-            return false;
+        let write = async |m: &mut mgmt::Connection| m.send_client_auth(cid, kid, ciphers).await;
+        match self.write_mgmt(write).await {
+            None => {
+                debug!("no management connection; command not sent");
+                false
+            }
+            Some(Err(e)) => {
+                warn!(cid, "{e:#}; closing the management connection");
+                false
+            }
+            Some(Ok(())) => true,
         }
-        true
     }
 
     /// Put a DB check of a client in the DB queue at once, so that it runs
