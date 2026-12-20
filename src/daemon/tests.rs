@@ -4,8 +4,9 @@ use rusqlite::Connection;
 
 use super::*;
 use crate::db::CertRow;
+use crate::profiles;
+pub(super) use crate::profiles::tests::pki_db;
 use crate::profiles::tests::{add_req, test_keys};
-use crate::{pki, profiles};
 
 /// A DB with profile 1 (`alice`). Return its active certificate.
 fn setup() -> (Connection, CertRow) {
@@ -110,27 +111,6 @@ fn connect_decision_gives_the_cipher_list() {
     .unwrap();
     let err = connect_decision(&conn, &env(&cli.serial, "1"), now).unwrap_err();
     assert!(err.to_string().contains("server.data_cipher"), "{err}");
-}
-
-/// A DB with a PKI. Return the CA keys.
-pub(super) fn pki_db() -> (Connection, profiles::CaKeys) {
-    let conn = db::open_in_memory().unwrap();
-    let keys = test_keys();
-    let srv = pki::issue_server(&keys.ca_cert, &keys.ca_key).unwrap();
-    db::pki_insert(
-        &conn,
-        &db::PkiRow {
-            ca_cert: keys.ca_cert.clone(),
-            ca_key: keys.ca_key.clone(),
-            server_cert: srv.cert_pem,
-            server_key: srv.key_pem,
-            server_not_after: srv.not_after,
-            tls_crypt_v2_server_key: zeroize::Zeroizing::new("T".into()),
-            crl_number: 0,
-        },
-    )
-    .unwrap();
-    (conn, keys)
 }
 
 fn expire_server_cert_in(conn: &Connection, days: i64) {

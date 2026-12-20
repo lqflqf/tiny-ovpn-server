@@ -175,23 +175,8 @@ async fn daemon_answers() {
 
 /// A DB with a PKI and two profiles: 1 (`alice`, active) and 2 (`bob`, inactive).
 fn profile_db() -> Connection {
-    use crate::profiles::tests::{add_req, test_keys};
-    let c = conn();
-    let keys = test_keys();
-    let srv = crate::pki::issue_server(&keys.ca_cert, &keys.ca_key).unwrap();
-    db::pki_insert(
-        &c,
-        &db::PkiRow {
-            ca_cert: keys.ca_cert.clone(),
-            ca_key: keys.ca_key.clone(),
-            server_cert: srv.cert_pem,
-            server_key: srv.key_pem,
-            server_not_after: srv.not_after,
-            tls_crypt_v2_server_key: Zeroizing::new("S".into()),
-            crl_number: 0,
-        },
-    )
-    .unwrap();
+    use crate::profiles::tests::{add_req, pki_db};
+    let (c, keys) = pki_db();
     let req = profiles::AddRequest {
         note: Some("Alice, sales".into()),
         ..add_req("alice")

@@ -455,6 +455,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// An in-memory DB with a PKI. Return the CA keys.
+    pub(crate) fn pki_db() -> (Connection, CaKeys) {
+        let conn = db::open_in_memory().unwrap();
+        let keys = test_keys();
+        let srv = pki::issue_server(&keys.ca_cert, &keys.ca_key).unwrap();
+        db::pki_insert(
+            &conn,
+            &db::PkiRow {
+                ca_cert: keys.ca_cert.clone(),
+                ca_key: keys.ca_key.clone(),
+                server_cert: srv.cert_pem,
+                server_key: srv.key_pem,
+                server_not_after: srv.not_after,
+                tls_crypt_v2_server_key: keys.tc2_server.clone(),
+                crl_number: 0,
+            },
+        )
+        .unwrap();
+        (conn, keys)
+    }
+
     pub(crate) fn add_req(name: &str) -> AddRequest {
         AddRequest {
             name: Some(name.into()),
@@ -708,22 +729,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_roots(dir.path().join("data"), dir.path());
         std::fs::create_dir_all(&paths.crl_dir).unwrap();
-        let conn = db::open_in_memory().unwrap();
-        let keys = test_keys();
-        let srv = pki::issue_server(&keys.ca_cert, &keys.ca_key).unwrap();
-        db::pki_insert(
-            &conn,
-            &db::PkiRow {
-                ca_cert: keys.ca_cert.clone(),
-                ca_key: keys.ca_key.clone(),
-                server_cert: srv.cert_pem,
-                server_key: srv.key_pem,
-                server_not_after: srv.not_after,
-                tls_crypt_v2_server_key: Zeroizing::new("S".into()),
-                crl_number: 0,
-            },
-        )
-        .unwrap();
+        let (conn, keys) = pki_db();
         let p = add_with_key(&conn, &keys, &add_req("alice"), "T").unwrap();
         deactivate(&conn, p.id).unwrap();
         rebuild_crl(&conn, &paths).unwrap();
