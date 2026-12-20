@@ -1,33 +1,25 @@
 # syntax=docker/dockerfile:1
 # Image of tiny-ovpn-server: OpenVPN, the tovpn daemon and dnsmasq under s6-overlay.
 
+# image-bump.yml updates the two digests and the package versions (NAME=VERSION
+# in the apk lines). Docker ignores the tag of an image that has a digest. Thus
+# each stage makes sure that its versions agree with these values.
 ARG ALPINE_VERSION=3.25
+ARG ALPINE_DIGEST=sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # The same Rust version as rust-toolchain.toml.
 ARG RUST_VERSION=1.100.1
-# openvpn-bump.yml updates these two values. The SHA256 is of the tarball
-# after a check of its GPG signature. The tarball comes from the GitHub
-# release, because swupdate.openvpn.org rejects requests from CI runners.
+ARG RUST_DIGEST=sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0
+# The upstream version of the openvpn package. The release tag and the image
+# label use it.
 ARG OPENVPN_VERSION=2.7.10
-ARG OPENVPN_SHA256=0584613ade97a5ab67bf3e7b99feaaf6a70d50f8a2600a66cc32ed2458d64d63
-
-# --- OpenVPN ---------------------------------------------------------------
-FROM alpine:${ALPINE_VERSION} AS openvpn
-ARG OPENVPN_VERSION
-ARG OPENVPN_SHA256
-RUN apk add --no-cache build-base autoconf automake libtool pkgconf linux-headers \
-        openssl-dev libnl3-dev libcap-ng-dev
-WORKDIR /src
-RUN wget -q -O /tmp/openvpn.tar.gz \
-        "https://github.com/OpenVPN/openvpn/releases/download/v${OPENVPN_VERSION}/openvpn-${OPENVPN_VERSION}.tar.gz" \
-    && echo "${OPENVPN_SHA256}  /tmp/openvpn.tar.gz" | sha256sum -c - \
-    && tar xzf /tmp/openvpn.tar.gz --strip-components=1 \
-    && ./configure --enable-dco --disable-lzo --disable-lz4 --disable-plugin-auth-pam --prefix=/usr \
-    && make -j"$(nproc)" \
-    && make install DESTDIR=/out
 
 # --- tovpn -----------------------------------------------------------------
-FROM rust:${RUST_VERSION}-alpine${ALPINE_VERSION} AS tovpn
-RUN apk add --no-cache build-base
+FROM rust:${RUST_VERSION}-alpine${ALPINE_VERSION}@${RUST_DIGEST} AS tovpn
+ARG ALPINE_VERSION
+ARG RUST_VERSION
+RUN grep -q "^${ALPINE_VERSION}\." /etc/alpine-release \
+    && rustc --version | grep -q "^rustc ${RUST_VERSION} " \
+    && apk add --no-cache build-base=0.5-r4
 WORKDIR /build
 # Build the dependencies in their own layer. The stub sources change only
 # when Cargo.toml or Cargo.lock change. rust-toolchain.toml is not copied,
@@ -47,11 +39,14 @@ RUN test -n "${TOVPN_VERSION}" \
     && ./target/release/tovpn --version
 
 # --- Runtime ---------------------------------------------------------------
-FROM alpine:${ALPINE_VERSION}
+FROM alpine:${ALPINE_VERSION}@${ALPINE_DIGEST}
+ARG ALPINE_VERSION
 ARG OPENVPN_VERSION
 ARG TOVPN_VERSION
-RUN apk add --no-cache libssl3 libnl3 libcap-ng iproute2 nftables dnsmasq s6-overlay
-COPY --from=openvpn /out/usr/sbin/openvpn /usr/sbin/openvpn
+RUN grep -q "^${ALPINE_VERSION}\." /etc/alpine-release \
+    && apk add --no-cache openvpn=2.7.10-r0 iproute2=7.3.0-r0 nftables=1.1.7-r1 \
+        dnsmasq=2.93-r0 s6-overlay=3.2.3.2-r0 \
+    && openvpn --version | grep -q "^OpenVPN ${OPENVPN_VERSION} "
 COPY --from=tovpn /build/target/release/tovpn /usr/bin/tovpn
 COPY docker/rootfs/ /
 ENV S6_KEEP_ENV=1 \

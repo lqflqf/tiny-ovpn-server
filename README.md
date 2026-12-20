@@ -190,9 +190,14 @@ tests/image/e2e.sh tovpn-test
   `// ohmyrust:allow` waiver needs a reason.
 - Open a pull request to `main` (squash merge). CI runs only on pull requests.
   A merge to `main` that changes the image inputs makes a release
-  `<OpenVPN version>-rN`. `openvpn-bump.yml` opens a pull request for each
-  new OpenVPN release. Dependabot updates the actions and the Cargo
-  dependencies each week.
+  `<OpenVPN version>-rN`. The image gets OpenVPN and the other tools from
+  Alpine packages. The Dockerfile pins the base images by digest and each
+  package to one version. Each week, `image-bump.yml` opens or updates a pull
+  request with the newest digests and package versions. Alpine keeps only the
+  newest version of a package, thus an old pin can stop the build. After a
+  change of `ALPINE_VERSION` or `RUST_VERSION`, run
+  `.github/scripts/image-bump.sh --edit-only`. Dependabot updates the actions
+  and the Cargo dependencies each week.
 
 ## License
 
