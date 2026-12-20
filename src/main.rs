@@ -255,7 +255,7 @@ async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
         ProfileCommand::Show { id } => cli::profile_show(&cli::open_db(&paths)?, id, now())?,
         ProfileCommand::Export { id, output, proto } => {
             let (p, conf) = cli::profile_export(&cli::open_db(&paths)?, id, &proto)?;
-            if p.status != db::ACTIVE {
+            if p.status != db::ProfileStatus::Active {
                 eprintln!(
                     "warning: profile {id} is {}. The file cannot connect until you run: tovpn profile activate {id}",
                     p.status

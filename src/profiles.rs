@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use zeroize::Zeroizing;
 
-use crate::db::{self, DbWorker, NewCert, NewProfile, Profile};
+use crate::db::{self, DbWorker, NewCert, NewProfile, Profile, ProfileStatus};
 use crate::paths::Paths;
 use crate::pki;
 
@@ -254,7 +254,7 @@ fn store_cert(conn: &Connection, profile_id: i64, issued: &pki::Issued, tc2: &st
 
 fn active_profile(conn: &Connection, id: i64) -> Result<Profile> {
     let p = get(conn, id)?;
-    if p.status != db::ACTIVE {
+    if p.status != ProfileStatus::Active {
         bail!(
             "profile {id} is {}. Run `tovpn profile activate {id}` first",
             p.status
@@ -321,20 +321,20 @@ pub fn renew_with_key(
 /// Set an active profile to inactive.
 pub fn deactivate(conn: &Connection, id: i64) -> Result<Profile> {
     let p = get(conn, id)?;
-    if p.status != db::ACTIVE {
+    if p.status != ProfileStatus::Active {
         bail!("profile {id} is {} already", p.status);
     }
-    db::profile_set_status(conn, id, db::INACTIVE, crate::now())?;
+    db::profile_set_status(conn, id, ProfileStatus::Inactive, crate::now())?;
     get(conn, id)
 }
 
 /// Set an inactive profile to active.
 pub fn activate(conn: &Connection, id: i64) -> Result<Profile> {
     let p = get(conn, id)?;
-    if p.status != db::INACTIVE {
+    if p.status != ProfileStatus::Inactive {
         bail!("profile {id} is {} already", p.status);
     }
-    db::profile_set_status(conn, id, db::ACTIVE, crate::now())?;
+    db::profile_set_status(conn, id, ProfileStatus::Active, crate::now())?;
     get(conn, id)
 }
 
@@ -342,7 +342,7 @@ pub fn activate(conn: &Connection, id: i64) -> Result<Profile> {
 /// Return the profile as it was before the delete.
 pub fn delete(conn: &Connection, id: i64) -> Result<Profile> {
     let p = get(conn, id)?;
-    if p.status != db::INACTIVE {
+    if p.status != ProfileStatus::Inactive {
         bail!(
             "profile {id} is {}. Run `tovpn profile deactivate {id}` first",
             p.status
@@ -529,7 +529,7 @@ pub(crate) mod tests {
         let conn = db::open_in_memory().unwrap();
         let keys = test_keys();
         let p = add_with_key(&conn, &keys, &add_req("alice"), "T").unwrap();
-        assert_eq!(p.status, "active");
+        assert_eq!(p.status, ProfileStatus::Active);
         let days = (p.expires_at - crate::now()) / 86_400;
         assert!((3649..=3650).contains(&days), "{days}");
         let cert = db::certs_active(&conn, p.id).unwrap().remove(0);
@@ -682,13 +682,13 @@ pub(crate) mod tests {
         assert!(err.contains("tovpn profile deactivate"), "{err}");
 
         let p = deactivate(&conn, a.id).unwrap();
-        assert_eq!(p.status, "inactive");
+        assert_eq!(p.status, ProfileStatus::Inactive);
         assert!(deactivate(&conn, a.id).is_err());
         let crl = db::certs_for_crl(&conn, crate::now()).unwrap();
         assert_eq!(crl.len(), 1);
         assert!(crl[0].on_hold);
 
-        assert_eq!(activate(&conn, a.id).unwrap().status, "active");
+        assert_eq!(activate(&conn, a.id).unwrap().status, ProfileStatus::Active);
         assert!(db::certs_for_crl(&conn, crate::now()).unwrap().is_empty());
 
         deactivate(&conn, a.id).unwrap();

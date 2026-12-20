@@ -308,7 +308,10 @@ fn export() {
     assert!(tcp.contains("remote vpn.example.com 443 tcp4-client\n"));
     assert!(!tcp.contains(" udp4\n"));
     // An inactive profile can be exported.
-    assert_eq!(profile_export(&c, 2, both).unwrap().0.status, "inactive");
+    assert_eq!(
+        profile_export(&c, 2, both).unwrap().0.status,
+        db::ProfileStatus::Inactive
+    );
     assert_eq!(
         profile_export(&c, 9, both).unwrap_err().to_string(),
         "no profile 9"

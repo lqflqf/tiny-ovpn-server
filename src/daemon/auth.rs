@@ -33,7 +33,7 @@ pub fn auth_decision(
     let Some(cert) = db::cert_lookup(conn, &serial, &fp)? else {
         return Ok(Decision::Deny("unknown certificate".into()));
     };
-    if cert.status != db::ACTIVE {
+    if cert.status != db::CertStatus::Active {
         return Ok(Decision::Deny(format!("certificate is {}", cert.status)));
     }
     if cert.not_after <= now {
@@ -42,7 +42,7 @@ pub fn auth_decision(
     let Some(profile) = db::profile_by_id(conn, cert.profile_id)? else {
         return Ok(Decision::Deny("unknown profile".into()));
     };
-    if profile.status != db::ACTIVE {
+    if profile.status != db::ProfileStatus::Active {
         return Ok(Decision::Deny(format!("profile is {}", profile.status)));
     }
     if profile.expires_at <= now {

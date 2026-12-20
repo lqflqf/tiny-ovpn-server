@@ -443,17 +443,77 @@ pub fn next_crl_number(conn: &Connection) -> Result<i64> {
 // Profiles and certificates
 // ---------------------------------------------------------------------------
 
-/// Status of an active profile.
-pub const ACTIVE: &str = "active";
-/// Status of an inactive profile.
-pub const INACTIVE: &str = "inactive";
+/// An enum that the DB stores as lowercase TEXT. Make `as_str`, `Display`,
+/// `ToSql` and `FromSql` from the list of variants and their texts.
+macro_rules! text_enum {
+    ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text,)+
+                }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl rusqlite::types::ToSql for $name {
+            fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
+                self.as_str().to_sql(a)
+            }
+        }
+
+        impl rusqlite::types::FromSql for $name {
+            fn column_result(
+                value: rusqlite::types::ValueRef<'_>,
+            ) -> rusqlite::types::FromSqlResult<Self> {
+                match value.as_str()? {
+                    $($text => Ok(Self::$variant),)+
+                    other => Err(rusqlite::types::FromSqlError::Other(
+                        format!("unknown {} '{other}'", stringify!($name)).into(),
+                    )),
+                }
+            }
+        }
+    };
+}
+
+/// Status of a profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileStatus {
+    Active,
+    Inactive,
+}
+
+text_enum!(ProfileStatus {
+    Active => "active",
+    Inactive => "inactive",
+});
+
+/// Status of a client certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertStatus {
+    Active,
+    /// `renew` replaced the certificate.
+    Superseded,
+}
+
+text_enum!(CertStatus {
+    Active => "active",
+    Superseded => "superseded",
+});
 
 /// A row of the `profiles` table.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Profile {
     pub id: i64,
     pub name: String,
-    pub status: String,
+    pub status: ProfileStatus,
     pub created_at: i64,
     pub expires_at: i64,
     pub deactivated_at: Option<i64>,
@@ -520,7 +580,12 @@ pub fn profile_list(conn: &Connection) -> Result<Vec<Profile>> {
 }
 
 /// Set the status. `inactive` records the time in `deactivated_at`, `active` clears it.
-pub fn profile_set_status(conn: &Connection, id: i64, status: &str, now: i64) -> Result<()> {
+pub fn profile_set_status(
+    conn: &Connection,
+    id: i64,
+    status: ProfileStatus,
+    now: i64,
+) -> Result<()> {
     conn.execute(
         "UPDATE profiles SET status = ?2,
              deactivated_at = CASE WHEN ?2 = 'inactive' THEN ?3 ELSE NULL END
@@ -558,7 +623,7 @@ pub struct CertRow {
     pub serial: String,
     pub fingerprint: String,
     pub profile_id: i64,
-    pub status: String,
+    pub status: CertStatus,
     pub cert: String,
     pub not_after: i64,
     pub revoked_at: Option<i64>,

@@ -399,7 +399,7 @@ pub fn profile_list(conn: &Connection, now: i64) -> Result<String> {
         rows.push(vec![
             p.id.to_string(),
             p.name,
-            p.status,
+            p.status.to_string(),
             expires,
             counts.get(&p.id).copied().unwrap_or(0).to_string(),
             p.note.unwrap_or_else(|| "-".into()),
@@ -419,7 +419,7 @@ pub fn profile_show(conn: &Connection, id: i64, now: i64) -> Result<String> {
     let mut lines = vec![
         ("id", p.id.to_string()),
         ("name", p.name),
-        ("status", p.status),
+        ("status", p.status.to_string()),
     ];
     if let Some(at) = p.deactivated_at {
         lines.push(("deactivated", crate::format_date(at)));

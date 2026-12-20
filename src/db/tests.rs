@@ -251,7 +251,7 @@ fn crl_has_superseded_and_on_hold_certs() {
             on_hold: false
         }]
     );
-    profile_set_status(&conn, b, INACTIVE, 15).unwrap();
+    profile_set_status(&conn, b, ProfileStatus::Inactive, 15).unwrap();
     assert_eq!(
         profile_by_id(&conn, b).unwrap().unwrap().deactivated_at,
         Some(15)
@@ -266,7 +266,7 @@ fn crl_has_superseded_and_on_hold_certs() {
             on_hold: true
         }
     );
-    profile_set_status(&conn, b, ACTIVE, 30).unwrap();
+    profile_set_status(&conn, b, ProfileStatus::Active, 30).unwrap();
     assert_eq!(
         profile_by_id(&conn, b).unwrap().unwrap().deactivated_at,
         None
@@ -315,4 +315,23 @@ fn counters_increment() {
     let conn = open_in_memory().unwrap();
     assert_eq!(next_counter(&conn, "run_id").unwrap(), 1);
     assert_eq!(next_counter(&conn, "run_id").unwrap(), 2);
+}
+
+#[test]
+fn profile_status_is_lowercase_text() {
+    let conn = open_in_memory().unwrap();
+    let a = add_profile(&conn, "alice");
+    let p = profile_by_id(&conn, a).unwrap().unwrap();
+    assert_eq!(p.status, ProfileStatus::Active);
+    let json = serde_json::to_value(&p).unwrap();
+    assert_eq!(json["status"], "active");
+    let back: Profile = serde_json::from_value(json).unwrap();
+    assert_eq!(back, p);
+
+    // A status that is not known is an error, not a default.
+    conn.pragma_update(None, "ignore_check_constraints", "ON")
+        .unwrap();
+    conn.execute("UPDATE profiles SET status = 'paused' WHERE id = ?1", [a])
+        .unwrap();
+    assert!(profile_by_id(&conn, a).is_err());
 }
