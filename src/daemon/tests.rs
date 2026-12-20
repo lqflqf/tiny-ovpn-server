@@ -4,8 +4,8 @@ use rusqlite::Connection;
 
 use super::*;
 use crate::db::CertRow;
-use crate::profiles;
 use crate::profiles::tests::{add_req, test_keys};
+use crate::{pki, profiles};
 
 /// A DB with profile 1 (`alice`). Return its active certificate.
 fn setup() -> (Connection, CertRow) {

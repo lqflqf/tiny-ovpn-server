@@ -1,0 +1,76 @@
+//! Start-up checks of the daemon: the runtime directory, the PKI and the
+//! s6 readiness notification.
+
+use std::os::fd::FromRawFd;
+
+use anyhow::Result;
+use tracing::{info, warn};
+
+use crate::db::{self, DbWorker};
+use crate::error::fatal;
+use crate::fsutil;
+use crate::paths::Paths;
+use crate::pki;
+
+/// Stop with a fatal error if the runtime directory is missing or is not a
+/// tmpfs. Then set its mode to 0700.
+pub(super) fn check_run_dir(paths: &Paths) -> Result<()> {
+    let dir = &paths.run_dir;
+    if !dir.is_dir() {
+        return Err(fatal(format!(
+            "{} does not exist; mount a tmpfs there",
+            dir.display()
+        )));
+    }
+    match fsutil::is_tmpfs(dir) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(fatal(format!(
+                "{} is not a tmpfs; mount a tmpfs there so that keys stay in RAM",
+                dir.display()
+            )));
+        }
+        Err(e) => return Err(fatal(format!("{e:#}"))),
+    }
+    fsutil::ensure_dir(dir, 0o700).map_err(|e| fatal(format!("{e:#}")))
+}
+
+/// Make the CA, the server certificate and the tls-crypt-v2 server key if
+/// the DB has no PKI.
+pub(super) async fn init_pki(db: &DbWorker, paths: &Paths, bin: &str) -> Result<()> {
+    if db.call(|c| Ok(db::pki_get(c)?.is_some())).await? {
+        return Ok(());
+    }
+    info!("empty DB: making the CA, the server certificate and the tls-crypt-v2 server key");
+    let ca = pki::generate_ca()?;
+    let srv = pki::issue_server(&ca.cert_pem, &ca.key_pem)?;
+    let tc2 = pki::genkey_tls_crypt_v2_server(bin, &paths.run_dir).await?;
+    let row = db::PkiRow {
+        ca_cert: ca.cert_pem,
+        ca_key: ca.key_pem,
+        server_cert: srv.cert_pem,
+        server_key: srv.key_pem,
+        server_not_after: srv.not_after,
+        tls_crypt_v2_server_key: tc2,
+        crl_number: 0,
+    };
+    db.call(move |c| db::pki_insert(c, &row))
+        .await
+        .map_err(|e| fatal(format!("cannot store the PKI: {e:#}")))
+}
+
+/// Tell s6 that the daemon is ready.
+pub(super) fn notify_ready(fd: Option<i32>) {
+    let Some(fd) = fd else { return };
+    // SAFETY: fcntl with F_GETFD only reads the descriptor flags.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+        warn!(fd, "readiness file descriptor is not open");
+        return;
+    }
+    // SAFETY: s6 gives this descriptor to the daemon, and nothing else uses it.
+    // ohmyrust:allow BLOCKING_IN_ASYNC_FILE reason="notify_ready is synchronous and runs one time at start-up"
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    if let Err(e) = std::io::Write::write_all(&mut file, b"\n") {
+        warn!("cannot write to the readiness file descriptor: {e}");
+    }
+}

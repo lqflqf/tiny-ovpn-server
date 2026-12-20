@@ -9,15 +9,12 @@ mod auth;
 mod clients;
 mod ctl;
 mod maint;
+mod startup;
 
-use std::os::fd::FromRawFd;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, error, info, trace, warn};
@@ -32,7 +29,7 @@ use crate::openvpn::{self, DcoState};
 use crate::orphan;
 use crate::paths::Paths;
 use crate::settings::{Mtu, Subnet};
-use crate::{dnsmasq, fsutil, logging, pki, render, settings};
+use crate::{dnsmasq, fsutil, logging, nft, render, settings};
 
 /// Daemon options.
 #[derive(Debug, Default, Clone)]
@@ -90,7 +87,7 @@ pub fn cleanup(paths: &Paths) -> Result<()> {
 
 async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tools) -> Result<()> {
     info!(version = crate::version(), "starting");
-    check_run_dir(&paths)?;
+    startup::check_run_dir(&paths)?;
     fsutil::ensure_dir(&paths.crl_dir, 0o755).map_err(|e| fatal(format!("{e:#}")))?;
     fsutil::ensure_dir(&paths.dnsmasq_dir, 0o755).map_err(|e| fatal(format!("{e:#}")))?;
     let seeds =
@@ -117,7 +114,7 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tool
         warn!("{e:#}");
     }
 
-    init_pki(&db, &paths, &tools.openvpn).await?;
+    startup::init_pki(&db, &paths, &tools.openvpn).await?;
     let p = paths.clone();
     let upstreams = db
         .call(move |c| {
@@ -129,7 +126,7 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tool
     dnsmasq::write_servers(&paths, &upstreams).context("cannot write the dnsmasq servers file")?;
     // Tell s6 that the daemon is ready only after the control socket exists.
     let listener = control::listen(&paths.ctl_sock())?;
-    notify_ready(opts.notify_fd);
+    startup::notify_ready(opts.notify_fd);
 
     let (ctl_tx, ctl_rx) = mpsc::channel(32);
     control::serve(listener, ctl_tx);
@@ -143,64 +140,6 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tool
     }
     info!("stopped");
     result
-}
-
-fn check_run_dir(paths: &Paths) -> Result<()> {
-    let dir = &paths.run_dir;
-    if !dir.is_dir() {
-        return Err(fatal(format!(
-            "{} does not exist; mount a tmpfs there",
-            dir.display()
-        )));
-    }
-    match fsutil::is_tmpfs(dir) {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(fatal(format!(
-                "{} is not a tmpfs; mount a tmpfs there so that keys stay in RAM",
-                dir.display()
-            )));
-        }
-        Err(e) => return Err(fatal(format!("{e:#}"))),
-    }
-    fsutil::ensure_dir(dir, 0o700).map_err(|e| fatal(format!("{e:#}")))
-}
-
-async fn init_pki(db: &DbWorker, paths: &Paths, bin: &str) -> Result<()> {
-    if db.call(|c| Ok(db::pki_get(c)?.is_some())).await? {
-        return Ok(());
-    }
-    info!("empty DB: making the CA, the server certificate and the tls-crypt-v2 server key");
-    let ca = pki::generate_ca()?;
-    let srv = pki::issue_server(&ca.cert_pem, &ca.key_pem)?;
-    let tc2 = pki::genkey_tls_crypt_v2_server(bin, &paths.run_dir).await?;
-    let row = db::PkiRow {
-        ca_cert: ca.cert_pem,
-        ca_key: ca.key_pem,
-        server_cert: srv.cert_pem,
-        server_key: srv.key_pem,
-        server_not_after: srv.not_after,
-        tls_crypt_v2_server_key: tc2,
-        crl_number: 0,
-    };
-    db.call(move |c| db::pki_insert(c, &row))
-        .await
-        .map_err(|e| fatal(format!("cannot store the PKI: {e:#}")))
-}
-
-fn notify_ready(fd: Option<i32>) {
-    let Some(fd) = fd else { return };
-    // SAFETY: fcntl with F_GETFD only reads the descriptor flags.
-    if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
-        warn!(fd, "readiness file descriptor is not open");
-        return;
-    }
-    // SAFETY: s6 gives this descriptor to the daemon, and nothing else uses it.
-    // ohmyrust:allow BLOCKING_IN_ASYNC_FILE reason="notify_ready is synchronous and runs one time at start-up"
-    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-    if let Err(e) = std::io::Write::write_all(&mut file, b"\n") {
-        warn!("cannot write to the readiness file descriptor: {e}");
-    }
 }
 
 /// Watch SIGTERM and SIGINT. The value changes to true at the first signal.
@@ -239,28 +178,6 @@ fn remove_key_files(paths: &Paths) {
     }
 }
 
-async fn apply_nft(nft: &str, subnet: Subnet, mtu: Mtu) -> Result<()> {
-    let mut child = Command::new(nft)
-        .args(["-f", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("cannot run {nft}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(render::nft_ruleset(subnet, mtu).as_bytes())
-            .await?;
-    }
-    let out = child.wait_with_output().await?;
-    if !out.status.success() {
-        bail!(
-            "nft failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(())
-}
 /// A result that a task sends back to the main loop.
 enum Event {
     /// The check of a CONNECT is done.
@@ -542,7 +459,7 @@ impl Daemon {
         fsutil::atomic_write(&p.server_conf(), conf.as_bytes(), 0o600)?;
 
         openvpn::delete_iface(crate::TUN_DEV).await?;
-        apply_nft(&self.tools.nft, subnet, mtu)
+        nft::apply(&self.tools.nft, subnet, mtu)
             .await
             .map_err(|e| fatal(format!("cannot load the nftables rules: {e:#}")))?;
 

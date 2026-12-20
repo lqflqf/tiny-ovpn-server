@@ -10,6 +10,7 @@ pub mod error;
 pub mod fsutil;
 pub mod logging;
 pub mod mgmt;
+pub mod nft;
 pub mod openvpn;
 pub mod orphan;
 pub mod paths;
