@@ -18,7 +18,8 @@ use crate::db::{self, DbWorker, Profile, Session};
 use crate::logging;
 use crate::openvpn::DcoState;
 use crate::paths::Paths;
-use crate::{dnsmasq, mgmt, pki, profiles, settings};
+use crate::settings::{self, Apply};
+use crate::{dnsmasq, mgmt, pki, profiles};
 
 /// What a control task needs.
 #[derive(Clone)]
@@ -199,19 +200,22 @@ async fn setting_changed(ctx: &Ctx, key: &str) -> Result<()> {
             dnsmasq::reload(&ctx.paths.dnsmasq_service).await?;
             info!(%upstreams, "DNS upstream servers changed");
         }
-        settings::DATA_CIPHER => {
-            info!("data cipher preference changed; it applies to new connections");
-        }
-        settings::VPN_SUBNET => {
-            info!("tunnel subnet changed; it applies at the next OpenVPN start");
-        }
-        settings::VPN_MTU => {
-            info!("tunnel MTU changed; it applies at the next OpenVPN start");
-        }
-        k if settings::find(k).is_some() => {
-            tracing::debug!(key = k, "setting applies at the next profile export");
-        }
-        _ => bail!("unknown setting '{key}'"),
+        _ => match settings::find(key).map(|d| d.apply) {
+            Some(Apply::NewConnections) => {
+                info!(key, "setting changed; it applies to new connections");
+            }
+            Some(Apply::NextStart) => {
+                info!(key, "setting changed; it applies at the next OpenVPN start");
+            }
+            Some(Apply::NextExport) => {
+                debug!(
+                    key,
+                    "setting changed; it applies at the next profile export"
+                );
+            }
+            Some(Apply::Now { .. }) => bail!("the daemon cannot apply the setting '{key}'"),
+            None => bail!("unknown setting '{key}'"),
+        },
     }
     Ok(())
 }

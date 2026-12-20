@@ -24,7 +24,7 @@ use crate::db::{self, Profile, Session};
 use crate::paths::Paths;
 use crate::profiles;
 use crate::render::{self, ClientConf, Protocol};
-use crate::settings::{self, SettingDef};
+use crate::settings::{self, Apply, SettingDef};
 
 /// Maximum time to wait for an answer from the daemon.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -84,35 +84,39 @@ pub fn config_reset(conn: &Connection, key: &str) -> Result<String> {
 
 /// Notes for the user after a change of `key` to `value`.
 pub fn change_notes(key: &str, value: &str) -> Vec<String> {
-    let port_note = |proto: &str| {
-        vec![
-            format!(
-                "Note: the container always listens on {port}/{proto}. \
-                 Change the {upper} port map in docker-compose.yml to \"{value}:{port}/{proto}\".",
-                port = crate::LISTEN_PORT,
-                upper = proto.to_uppercase(),
-            ),
-            "Note: export the profiles again. Exported profiles do not change.".to_string(),
-        ]
+    let Some(def) = settings::find(key) else {
+        return Vec::new();
     };
-    match key {
-        settings::UDP_PORT => port_note("udp"),
-        settings::TCP_PORT => port_note("tcp"),
-        settings::PUBLIC_HOST => {
-            vec!["Note: export the profiles again. Exported profiles do not change.".to_string()]
-        }
-        settings::VPN_SUBNET | settings::VPN_MTU => vec![
+    let mut notes = Vec::new();
+    let proto = match key {
+        settings::UDP_PORT => Some("udp"),
+        settings::TCP_PORT => Some("tcp"),
+        _ => None,
+    };
+    if let Some(proto) = proto {
+        notes.push(format!(
+            "Note: the container always listens on {port}/{proto}. \
+             Change the {upper} port map in docker-compose.yml to \"{value}:{port}/{proto}\".",
+            port = crate::LISTEN_PORT,
+            upper = proto.to_uppercase(),
+        ));
+    }
+    match def.apply {
+        Apply::Now { .. } => {}
+        Apply::NextExport => notes
+            .push("Note: export the profiles again. Exported profiles do not change.".to_string()),
+        Apply::NextStart => notes.push(
             "Note: the value applies at the next OpenVPN start. To apply it now, run: \
              tovpn server restart (all sessions are disconnected)."
                 .to_string(),
-        ],
-        settings::DATA_CIPHER => vec![
-            "Note: the value applies to new connections. Connected sessions keep their cipher. \
+        ),
+        Apply::NewConnections => notes.push(
+            "Note: the value applies to new connections. Connected sessions keep the old value. \
              Exported profiles do not change."
                 .to_string(),
-        ],
-        _ => Vec::new(),
+        ),
     }
+    notes
 }
 
 /// Result of a request to the daemon.
@@ -166,14 +170,13 @@ fn daemon_down(err: &anyhow::Error) -> bool {
 /// Tell the daemon that a setting changed. Return a message for the user.
 pub async fn notify_change(paths: &Paths, key: &str) -> Result<Option<&'static str>> {
     let reply = send(paths, &Request::SettingChanged(key.to_string())).await?;
-    Ok(match (reply, key) {
-        (Reply::DaemonDown, settings::DNS_UPSTREAMS | settings::LOG_LEVEL) => {
-            Some("The daemon does not run. The value applies at the next start.")
-        }
-        (Reply::Done(_), settings::DNS_UPSTREAMS) => Some("dnsmasq uses the new DNS servers now."),
-        (Reply::Done(_), settings::LOG_LEVEL) => Some("The daemon uses the new log level now."),
-        _ => None,
-    })
+    let Some(Apply::Now { done }) = settings::find(key).map(|d| d.apply) else {
+        return Ok(None);
+    };
+    Ok(Some(match reply {
+        Reply::DaemonDown => "The daemon does not run. The value applies at the next start.",
+        Reply::Done(_) => done,
+    }))
 }
 
 /// Tell the daemon to restart OpenVPN.

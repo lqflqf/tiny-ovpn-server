@@ -25,6 +25,20 @@ impl ValueType {
     }
 }
 
+/// When a changed value applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Apply {
+    /// The daemon applies the value at once. `done` tells the user that the
+    /// value applies now.
+    Now { done: &'static str },
+    /// At the next OpenVPN start.
+    NextStart,
+    /// To new connections.
+    NewConnections,
+    /// At the next profile export.
+    NextExport,
+}
+
 /// Definition of one setting.
 #[derive(Debug)]
 pub struct SettingDef {
@@ -32,6 +46,10 @@ pub struct SettingDef {
     pub default: &'static str,
     pub value_type: ValueType,
     pub description: &'static str,
+    pub apply: Apply,
+    /// Check a trimmed value. Return it in normal form, or the reason why it
+    /// is not valid.
+    check: fn(&str) -> Result<String, String>,
 }
 
 pub const PUBLIC_HOST: &str = "server.public_host";
@@ -50,48 +68,68 @@ pub const SETTINGS: &[SettingDef] = &[
         default: "",
         value_type: ValueType::String,
         description: "Public host name or IPv4 address of the server. Used in exported profiles.",
+        apply: Apply::NextExport,
+        check: check_public_host,
     },
     SettingDef {
         key: UDP_PORT,
         default: "1194",
         value_type: ValueType::Int,
         description: "Host UDP port (compose port map). Used in exported profiles.",
+        apply: Apply::NextExport,
+        check: check_port,
     },
     SettingDef {
         key: TCP_PORT,
         default: "443",
         value_type: ValueType::Int,
         description: "Host TCP port (compose port map). Used in exported profiles.",
+        apply: Apply::NextExport,
+        check: check_port,
     },
     SettingDef {
         key: DATA_CIPHER,
         default: "AES-128-GCM",
         value_type: ValueType::String,
         description: "Preferred data cipher: AES-128-GCM, AES-256-GCM or CHACHA20-POLY1305. Applies to new connections.",
+        apply: Apply::NewConnections,
+        check: check_cipher,
     },
     SettingDef {
         key: DNS_UPSTREAMS,
         default: "1.1.1.1,1.0.0.1",
         value_type: ValueType::List,
         description: "IPv4 addresses of the upstream DNS servers that dnsmasq uses.",
+        apply: Apply::Now {
+            done: "dnsmasq uses the new DNS servers now.",
+        },
+        check: check_upstreams,
     },
     SettingDef {
         key: VPN_SUBNET,
         default: "10.13.20.0/24",
         value_type: ValueType::String,
         description: "Tunnel subnet: a private IPv4 /24 network. Applies at the next OpenVPN start.",
+        apply: Apply::NextStart,
+        check: check_subnet,
     },
     SettingDef {
         key: VPN_MTU,
         default: "1420",
         value_type: ValueType::Int,
         description: "MTU of the tunnel, 1280 to 1500. The server pushes it to the clients. Applies at the next OpenVPN start.",
+        apply: Apply::NextStart,
+        check: check_mtu,
     },
     SettingDef {
         key: LOG_LEVEL,
         default: "info",
         value_type: ValueType::String,
         description: "Log level of the daemon: error, warn, info, debug or trace.",
+        apply: Apply::Now {
+            done: "The daemon uses the new log level now.",
+        },
+        check: check_log_level,
     },
 ];
 
@@ -121,65 +159,76 @@ pub fn find(key: &str) -> Option<&'static SettingDef> {
 
 /// Check a value and return it in normal form.
 pub fn validate(key: &str, value: &str) -> Result<String, SettingError> {
-    let invalid = |reason: &str| SettingError::InvalidValue {
+    let def = find(key).ok_or_else(|| SettingError::UnknownKey(key.to_string()))?;
+    (def.check)(value.trim()).map_err(|reason| SettingError::InvalidValue {
         key: key.to_string(),
-        reason: reason.to_string(),
-    };
-    let value = value.trim();
-    match key {
-        PUBLIC_HOST => {
-            if value.is_empty() || value.parse::<Ipv4Addr>().is_ok() || is_hostname(value) {
-                Ok(value.to_ascii_lowercase())
-            } else {
-                Err(invalid("use a host name or an IPv4 address"))
-            }
-        }
-        UDP_PORT | TCP_PORT => match value.parse::<u16>() {
-            Ok(p) if p > 0 => Ok(p.to_string()),
-            _ => Err(invalid("use a port from 1 to 65535")),
-        },
-        DNS_UPSTREAMS => {
-            let items: Vec<&str> = value
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if items.is_empty() {
-                return Err(invalid("give at least one IPv4 address"));
-            }
-            if items.len() > MAX_UPSTREAMS {
-                return Err(invalid("give at most 8 addresses"));
-            }
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let ip: Ipv4Addr = item
-                    .parse()
-                    .map_err(|_| invalid(&format!("'{item}' is not an IPv4 address")))?;
-                out.push(ip.to_string());
-            }
-            Ok(out.join(","))
-        }
-        DATA_CIPHER => parse_cipher(value)
-            .map(str::to_string)
-            .ok_or_else(|| invalid("use AES-128-GCM, AES-256-GCM or CHACHA20-POLY1305")),
-        VPN_SUBNET => Subnet::parse(value).map(|s| s.to_string()).ok_or_else(|| {
-            invalid(
-                "use a private IPv4 /24 network, for example 10.13.20.0/24, \
-                     in 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10",
-            )
-        }),
-        VPN_MTU => Mtu::parse(value)
-            .map(|m| m.to_string())
-            .ok_or_else(|| invalid("use an MTU from 1280 to 1500")),
-        LOG_LEVEL => {
-            let v = value.to_ascii_lowercase();
-            if LOG_LEVELS.contains(&v.as_str()) {
-                Ok(v)
-            } else {
-                Err(invalid("use error, warn, info, debug or trace"))
-            }
-        }
-        _ => Err(SettingError::UnknownKey(key.to_string())),
+        reason,
+    })
+}
+
+fn check_public_host(value: &str) -> Result<String, String> {
+    if value.is_empty() || value.parse::<Ipv4Addr>().is_ok() || is_hostname(value) {
+        Ok(value.to_ascii_lowercase())
+    } else {
+        Err("use a host name or an IPv4 address".into())
+    }
+}
+
+fn check_port(value: &str) -> Result<String, String> {
+    match value.parse::<u16>() {
+        Ok(p) if p > 0 => Ok(p.to_string()),
+        _ => Err("use a port from 1 to 65535".into()),
+    }
+}
+
+fn check_upstreams(value: &str) -> Result<String, String> {
+    let items: Vec<&str> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        return Err("give at least one IPv4 address".into());
+    }
+    if items.len() > MAX_UPSTREAMS {
+        return Err(format!("give at most {MAX_UPSTREAMS} addresses"));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let ip: Ipv4Addr = item
+            .parse()
+            .map_err(|_| format!("'{item}' is not an IPv4 address"))?;
+        out.push(ip.to_string());
+    }
+    Ok(out.join(","))
+}
+
+fn check_cipher(value: &str) -> Result<String, String> {
+    parse_cipher(value)
+        .map(str::to_string)
+        .ok_or_else(|| "use AES-128-GCM, AES-256-GCM or CHACHA20-POLY1305".into())
+}
+
+fn check_subnet(value: &str) -> Result<String, String> {
+    Subnet::parse(value).map(|s| s.to_string()).ok_or_else(|| {
+        "use a private IPv4 /24 network, for example 10.13.20.0/24, \
+         in 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10"
+            .into()
+    })
+}
+
+fn check_mtu(value: &str) -> Result<String, String> {
+    Mtu::parse(value)
+        .map(|m| m.to_string())
+        .ok_or_else(|| format!("use an MTU from {} to {}", Mtu::MIN, Mtu::MAX))
+}
+
+fn check_log_level(value: &str) -> Result<String, String> {
+    let v = value.to_ascii_lowercase();
+    if LOG_LEVELS.contains(&v.as_str()) {
+        Ok(v)
+    } else {
+        Err("use error, warn, info, debug or trace".into())
     }
 }
 
@@ -539,5 +588,16 @@ mod tests {
             validate("server.max_clients", "10"),
             Err(SettingError::UnknownKey("server.max_clients".into()))
         );
+    }
+
+    #[test]
+    fn only_settings_that_the_daemon_applies_apply_now() {
+        // daemon/ctl.rs::setting_changed applies these keys at once.
+        let now: Vec<&str> = SETTINGS
+            .iter()
+            .filter(|d| matches!(d.apply, Apply::Now { .. }))
+            .map(|d| d.key)
+            .collect();
+        assert_eq!(now, [DNS_UPSTREAMS, LOG_LEVEL]);
     }
 }
