@@ -202,6 +202,9 @@ async fn setting_changed(ctx: &Ctx, key: &str) -> Result<()> {
         settings::VPN_SUBNET => {
             info!("tunnel subnet changed; it applies at the next OpenVPN start");
         }
+        settings::VPN_MTU => {
+            info!("tunnel MTU changed; it applies at the next OpenVPN start");
+        }
         k if settings::find(k).is_some() => {
             tracing::debug!(key = k, "setting applies at the next profile export");
         }

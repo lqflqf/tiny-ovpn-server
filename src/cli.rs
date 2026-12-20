@@ -124,7 +124,7 @@ pub fn change_notes(key: &str, value: &str) -> Vec<String> {
         settings::PUBLIC_HOST => {
             vec!["Note: export the profiles again. Exported profiles do not change.".to_string()]
         }
-        settings::VPN_SUBNET => vec![
+        settings::VPN_SUBNET | settings::VPN_MTU => vec![
             "Note: the value applies at the next OpenVPN start. To apply it now, run: \
              tovpn server restart (all sessions are disconnected)."
                 .to_string(),

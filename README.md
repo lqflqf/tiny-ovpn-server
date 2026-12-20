@@ -19,6 +19,9 @@ There is no web page.
 - It gives clients addresses from `10.13.20.0/24` (253 clients) and sends all
   client traffic through the VPN (full tunnel). Clients cannot reach other
   clients. The setting `vpn.subnet` changes the subnet.
+- It sets the tunnel MTU to `1420`. OpenVPN pushes it to the clients. It
+  clamps the TCP MSS of forwarded traffic to the MTU minus 60. The setting
+  `vpn.mtu` changes the MTU.
 - It blocks client IPv6 traffic, so that IPv6 does not leak outside the VPN.
 - It runs dnsmasq on `10.13.20.1` (the first address of the subnet) as the DNS
   server for the clients. It sends all client DNS queries on port 53 to
@@ -84,6 +87,7 @@ All other configuration is in the `settings` table of the database:
 | `server.data_cipher` | `AES-128-GCM` | Preferred data cipher: `AES-128-GCM`, `AES-256-GCM` or `CHACHA20-POLY1305`. |
 | `dns.upstreams` | `1.1.1.1,1.0.0.1` | IPv4 addresses of the upstream DNS servers. |
 | `vpn.subnet` | `10.13.20.0/24` | Tunnel subnet: a private IPv4 `/24` network. Applies at the next OpenVPN start. |
+| `vpn.mtu` | `1420` | Tunnel MTU, `1280` to `1500`. The server pushes it to the clients. Applies at the next OpenVPN start. |
 | `log.level` | `info` | Daemon log level: `error`, `warn`, `info`, `debug` or `trace`. |
 
 On the first start, the daemon makes the database, the CA, the server
@@ -105,6 +109,7 @@ An environment variable can give the first value of a setting. The name is
 | `TOVPN_SERVER_DATA_CIPHER` | `server.data_cipher` |
 | `TOVPN_DNS_UPSTREAMS` | `dns.upstreams` |
 | `TOVPN_VPN_SUBNET` | `vpn.subnet` |
+| `TOVPN_VPN_MTU` | `vpn.mtu` |
 | `TOVPN_LOG_LEVEL` | `log.level` |
 
 - The daemon uses these variables only when it makes the database. After
@@ -146,6 +151,14 @@ tovpn config set server.public_host vpn.example.com
   subnet that is not in the networks of the host or of the clients. The
   network must be in `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` or
   `100.64.0.0/10`.
+- A change to `vpn.mtu` applies at the next OpenVPN start. To apply it at
+  once, run `tovpn server restart`: all sessions are disconnected. Exported
+  profiles do not change, because OpenVPN pushes the MTU to each client that
+  announces that it can change its MTU (OpenVPN 2.6 and later, OpenVPN
+  Connect). OpenVPN 2.5 does not get the MTU and uses its default MTU
+  (1500). The minimum is `1280`, because Linux disables IPv6 on an interface
+  with a smaller MTU. The nftables rules clamp the TCP MSS to the MTU minus
+  60 (`1360` for `1420`).
 - A change to `server.data_cipher` applies to new connections. Connected
   sessions keep their cipher. Exported profiles do not change. See
   [Data cipher](#data-cipher).

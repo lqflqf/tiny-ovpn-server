@@ -41,6 +41,7 @@ pub const DATA_CIPHER: &str = "server.data_cipher";
 pub const DNS_UPSTREAMS: &str = "dns.upstreams";
 pub const LOG_LEVEL: &str = "log.level";
 pub const VPN_SUBNET: &str = "vpn.subnet";
+pub const VPN_MTU: &str = "vpn.mtu";
 
 /// All settings.
 pub const SETTINGS: &[SettingDef] = &[
@@ -79,6 +80,12 @@ pub const SETTINGS: &[SettingDef] = &[
         default: "10.13.20.0/24",
         value_type: ValueType::String,
         description: "Tunnel subnet: a private IPv4 /24 network. Applies at the next OpenVPN start.",
+    },
+    SettingDef {
+        key: VPN_MTU,
+        default: "1420",
+        value_type: ValueType::Int,
+        description: "MTU of the tunnel, 1280 to 1500. The server pushes it to the clients. Applies at the next OpenVPN start.",
     },
     SettingDef {
         key: LOG_LEVEL,
@@ -161,6 +168,9 @@ pub fn validate(key: &str, value: &str) -> Result<String, SettingError> {
                      in 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10",
             )
         }),
+        VPN_MTU => Mtu::parse(value)
+            .map(|m| m.to_string())
+            .ok_or_else(|| invalid("use an MTU from 1280 to 1500")),
         LOG_LEVEL => {
             let v = value.to_ascii_lowercase();
             if LOG_LEVELS.contains(&v.as_str()) {
@@ -207,6 +217,36 @@ impl Subnet {
 impl std::fmt::Display for Subnet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/24", self.0)
+    }
+}
+
+/// The MTU of the tunnel (`vpn.mtu`). The minimum is 1280 because Linux
+/// disables IPv6 on an interface with a smaller MTU, and the server pushes an
+/// IPv6 address to the clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mtu(u16);
+
+impl Mtu {
+    pub const MIN: u16 = 1280;
+    pub const MAX: u16 = 1500;
+
+    /// Parse a decimal MTU from [`Mtu::MIN`] to [`Mtu::MAX`].
+    pub fn parse(value: &str) -> Option<Self> {
+        let mtu: u16 = value.trim().parse().ok()?;
+        (Self::MIN..=Self::MAX).contains(&mtu).then_some(Self(mtu))
+    }
+
+    /// The largest TCP MSS that fits in the tunnel: the MTU minus the IPv6
+    /// header (40 bytes) and the TCP header (20 bytes). The value is also
+    /// correct for IPv4, which has a smaller header.
+    pub fn tcp_mss(self) -> u16 {
+        self.0 - 60
+    }
+}
+
+impl std::fmt::Display for Mtu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
     }
 }
 
@@ -477,6 +517,18 @@ mod tests {
         assert_eq!(s.network(), Ipv4Addr::new(192, 168, 77, 0));
         assert_eq!(s.server_ip(), Ipv4Addr::new(192, 168, 77, 1));
         assert_eq!(s.to_string(), "192.168.77.0/24");
+    }
+
+    #[test]
+    fn vpn_mtu() {
+        for (ok, normal) in [("1420", "1420"), (" 1280 ", "1280"), ("1500", "1500")] {
+            assert_eq!(validate(VPN_MTU, ok).unwrap(), normal, "{ok}");
+        }
+        for bad in ["1279", "1501", "0", "-1420", "1420.0", "", "abc", "65536"] {
+            assert!(validate(VPN_MTU, bad).is_err(), "{bad}");
+        }
+        assert_eq!(Mtu::parse("1420").unwrap().tcp_mss(), 1360);
+        assert_eq!(Mtu::parse("1280").unwrap().tcp_mss(), 1220);
     }
 
     #[test]

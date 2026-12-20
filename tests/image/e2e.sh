@@ -177,6 +177,9 @@ start_client tovpn-c1 "$alice"
 wait_for 60 has_tun_ip tovpn-c1 || fail "client 1 got no tunnel address"
 echo "client 1: $(tun_ip tovpn-c1)"
 docker exec tovpn-c1 ping -c 3 -W 2 10.13.20.1
+# The server pushes the tunnel MTU (vpn.mtu, default 1420) to the client.
+c1_link=$(docker exec tovpn-c1 ip link show dev tun0)
+grep -q ' mtu 1420 ' <<<"$c1_link" || fail "client 1 did not get the pushed MTU 1420"
 
 begin "Resolve a public name through 10.13.20.1."
 wait_for 30 docker exec tovpn-c1 nslookup -type=a github.com 10.13.20.1 ||

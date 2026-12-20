@@ -7,19 +7,17 @@ use std::net::Ipv4Addr;
 use zeroize::Zeroizing;
 
 use crate::paths::Paths;
-use crate::settings::Subnet;
+use crate::settings::{Mtu, Subnet};
 use crate::{DATA_CIPHERS, LISTEN_PORT, MAX_CLIENTS, SERVER_CN, TUN_DEV};
 
 /// Name of the nftables table.
 pub const NFT_TABLE: &str = "tovpn";
-/// TCP MSS value for the clamp rule. DCO does not do `mssfix`.
-pub const TCP_MSS: u16 = 1360;
 /// IPv6 address that all clients get, to send their IPv6 traffic into the tunnel.
 pub const CLIENT_IPV6: &str = "fd00:7476:706e::2/64 fd00:7476:706e::1";
 
 /// Render the OpenVPN server configuration.
 // ohmyrust:allow RAW_BOOL_PARAM reason="the bool is the disable-dco state of the daemon, with the same name"
-pub fn server_conf(paths: &Paths, disable_dco: bool, subnet: Subnet) -> String {
+pub fn server_conf(paths: &Paths, disable_dco: bool, subnet: Subnet, mtu: Mtu) -> String {
     let p = |path: std::path::PathBuf| path.to_string_lossy().into_owned();
     let mut s = String::new();
     let mut line = |l: String| {
@@ -32,6 +30,10 @@ pub fn server_conf(paths: &Paths, disable_dco: bool, subnet: Subnet) -> String {
     line(format!("dev {TUN_DEV}"));
     line("dev-type tun".into());
     line("topology subnet".into());
+    // OpenVPN pushes the MTU to each client that announces `IV_MTU` (OpenVPN
+    // 2.6 and later, OpenVPN Connect). Do not push it again: OpenVPN 2.5 does
+    // not accept a pushed `tun-mtu`.
+    line(format!("tun-mtu {mtu}"));
     line(format!("server {} {}", subnet.network(), Subnet::NETMASK));
     line(format!("max-clients {MAX_CLIENTS}"));
     line("duplicate-cn".into());
@@ -72,11 +74,12 @@ pub fn server_conf(paths: &Paths, disable_dco: bool, subnet: Subnet) -> String {
 
 /// Render the nftables ruleset. The first two lines make the load atomic:
 /// they create the table if it is missing, then delete it, in the same
-/// transaction as the new table.
-pub fn nft_ruleset(subnet: Subnet) -> String {
+/// transaction as the new table. The rules clamp the TCP MSS to the tunnel
+/// MTU, because DCO does not do `mssfix`.
+pub fn nft_ruleset(subnet: Subnet, mtu: Mtu) -> String {
     let t = NFT_TABLE;
     let d = TUN_DEV;
-    let mss = TCP_MSS;
+    let mss = mtu.tcp_mss();
     let mut s = String::new();
     let _ = write!(
         s,
@@ -232,6 +235,11 @@ mod tests {
         Subnet::parse(def.default).unwrap()
     }
 
+    fn default_mtu() -> Mtu {
+        let def = crate::settings::find(crate::settings::VPN_MTU).unwrap();
+        Mtu::parse(def.default).unwrap()
+    }
+
     fn render(protocols: &[Protocol]) -> Zeroizing<String> {
         client_conf(&ClientConf {
             profile_id: 7,
@@ -340,12 +348,13 @@ mod tests {
     #[test]
     fn server_conf_has_fixed_security_options() {
         let paths = Paths::with_roots("/data", Path::new("/run"));
-        let conf = server_conf(&paths, false, default_subnet());
+        let conf = server_conf(&paths, false, default_subnet(), default_mtu());
         for expected in [
             "local 0.0.0.0 443 udp\n",
             "local 0.0.0.0 443 tcp\n",
             "dev ovpn0\n",
             "server 10.13.20.0 255.255.255.0\n",
+            "\ntun-mtu 1420\n",
             "max-clients 253\n",
             "tls-version-min 1.3\n",
             "tls-crypt-v2 /run/tovpn/tls-crypt-v2-server.key allow-noncookie\n",
@@ -363,10 +372,13 @@ mod tests {
         assert!(!conf.contains("server-ipv6"));
         assert_eq!(conf.matches("redirect-gateway").count(), 1);
         assert!(!conf.contains("disable-dco"));
-        assert!(server_conf(&paths, true, default_subnet()).contains("\ndisable-dco\n"));
+        assert!(
+            server_conf(&paths, true, default_subnet(), default_mtu()).contains("\ndisable-dco\n")
+        );
 
         let subnet = Subnet::parse("192.168.77.0/24").unwrap();
-        let conf = server_conf(&paths, false, subnet);
+        let mtu = Mtu::parse("1300").unwrap();
+        let conf = server_conf(&paths, false, subnet, mtu);
         assert!(
             conf.contains("server 192.168.77.0 255.255.255.0\n"),
             "{conf}"
@@ -375,12 +387,16 @@ mod tests {
             conf.contains("push \"dhcp-option DNS 192.168.77.1\"\n"),
             "{conf}"
         );
-        assert!(nft_ruleset(subnet).contains("ip saddr 192.168.77.0/24 oifname"));
+        assert!(conf.contains("\ntun-mtu 1300\n"), "{conf}");
+        assert!(!conf.contains("push \"tun-mtu"), "{conf}");
+        let rules = nft_ruleset(subnet, mtu);
+        assert!(rules.contains("ip saddr 192.168.77.0/24 oifname"));
+        assert!(rules.contains("maxseg size > 1240 tcp option maxseg size set 1240"));
     }
 
     #[test]
     fn nft_ruleset_is_scoped_to_own_table() {
-        let rules = nft_ruleset(default_subnet());
+        let rules = nft_ruleset(default_subnet(), default_mtu());
         assert!(rules.starts_with("table inet tovpn\ndelete table inet tovpn\n"));
         assert!(!rules.contains("flush ruleset"));
         assert!(rules.contains("ip saddr 10.13.20.0/24 oifname != \"ovpn0\" masquerade"));
@@ -407,7 +423,7 @@ mod tests {
             .stdin
             .take()
             .unwrap()
-            .write_all(nft_ruleset(default_subnet()).as_bytes())
+            .write_all(nft_ruleset(default_subnet(), default_mtu()).as_bytes())
             .unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(
