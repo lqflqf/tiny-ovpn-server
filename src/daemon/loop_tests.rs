@@ -419,9 +419,10 @@ async fn disconnect_after_connect_closes_the_session() {
     let h = start(true, false).await;
     let mut m = h.accept().await;
     let serial = h.serial().await;
-    // Hold the DB thread, so that both jobs wait in the queue.
+    // Hold the DB thread for more than one second, so that both jobs wait in
+    // the queue and the CONNECT job runs in a later second than the events.
     h.db.submit("hold the DB thread", |_| {
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(1100));
         Ok(())
     });
     m.client(">CLIENT:CONNECT,0,1", &serial).await;
@@ -430,7 +431,8 @@ async fn disconnect_after_connect_closes_the_session() {
     let counts =
         h.db.call(|c| {
             Ok(c.query_row(
-                "SELECT COUNT(*), COUNT(*) FILTER (WHERE disconnected_at IS NULL) FROM sessions",
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE disconnected_at IS NULL \
+                 OR disconnected_at < connected_at) FROM sessions",
                 [],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
             )?)

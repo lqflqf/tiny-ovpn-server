@@ -21,7 +21,7 @@ const RECENT_LINES: usize = 64;
 /// Log line from OpenVPN when the kernel has no DCO module.
 const DCO_MISSING_NOTE: &str = "Kernel support for ovpn-dco missing";
 
-/// After OpenVPN stops, wait this long for its last output lines.
+/// After OpenVPN stops, wait at most this long for its last output lines.
 const LOG_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The last [`RECENT_LINES`] log lines of OpenVPN. Clones share the lines.
@@ -50,14 +50,28 @@ impl RecentLines {
 /// A running OpenVPN process.
 pub struct Child {
     pub pid: u32,
-    /// `Some(status text)` when the process has stopped. Then `recent`
-    /// contains the last output lines.
+    /// `Some(status text)` when the process has stopped.
     pub exited: watch::Receiver<Option<String>>,
     /// Recent log lines.
     pub recent: RecentLines,
+    /// True when the stdout and stderr of the process have ended.
+    output_ended: watch::Receiver<bool>,
 }
 
 impl Child {
+    /// The recent log lines after the output of the stopped process has
+    /// ended. Wait at most [`LOG_DRAIN_TIMEOUT`] for the end, because the
+    /// last lines can arrive after the exit.
+    pub async fn final_lines(&mut self) -> Vec<String> {
+        let wait = self.output_ended.wait_for(|ended| *ended);
+        if !matches!(
+            tokio::time::timeout(LOG_DRAIN_TIMEOUT, wait).await,
+            Ok(Ok(_))
+        ) {
+            tracing::debug!("the OpenVPN output did not end in time");
+        }
+        self.recent.snapshot()
+    }
     /// Return true if the process has stopped.
     pub fn has_exited(&self) -> bool {
         self.exited.borrow().is_some()
@@ -106,31 +120,28 @@ pub fn spawn(openvpn: &str, conf: &Path) -> Result<Child> {
     if let Some(err) = child.stderr.take() {
         forwarders.push(tokio::spawn(forward_lines(err, recent.clone())));
     }
+    let (ended_tx, output_ended) = watch::channel(false);
+    tokio::spawn(async move {
+        for f in forwarders {
+            if let Err(e) = f.await {
+                tracing::debug!("OpenVPN output task failed: {e}");
+            }
+        }
+        ended_tx.send_replace(true);
+    });
     let (tx, exited) = watch::channel(None);
     tokio::spawn(async move {
         let text = match child.wait().await {
             Ok(status) => describe(status),
             Err(e) => format!("wait failed: {e}"),
         };
-        // Read the last output lines before the exit is known, so that the
-        // daemon finds a DCO error in them.
-        let drained = tokio::time::timeout(LOG_DRAIN_TIMEOUT, async {
-            for f in forwarders {
-                if let Err(e) = f.await {
-                    tracing::debug!("OpenVPN output task failed: {e}");
-                }
-            }
-        })
-        .await;
-        if drained.is_err() {
-            tracing::debug!("the OpenVPN output did not end in time");
-        }
         tx.send_replace(Some(text));
     });
     Ok(Child {
         pid,
         exited,
         recent,
+        output_ended,
     })
 }
 
@@ -274,8 +285,8 @@ mod tests {
         assert_eq!(lines.first().map(String::as_str), Some("3"));
     }
 
-    /// When the exit is known, the last output lines are in `recent`. The
-    /// script stops before its last line arrives.
+    /// `final_lines` has the last output lines. The script stops before its
+    /// last line arrives.
     #[tokio::test]
     async fn exit_is_known_after_the_last_lines() {
         use std::os::unix::fs::PermissionsExt;
@@ -289,6 +300,6 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut child = spawn(script.to_str().unwrap(), Path::new("/dev/null")).unwrap();
         assert!(child.wait_exit(Duration::from_secs(10)).await);
-        assert!(has_dco_error(&child.recent.snapshot()));
+        assert!(has_dco_error(&child.final_lines().await));
     }
 }

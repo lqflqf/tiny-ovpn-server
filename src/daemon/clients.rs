@@ -100,6 +100,7 @@ impl Daemon {
             cid,
             env: ev.env,
             real: real.clone(),
+            at: crate::now(),
         };
         self.spawn_check(
             move |c| auth::connect_job(c, &job, crate::now()),

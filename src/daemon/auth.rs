@@ -81,11 +81,14 @@ pub(super) struct Connect {
     pub cid: u64,
     pub env: HashMap<String, String>,
     pub real: Option<String>,
+    /// Time of the CONNECT event. The session starts at this time, also if
+    /// the DB job runs later.
+    pub at: i64,
 }
 
 /// Check a new client ([`connect_decision`]). If the client is allowed, open
 /// its session in the same DB job, so that the session exists before the
-/// daemon sends `client-auth`.
+/// daemon sends `client-auth`. The checks use `now`, the time of the job.
 pub(super) fn connect_job(conn: &Connection, c: &Connect, now: i64) -> Result<(Decision, String)> {
     let (decision, ciphers) = connect_decision(conn, &c.env, now)?;
     if let Decision::Allow {
@@ -99,7 +102,7 @@ pub(super) fn connect_job(conn: &Connection, c: &Connect, now: i64) -> Result<(D
             *profile_id,
             serial,
             c.real.as_deref(),
-            now,
+            c.at,
         )
         .context("cannot store the session")?;
     }

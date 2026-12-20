@@ -345,7 +345,7 @@ impl Daemon {
                 }
                 Exit::ChildExited(status) => {
                     warn!(%status, "OpenVPN stopped");
-                    self.count_dco_failure();
+                    self.count_dco_failure().await;
                     self.stop_openvpn(false).await;
                 }
             }
@@ -405,11 +405,14 @@ impl Daemon {
         }
     }
 
-    fn count_dco_failure(&mut self) {
-        let Some(child) = self.child.as_ref() else {
+    async fn count_dco_failure(&mut self) {
+        if self.disable_dco {
+            return;
+        }
+        let Some(child) = self.child.as_mut() else {
             return;
         };
-        if self.disable_dco || !openvpn::has_dco_error(&child.recent.snapshot()) {
+        if !openvpn::has_dco_error(&child.final_lines().await) {
             return;
         }
         self.dco_failures += 1;
