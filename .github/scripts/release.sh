@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Release steps for main.yml.
 #
-#   release.sh version   Find or make the draft release of GITHUB_SHA.
-#                        Outputs: tag, published (true or false).
+#   release.sh version   Find or make the draft release of GITHUB_SHA and its
+#                        git tag. Outputs: tag, published (true or false).
 #   release.sh publish   Tag the tested candidate digest (TAG, DIGEST) and
 #                        publish the release.
 #   release.sh cleanup   Delete candidate images that are older than 30 days.
 #
 # The draft GitHub release keeps the state of a release: its tag
 # (<OpenVPN version>-rN) and its target commit. A run for a commit that already
-# has a release uses the same tag, so a re-run does not take a new N.
+# has a release uses the same tag, so a re-run does not take a new N. The
+# version step makes the git tag before the build, because GitHub can reject a
+# tag that an old immutable release used. Then the step takes the next N.
 set -euo pipefail
 
 repo=${GITHUB_REPOSITORY:?}
@@ -28,6 +30,30 @@ releases() {
         --jq '.[] | [.tag_name, .target_commitish, (.draft | tostring)] | @tsv'
 }
 
+# Make the git tag TAG on this commit before the build, because the image
+# contains the tag. Return 1 if GitHub does not let us use TAG: with immutable
+# releases, the tag of a published release stays reserved after its release
+# and its tag are deleted. GitHub then rejects the tag with "Reference update
+# failed".
+reserve_tag() {
+    local tag=$1 out commit
+    if out=$(gh api -X POST "repos/$repo/git/refs" -f "ref=refs/tags/$tag" -f "sha=$sha" 2>&1); then
+        echo "Made the git tag $tag on $sha."
+        return 0
+    fi
+    if grep -q 'Reference already exists' <<<"$out"; then
+        commit=$(gh api "repos/$repo/commits/$tag" --jq .sha) ||
+            fail "cannot find the commit of the git tag $tag"
+        [[ $commit == "$sha" ]] || fail "the git tag $tag points to $commit, not $sha"
+        return 0
+    fi
+    if grep -q 'Reference update failed' <<<"$out"; then
+        echo "::warning::GitHub does not let us make the git tag $tag. An old immutable release possibly used it."
+        return 1
+    fi
+    fail "cannot make the git tag $tag: $out"
+}
+
 cmd_version() {
     local openvpn all tag published max t n
     openvpn=$(sed -n 's/^ARG OPENVPN_VERSION=//p' Dockerfile)
@@ -38,8 +64,18 @@ cmd_version() {
     tag=$(awk -F'\t' -v sha="$sha" '$2 == sha { print $1; exit }' <<<"$all")
     if [[ -n $tag ]]; then
         echo "The release $tag of $sha exists. Resume it."
-    else
-        # N: one more than the highest N of the git tags and the drafts.
+        if ! reserve_tag "$tag"; then
+            [[ $(awk -F'\t' -v tag="$tag" '$1 == tag { print $3 }' <<<"$all") == true ]] ||
+                fail "the release $tag is published, but GitHub rejects its git tag. Examine it manually."
+            echo "Delete the draft $tag and use a new tag."
+            gh release delete "$tag" --repo "$repo" --yes
+            all=$(releases)
+            tag=""
+        fi
+    fi
+    if [[ -z $tag ]]; then
+        # N: one more than the highest N of the git tags and the releases. Skip
+        # the tags that GitHub does not let us use.
         max=0
         for t in $(git tag -l "$openvpn-r*") $(cut -f1 <<<"$all"); do
             if [[ $t =~ ^${openvpn//./\\.}-r([1-9][0-9]*)$ ]]; then
@@ -49,9 +85,15 @@ cmd_version() {
                 fi
             fi
         done
-        tag="$openvpn-r$((max + 1))"
+        for ((n = max + 1; n <= max + 20; n++)); do
+            if reserve_tag "$openvpn-r$n"; then
+                tag="$openvpn-r$n"
+                break
+            fi
+        done
+        [[ -n $tag ]] || fail "GitHub does not let us use $openvpn-r$((max + 1)) to $openvpn-r$((max + 20))"
         echo "New release $tag of $sha."
-        gh release create "$tag" --repo "$repo" --draft --target "$sha" \
+        gh release create "$tag" --repo "$repo" --draft --verify-tag --target "$sha" \
             --title "$tag" --generate-notes >/dev/null
     fi
 
