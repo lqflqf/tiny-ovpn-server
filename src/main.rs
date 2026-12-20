@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use tiny_ovpn_server::cli::ProfileChange;
+use tiny_ovpn_server::render::{self, Protocol};
 use tiny_ovpn_server::{cli, daemon, db, error, fsutil, logging, paths::Paths, profiles};
 
 #[derive(Parser)]
@@ -20,11 +21,10 @@ enum Command {
     /// Run the daemon (container entry point, started by s6).
     Serve {
         /// File descriptor for the s6 readiness notification.
-        /// Default: 3 if it is an open pipe.
         #[arg(long)]
         notify_fd: Option<i32>,
     },
-    /// Stop an orphaned OpenVPN and delete the key files (s6 finish script).
+    /// Stop an orphaned OpenVPN and delete the key files. The s6 finish script runs this.
     #[command(hide = true)]
     Cleanup,
     /// Show and change the server settings.
@@ -74,14 +74,12 @@ enum ProfileCommand {
     /// Add a profile. The command shows the ID of the new profile.
     Add {
         /// Name of the profile: 1 to 64 characters a-z, 0-9, '.', '_' or '-'.
+        /// [default: profile-<ID>]
         #[arg(value_parser = parse_name)]
-        name: String,
+        name: Option<String>,
         /// Lifetime of the certificate, 1 to 3650 days [default: 3650d].
         #[arg(long, value_name = "DAYS", value_parser = cli::parse_days)]
         expires: Option<i64>,
-        /// Data cipher: AES-128-GCM, AES-256-GCM or CHACHA20-POLY1305 [default: AES-128-GCM].
-        #[arg(long, value_parser = parse_cipher)]
-        cipher: Option<String>,
         /// A note about the profile, for example the user.
         #[arg(long)]
         note: Option<String>,
@@ -100,11 +98,18 @@ enum ProfileCommand {
         /// Write to FILE (mode 0600), not to stdout. Without FILE: <name>.ovpn.
         #[arg(short = 'o', long = "output", value_name = "FILE", num_args = 0..=1)]
         output: Option<Option<PathBuf>>,
+        /// Protocols of the connection blocks, in the order that the client tries them:
+        /// udp, tcp, udp,tcp or tcp,udp.
+        #[arg(long, value_name = "PROTOCOLS", default_value = "udp,tcp", value_parser = render::parse_protocols)]
+        proto: ::std::vec::Vec<Protocol>,
     },
     /// Make a new certificate and key. Devices with the old file are disconnected.
     Renew {
         #[arg(value_parser = clap::value_parser!(i64).range(1..))]
         id: i64,
+        /// Lifetime of the new certificate, 1 to 3650 days [default: 3650d].
+        #[arg(long, value_name = "DAYS", value_parser = cli::parse_days)]
+        expires: Option<i64>,
     },
     /// Stop a profile. Its sessions are disconnected and cannot connect again.
     Deactivate {
@@ -144,18 +149,10 @@ fn parse_name(value: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-fn parse_cipher(value: &str) -> Result<String, String> {
-    profiles::parse_cipher(value)
-        .map(str::to_string)
-        .map_err(|e| e.to_string())
-}
-
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Serve { notify_fd } => {
-            serve(notify_fd.or_else(default_notify_fd), logging::init())
-        }
+        Command::Serve { notify_fd } => serve(notify_fd, logging::init()),
         Command::Cleanup => {
             logging::init();
             match daemon::cleanup(&Paths::from_env()) {
@@ -252,14 +249,13 @@ async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
         ProfileCommand::Add {
             name,
             expires,
-            cipher,
             note,
-        } => cli::profile_add(&paths, &name, expires, cipher.as_deref(), note.as_deref()).await?,
+        } => cli::profile_add(&paths, name.as_deref(), expires, note.as_deref()).await?,
         ProfileCommand::List => cli::profile_list(&cli::open_db(&paths)?, now())?,
         ProfileCommand::Show { id } => cli::profile_show(&cli::open_db(&paths)?, id, now())?,
-        ProfileCommand::Export { id, output } => {
-            let (p, conf) = cli::profile_export(&cli::open_db(&paths)?, id)?;
-            if p.status != db::ACTIVE {
+        ProfileCommand::Export { id, output, proto } => {
+            let (p, conf) = cli::profile_export(&cli::open_db(&paths)?, id, &proto)?;
+            if p.status != db::ProfileStatus::Active {
                 eprintln!(
                     "warning: profile {id} is {}. The file cannot connect until you run: tovpn profile activate {id}",
                     p.status
@@ -280,8 +276,11 @@ async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
                 }
             }
         }
-        ProfileCommand::Renew { id } => {
-            cli::profile_change(&paths, ProfileChange::Renew, id).await?
+        ProfileCommand::Renew { id, expires } => {
+            let change = ProfileChange::Renew {
+                expires_days: expires,
+            };
+            cli::profile_change(&paths, change, id).await?
         }
         ProfileCommand::Deactivate { id } => {
             cli::profile_change(&paths, ProfileChange::Deactivate, id).await?
@@ -337,19 +336,6 @@ fn serve(notify_fd: Option<i32>, log: logging::Handle) -> ExitCode {
     }
 }
 
-/// s6 gives the readiness pipe as file descriptor 3.
-fn default_notify_fd() -> Option<i32> {
-    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
-    // SAFETY: fstat writes into `st` only. A closed descriptor gives -1.
-    let rc = unsafe { libc::fstat(3, st.as_mut_ptr()) };
-    if rc != 0 {
-        return None;
-    }
-    // SAFETY: fstat returned 0, so `st` is initialized.
-    let st = unsafe { st.assume_init() };
-    (st.st_mode & libc::S_IFMT == libc::S_IFIFO).then_some(3)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,8 +352,6 @@ mod tests {
             "alice",
             "--expires",
             "30d",
-            "--cipher",
-            "aes-256-gcm",
             "--note",
             "Alice",
         ])
@@ -377,34 +361,42 @@ mod tests {
                 ProfileCommand::Add {
                     name,
                     expires,
-                    cipher,
                     note,
                 },
         } = cli.command
         else {
             panic!("not profile add");
         };
-        assert_eq!(name, "alice");
+        assert_eq!(name.as_deref(), Some("alice"));
         assert_eq!(expires, Some(30));
-        assert_eq!(cipher.as_deref(), Some("AES-256-GCM"));
         assert_eq!(note.as_deref(), Some("Alice"));
 
         let Command::Profile {
-            command: ProfileCommand::Add {
-                expires, cipher, ..
-            },
+            command: ProfileCommand::Add { expires, note, .. },
         } = parse(&["profile", "add", "bob"]).unwrap().command
         else {
             panic!("not profile add");
         };
-        assert_eq!((expires, cipher), (None, None));
+        assert_eq!((expires, note), (None, None));
+
+        let Command::Profile {
+            command: ProfileCommand::Add { name, note, .. },
+        } = parse(&["profile", "add", "--note", "Carol"])
+            .unwrap()
+            .command
+        else {
+            panic!("not profile add");
+        };
+        assert_eq!((name, note.as_deref()), (None, Some("Carol")));
+        assert!(parse(&["profile", "add"]).is_ok());
 
         for bad in [
             &["profile", "add", "Alice"][..],
-            &["profile", "add", "a", "--cipher", "BF-CBC"],
+            &["profile", "add", "profile-3"],
+            &["profile", "add", "a", "--cipher", "AES-128-GCM"],
             &["profile", "add", "a", "--expires", "0d"],
             &["profile", "add", "a", "--expires", "3651d"],
-            &["profile", "add"],
+            &["profile", "add", "a", "b"],
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
@@ -430,6 +422,27 @@ mod tests {
     }
 
     #[test]
+    fn renew_expires_argument() {
+        let expires = |args: &[&str]| match parse(args).unwrap().command {
+            Command::Profile {
+                command: ProfileCommand::Renew { expires, .. },
+            } => expires,
+            _ => panic!("not profile renew"),
+        };
+        assert_eq!(expires(&["profile", "renew", "7"]), None);
+        assert_eq!(
+            expires(&["profile", "renew", "7", "--expires", "30d"]),
+            Some(30)
+        );
+        for bad in ["0d", "3651", "x"] {
+            assert!(
+                parse(&["profile", "renew", "7", "--expires", bad]).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn export_output_argument() {
         let output = |args: &[&str]| match parse(args).unwrap().command {
             Command::Profile {
@@ -443,6 +456,36 @@ mod tests {
             output(&["profile", "export", "7", "-o", "a.ovpn"]),
             Some(Some(PathBuf::from("a.ovpn")))
         );
+    }
+
+    #[test]
+    fn export_proto_argument() {
+        use Protocol::{Tcp, Udp};
+        let export = |args: &[&str]| match parse(args).unwrap().command {
+            Command::Profile {
+                command: ProfileCommand::Export { output, proto, .. },
+            } => (output, proto),
+            _ => panic!("not profile export"),
+        };
+        assert_eq!(export(&["profile", "export", "7"]), (None, vec![Udp, Tcp]));
+        assert_eq!(
+            export(&["profile", "export", "7", "--proto", "TCP, udp"]),
+            (None, vec![Tcp, Udp])
+        );
+        assert_eq!(
+            export(&["profile", "export", "7", "-o", "--proto", "tcp"]),
+            (Some(None), vec![Tcp])
+        );
+        assert_eq!(
+            export(&["profile", "export", "7", "--proto", "udp", "-o", "a.ovpn"]),
+            (Some(Some(PathBuf::from("a.ovpn"))), vec![Udp])
+        );
+        for bad in ["udp,udp", "", "udp,", "icmp"] {
+            assert!(
+                parse(&["profile", "export", "7", "--proto", bad]).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

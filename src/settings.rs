@@ -25,6 +25,20 @@ impl ValueType {
     }
 }
 
+/// When a changed value applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Apply {
+    /// The daemon applies the value at once. `done` tells the user that the
+    /// value applies now.
+    Now { done: &'static str },
+    /// At the next OpenVPN start.
+    NextStart,
+    /// To new connections.
+    NewConnections,
+    /// At the next profile export.
+    NextExport,
+}
+
 /// Definition of one setting.
 #[derive(Debug)]
 pub struct SettingDef {
@@ -32,13 +46,20 @@ pub struct SettingDef {
     pub default: &'static str,
     pub value_type: ValueType,
     pub description: &'static str,
+    pub apply: Apply,
+    /// Check a trimmed value. Return it in normal form, or the reason why it
+    /// is not valid.
+    check: fn(&str) -> Result<String, String>,
 }
 
 pub const PUBLIC_HOST: &str = "server.public_host";
 pub const UDP_PORT: &str = "server.udp_port";
 pub const TCP_PORT: &str = "server.tcp_port";
+pub const DATA_CIPHER: &str = "server.data_cipher";
 pub const DNS_UPSTREAMS: &str = "dns.upstreams";
 pub const LOG_LEVEL: &str = "log.level";
+pub const VPN_SUBNET: &str = "vpn.subnet";
+pub const VPN_MTU: &str = "vpn.mtu";
 
 /// All settings.
 pub const SETTINGS: &[SettingDef] = &[
@@ -47,32 +68,74 @@ pub const SETTINGS: &[SettingDef] = &[
         default: "",
         value_type: ValueType::String,
         description: "Public host name or IPv4 address of the server. Used in exported profiles.",
+        apply: Apply::NextExport,
+        check: check_public_host,
     },
     SettingDef {
         key: UDP_PORT,
         default: "1194",
         value_type: ValueType::Int,
-        description: "Public UDP port (compose port map). Used in exported profiles.",
+        description: "Host UDP port (compose port map). Used in exported profiles.",
+        apply: Apply::NextExport,
+        check: check_port,
     },
     SettingDef {
         key: TCP_PORT,
         default: "443",
         value_type: ValueType::Int,
-        description: "Public TCP port (compose port map). Used in exported profiles.",
+        description: "Host TCP port (compose port map). Used in exported profiles.",
+        apply: Apply::NextExport,
+        check: check_port,
+    },
+    SettingDef {
+        key: DATA_CIPHER,
+        default: "AES-128-GCM",
+        value_type: ValueType::String,
+        description: "Preferred data cipher: AES-128-GCM, AES-256-GCM or CHACHA20-POLY1305. Applies to new connections.",
+        apply: Apply::NewConnections,
+        check: check_cipher,
     },
     SettingDef {
         key: DNS_UPSTREAMS,
         default: "1.1.1.1,1.0.0.1",
         value_type: ValueType::List,
         description: "IPv4 addresses of the upstream DNS servers that dnsmasq uses.",
+        apply: Apply::Now {
+            done: "dnsmasq uses the new DNS servers now.",
+        },
+        check: check_upstreams,
+    },
+    SettingDef {
+        key: VPN_SUBNET,
+        default: "10.13.20.0/24",
+        value_type: ValueType::String,
+        description: "Tunnel subnet: a private IPv4 /24 network. Applies at the next OpenVPN start.",
+        apply: Apply::NextStart,
+        check: check_subnet,
+    },
+    SettingDef {
+        key: VPN_MTU,
+        default: "1420",
+        value_type: ValueType::Int,
+        description: "MTU of the tunnel, 1280 to 1500. The server pushes it to the clients. Applies at the next OpenVPN start.",
+        apply: Apply::NextStart,
+        check: check_mtu,
     },
     SettingDef {
         key: LOG_LEVEL,
         default: "info",
         value_type: ValueType::String,
         description: "Log level of the daemon: error, warn, info, debug or trace.",
+        apply: Apply::Now {
+            done: "The daemon uses the new log level now.",
+        },
+        check: check_log_level,
     },
 ];
+
+/// Data ciphers that the server accepts, in the order of the fallback.
+/// `DATA_CIPHERS` in `lib.rs` has the same order.
+pub const CIPHERS: &[&str] = &["AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305"];
 
 /// Log levels that `log.level` accepts.
 pub const LOG_LEVELS: &[&str] = &["error", "warn", "info", "debug", "trace"];
@@ -96,54 +159,194 @@ pub fn find(key: &str) -> Option<&'static SettingDef> {
 
 /// Check a value and return it in normal form.
 pub fn validate(key: &str, value: &str) -> Result<String, SettingError> {
-    let invalid = |reason: &str| SettingError::InvalidValue {
+    let def = find(key).ok_or_else(|| SettingError::UnknownKey(key.to_string()))?;
+    (def.check)(value.trim()).map_err(|reason| SettingError::InvalidValue {
         key: key.to_string(),
-        reason: reason.to_string(),
-    };
-    let value = value.trim();
-    match key {
-        PUBLIC_HOST => {
-            if value.is_empty() || value.parse::<Ipv4Addr>().is_ok() || is_hostname(value) {
-                Ok(value.to_ascii_lowercase())
-            } else {
-                Err(invalid("use a host name or an IPv4 address"))
-            }
-        }
-        UDP_PORT | TCP_PORT => match value.parse::<u16>() {
-            Ok(p) if p > 0 => Ok(p.to_string()),
-            _ => Err(invalid("use a port from 1 to 65535")),
-        },
-        DNS_UPSTREAMS => {
-            let items: Vec<&str> = value
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if items.is_empty() {
-                return Err(invalid("give at least one IPv4 address"));
-            }
-            if items.len() > MAX_UPSTREAMS {
-                return Err(invalid("give at most 8 addresses"));
-            }
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                let ip: Ipv4Addr = item
-                    .parse()
-                    .map_err(|_| invalid(&format!("'{item}' is not an IPv4 address")))?;
-                out.push(ip.to_string());
-            }
-            Ok(out.join(","))
-        }
-        LOG_LEVEL => {
-            let v = value.to_ascii_lowercase();
-            if LOG_LEVELS.contains(&v.as_str()) {
-                Ok(v)
-            } else {
-                Err(invalid("use error, warn, info, debug or trace"))
-            }
-        }
-        _ => Err(SettingError::UnknownKey(key.to_string())),
+        reason,
+    })
+}
+
+fn check_public_host(value: &str) -> Result<String, String> {
+    if value.is_empty() || value.parse::<Ipv4Addr>().is_ok() || is_hostname(value) {
+        Ok(value.to_ascii_lowercase())
+    } else {
+        Err("use a host name or an IPv4 address".into())
     }
+}
+
+fn check_port(value: &str) -> Result<String, String> {
+    match value.parse::<u16>() {
+        Ok(p) if p > 0 => Ok(p.to_string()),
+        _ => Err("use a port from 1 to 65535".into()),
+    }
+}
+
+fn check_upstreams(value: &str) -> Result<String, String> {
+    let items: Vec<&str> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        return Err("give at least one IPv4 address".into());
+    }
+    if items.len() > MAX_UPSTREAMS {
+        return Err(format!("give at most {MAX_UPSTREAMS} addresses"));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let ip: Ipv4Addr = item
+            .parse()
+            .map_err(|_| format!("'{item}' is not an IPv4 address"))?;
+        out.push(ip.to_string());
+    }
+    Ok(out.join(","))
+}
+
+fn check_cipher(value: &str) -> Result<String, String> {
+    parse_cipher(value)
+        .map(str::to_string)
+        .ok_or_else(|| "use AES-128-GCM, AES-256-GCM or CHACHA20-POLY1305".into())
+}
+
+fn check_subnet(value: &str) -> Result<String, String> {
+    Subnet::parse(value).map(|s| s.to_string()).ok_or_else(|| {
+        "use a private IPv4 /24 network, for example 10.13.20.0/24, \
+         in 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10"
+            .into()
+    })
+}
+
+fn check_mtu(value: &str) -> Result<String, String> {
+    Mtu::parse(value)
+        .map(|m| m.to_string())
+        .ok_or_else(|| format!("use an MTU from {} to {}", Mtu::MIN, Mtu::MAX))
+}
+
+fn check_log_level(value: &str) -> Result<String, String> {
+    let v = value.to_ascii_lowercase();
+    if LOG_LEVELS.contains(&v.as_str()) {
+        Ok(v)
+    } else {
+        Err("use error, warn, info, debug or trace".into())
+    }
+}
+
+/// The tunnel subnet (`vpn.subnet`): a private IPv4 /24 network. The server
+/// has the first address. The clients get addresses from the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Subnet(Ipv4Addr);
+
+impl Subnet {
+    /// Netmask of a /24 network.
+    pub const NETMASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
+
+    /// Parse `a.b.c.0/24`. The network must be in 10.0.0.0/8,
+    /// 172.16.0.0/12, 192.168.0.0/16 or 100.64.0.0/10.
+    pub fn parse(value: &str) -> Option<Self> {
+        let (addr, prefix) = value.trim().split_once('/')?;
+        let addr: Ipv4Addr = addr.parse().ok()?;
+        let [a, b, _, host] = addr.octets();
+        let shared = a == 100 && (b & 0xc0) == 64;
+        (prefix == "24" && host == 0 && (addr.is_private() || shared)).then_some(Self(addr))
+    }
+
+    /// The network address.
+    pub fn network(self) -> Ipv4Addr {
+        self.0
+    }
+
+    /// The address of the server in the tunnel. dnsmasq listens on it.
+    pub fn server_ip(self) -> Ipv4Addr {
+        let [a, b, c, _] = self.0.octets();
+        Ipv4Addr::new(a, b, c, 1)
+    }
+}
+
+impl std::fmt::Display for Subnet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/24", self.0)
+    }
+}
+
+/// The MTU of the tunnel (`vpn.mtu`). The minimum is 1280 because Linux
+/// disables IPv6 on an interface with a smaller MTU, and the server pushes an
+/// IPv6 address to the clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mtu(u16);
+
+impl Mtu {
+    pub const MIN: u16 = 1280;
+    pub const MAX: u16 = 1500;
+
+    /// Parse a decimal MTU from [`Mtu::MIN`] to [`Mtu::MAX`].
+    pub fn parse(value: &str) -> Option<Self> {
+        let mtu: u16 = value.trim().parse().ok()?;
+        (Self::MIN..=Self::MAX).contains(&mtu).then_some(Self(mtu))
+    }
+
+    /// The largest TCP MSS that fits in the tunnel: the MTU minus the IPv6
+    /// header (40 bytes) and the TCP header (20 bytes). The value is also
+    /// correct for IPv4, which has a smaller header.
+    pub fn tcp_mss(self) -> u16 {
+        self.0 - 60
+    }
+}
+
+impl std::fmt::Display for Mtu {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// Find a data cipher. The value is not case-sensitive. Return the normal form.
+pub fn parse_cipher(value: &str) -> Option<&'static str> {
+    CIPHERS
+        .iter()
+        .copied()
+        .find(|c| c.eq_ignore_ascii_case(value.trim()))
+}
+
+/// The `data-ciphers` list for a client: the preferred cipher first, then
+/// the other ciphers in the order of [`CIPHERS`]. Return `None` if the
+/// preferred cipher is not valid.
+pub fn data_ciphers(preferred: &str) -> Option<String> {
+    let first = parse_cipher(preferred)?;
+    let list: Vec<&str> = std::iter::once(first)
+        .chain(CIPHERS.iter().copied().filter(|c| *c != first))
+        .collect();
+    Some(list.join(":"))
+}
+
+/// Name of the environment variable that gives the first value of a
+/// setting: `TOVPN_`, then the key in uppercase with `_` for `.`. For
+/// example, `server.udp_port` gives `TOVPN_SERVER_UDP_PORT`.
+pub fn env_name(key: &str) -> String {
+    format!("TOVPN_{}", key.to_ascii_uppercase().replace('.', "_"))
+}
+
+/// The first values of the settings from the environment ([`env_name`]).
+/// `get` reads one variable. An empty variable is ignored. Return the values
+/// in normal form, in registry order.
+pub fn seeds_from(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<(&'static str, String)>, SettingError> {
+    let mut out = Vec::new();
+    for def in SETTINGS {
+        let name = env_name(def.key);
+        let Some(value) = get(&name).filter(|v| !v.trim().is_empty()) else {
+            continue;
+        };
+        let value = validate(def.key, &value).map_err(|e| match e {
+            SettingError::InvalidValue { reason, .. } => SettingError::InvalidValue {
+                key: name.clone(),
+                reason,
+            },
+            other => other,
+        })?;
+        out.push((def.key, value));
+    }
+    Ok(out)
 }
 
 /// Parse the `dns.upstreams` value.
@@ -208,6 +411,38 @@ mod tests {
     }
 
     #[test]
+    fn seeds_from_the_environment() {
+        assert_eq!(env_name(UDP_PORT), "TOVPN_SERVER_UDP_PORT");
+        assert_eq!(env_name(DNS_UPSTREAMS), "TOVPN_DNS_UPSTREAMS");
+        let env = |vars: &[(&str, &str)]| {
+            let vars: Vec<(String, String)> = vars
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |name: &str| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        };
+        assert_eq!(seeds_from(env(&[])).unwrap(), Vec::new());
+        assert_eq!(
+            seeds_from(env(&[
+                ("TOVPN_LOG_LEVEL", "DEBUG"),
+                ("TOVPN_SERVER_PUBLIC_HOST", "VPN.example.com"),
+                ("TOVPN_SERVER_TCP_PORT", " "),
+                ("TOVPN_DATA_DIR", "/x"),
+            ]))
+            .unwrap(),
+            vec![
+                (PUBLIC_HOST, "vpn.example.com".to_string()),
+                (LOG_LEVEL, "debug".to_string()),
+            ]
+        );
+        let err = seeds_from(env(&[("TOVPN_SERVER_UDP_PORT", "0")])).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid value for TOVPN_SERVER_UDP_PORT: use a port from 1 to 65535"
+        );
+    }
+
+    #[test]
     fn defaults_are_valid() {
         for def in SETTINGS {
             assert_eq!(validate(def.key, def.default).unwrap(), def.default);
@@ -234,6 +469,29 @@ mod tests {
         assert!(validate(UDP_PORT, "abc").is_err());
     }
 
+    /// The default port map in docker-compose.yml publishes the default host
+    /// ports of the settings on the container port.
+    #[test]
+    fn compose_port_map() {
+        let compose = include_str!("../docker-compose.yml");
+        let maps: Vec<&str> = compose
+            .lines()
+            .map(str::trim)
+            .filter_map(|l| l.strip_prefix("- \""))
+            .filter_map(|l| l.strip_suffix('"'))
+            .filter(|l| l.ends_with("/udp") || l.ends_with("/tcp"))
+            .collect();
+        let default = |key| find(key).unwrap().default;
+        let port = crate::LISTEN_PORT;
+        assert_eq!(
+            maps,
+            [
+                format!("{}:{port}/udp", default(UDP_PORT)),
+                format!("{}:{port}/tcp", default(TCP_PORT)),
+            ]
+        );
+    }
+
     #[test]
     fn upstreams() {
         assert_eq!(
@@ -246,6 +504,83 @@ mod tests {
     }
 
     #[test]
+    fn data_cipher() {
+        assert_eq!(
+            validate(DATA_CIPHER, " chacha20-poly1305 ").unwrap(),
+            "CHACHA20-POLY1305"
+        );
+        let err = validate(DATA_CIPHER, "AES-256-CBC")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("AES-128-GCM, AES-256-GCM or CHACHA20-POLY1305"));
+        assert!(validate(DATA_CIPHER, "").is_err());
+    }
+
+    #[test]
+    fn data_ciphers_order() {
+        assert_eq!(
+            data_ciphers("AES-128-GCM").unwrap(),
+            "AES-128-GCM:AES-256-GCM:CHACHA20-POLY1305"
+        );
+        assert_eq!(
+            data_ciphers("aes-256-gcm").unwrap(),
+            "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305"
+        );
+        assert_eq!(
+            data_ciphers("CHACHA20-POLY1305").unwrap(),
+            "CHACHA20-POLY1305:AES-256-GCM:AES-128-GCM"
+        );
+        assert_eq!(data_ciphers("BF-CBC"), None);
+    }
+
+    #[test]
+    fn server_accepts_the_same_ciphers() {
+        assert_eq!(crate::DATA_CIPHERS, CIPHERS.join(":"));
+    }
+
+    #[test]
+    fn vpn_subnet() {
+        for ok in [
+            "10.13.20.0/24",
+            " 192.168.77.0/24 ",
+            "172.31.255.0/24",
+            "100.64.0.0/24",
+            "100.127.1.0/24",
+        ] {
+            assert_eq!(validate(VPN_SUBNET, ok).unwrap(), ok.trim(), "{ok}");
+        }
+        for bad in [
+            "10.13.20.1/24",
+            "10.13.20.0/16",
+            "10.13.20.0",
+            "8.8.8.0/24",
+            "172.32.0.0/24",
+            "100.128.0.0/24",
+            "10.13.20.0/24/24",
+            "fd00::/64",
+            "",
+        ] {
+            assert!(validate(VPN_SUBNET, bad).is_err(), "{bad}");
+        }
+        let s = Subnet::parse("192.168.77.0/24").unwrap();
+        assert_eq!(s.network(), Ipv4Addr::new(192, 168, 77, 0));
+        assert_eq!(s.server_ip(), Ipv4Addr::new(192, 168, 77, 1));
+        assert_eq!(s.to_string(), "192.168.77.0/24");
+    }
+
+    #[test]
+    fn vpn_mtu() {
+        for (ok, normal) in [("1420", "1420"), (" 1280 ", "1280"), ("1500", "1500")] {
+            assert_eq!(validate(VPN_MTU, ok).unwrap(), normal, "{ok}");
+        }
+        for bad in ["1279", "1501", "0", "-1420", "1420.0", "", "abc", "65536"] {
+            assert!(validate(VPN_MTU, bad).is_err(), "{bad}");
+        }
+        assert_eq!(Mtu::parse("1420").unwrap().tcp_mss(), 1360);
+        assert_eq!(Mtu::parse("1280").unwrap().tcp_mss(), 1220);
+    }
+
+    #[test]
     fn log_level_and_unknown_key() {
         assert_eq!(validate(LOG_LEVEL, "DEBUG").unwrap(), "debug");
         assert!(validate(LOG_LEVEL, "verbose").is_err());
@@ -253,5 +588,16 @@ mod tests {
             validate("server.max_clients", "10"),
             Err(SettingError::UnknownKey("server.max_clients".into()))
         );
+    }
+
+    #[test]
+    fn only_settings_that_the_daemon_applies_apply_now() {
+        // daemon/ctl.rs::setting_changed applies these keys at once.
+        let now: Vec<&str> = SETTINGS
+            .iter()
+            .filter(|d| matches!(d.apply, Apply::Now { .. }))
+            .map(|d| d.key)
+            .collect();
+        assert_eq!(now, [DNS_UPSTREAMS, LOG_LEVEL]);
     }
 }

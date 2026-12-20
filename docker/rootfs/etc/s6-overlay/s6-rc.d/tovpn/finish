@@ -2,25 +2,10 @@
 # s6 runs this script after tovpn serve stops. $1 is the exit code (256 if a
 # signal stopped the daemon).
 
-# Stop an OpenVPN process that the daemon did not stop.
-pidfile=/run/tovpn/openvpn.pid
-if [ -f "$pidfile" ]; then
-    pid=$(cat "$pidfile")
-    case "$pid" in
-        '' | *[!0-9]*) ;;
-        *)
-            if [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = openvpn ]; then
-                kill -TERM "$pid" 2>/dev/null
-                i=0
-                while [ "$i" -lt 30 ] && [ -d "/proc/$pid" ]; do
-                    sleep 0.1
-                    i=$((i + 1))
-                done
-                kill -KILL "$pid" 2>/dev/null
-            fi
-            ;;
-    esac
-fi
+# Stop an OpenVPN process that the daemon did not stop, and delete the key
+# files. This takes at most 4 s. timeout-finish gives the script 8 s, so the
+# exit code handling below always runs.
+tovpn cleanup
 
 # Exit code 100 is a fatal error. Stop the container: do not restart the
 # daemon in a loop. The tovpn-exitcode service sets the exit code of the

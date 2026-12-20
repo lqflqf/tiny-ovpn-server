@@ -7,6 +7,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,8 +15,14 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::db::Profile;
+use crate::dnsmasq::ServiceState;
+use crate::openvpn::DcoState;
+
 /// Maximum size of a request line.
 const MAX_REQUEST: u64 = 64 * 1024;
+/// Maximum time to receive the request line. The CLI sends it at once.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A request from the CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,16 +32,17 @@ pub enum Request {
     ServerRestart,
     SettingChanged(String),
     ProfileAdd {
-        name: String,
+        #[serde(default)]
+        name: Option<String>,
         #[serde(default)]
         expires_days: Option<i64>,
-        #[serde(default)]
-        cipher: Option<String>,
         #[serde(default)]
         note: Option<String>,
     },
     ProfileRenew {
         id: i64,
+        #[serde(default)]
+        expires_days: Option<i64>,
     },
     ProfileDeactivate {
         id: i64,
@@ -52,6 +60,39 @@ pub enum Request {
     SessionKill {
         id: i64,
     },
+}
+
+/// Data of the response to [`Request::Status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusInfo {
+    pub version: String,
+    /// True if OpenVPN runs and the daemon has its management connection.
+    pub openvpn_running: bool,
+    pub dco: DcoState,
+    pub dnsmasq: ServiceState,
+    /// Number of open sessions.
+    pub sessions: usize,
+    /// Expiry of the server certificate that OpenVPN uses. If OpenVPN does
+    /// not run, the expiry of the certificate in the DB.
+    pub server_cert_not_after: i64,
+    /// Expiry of a newer server certificate in the DB. It applies at the next
+    /// OpenVPN start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_server_cert_not_after: Option<i64>,
+    pub ca_not_after: i64,
+    pub public_host: String,
+    pub healthy: bool,
+}
+
+/// Data of the response to a profile change (renew, deactivate, activate, delete).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileChangeResult {
+    pub profile: Profile,
+    /// Number of sessions that the daemon sent a disconnect command to.
+    pub disconnected: usize,
+    /// Number of sessions that the daemon cannot send a disconnect command to.
+    #[serde(default)]
+    pub not_disconnected: usize,
 }
 
 /// A response to the CLI.
@@ -103,13 +144,17 @@ pub fn listen(path: &Path) -> Result<UnixListener> {
 
 /// Accept connections and send each request to `tx`.
 pub fn serve(listener: UnixListener, tx: mpsc::Sender<Incoming>) {
+    serve_with(listener, tx, READ_TIMEOUT);
+}
+
+fn serve_with(listener: UnixListener, tx: mpsc::Sender<Incoming>, read_timeout: Duration) {
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
                     let tx = tx.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = handle(stream, tx).await {
+                        if let Err(e) = handle(stream, tx, read_timeout).await {
                             tracing::debug!("control connection error: {e:#}");
                         }
                     });
@@ -123,12 +168,17 @@ pub fn serve(listener: UnixListener, tx: mpsc::Sender<Incoming>) {
     });
 }
 
-async fn handle(stream: UnixStream, tx: mpsc::Sender<Incoming>) -> Result<()> {
+async fn handle(
+    stream: UnixStream,
+    tx: mpsc::Sender<Incoming>,
+    read_timeout: Duration,
+) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
-    BufReader::new(read.take(MAX_REQUEST))
-        .read_line(&mut line)
-        .await?;
+    let mut reader = BufReader::new(read.take(MAX_REQUEST));
+    tokio::time::timeout(read_timeout, reader.read_line(&mut line))
+        .await
+        .context("the client did not send a request in time")??;
     let response = match serde_json::from_str::<Request>(line.trim()) {
         Ok(request) => {
             let (reply, rx) = oneshot::channel();
@@ -181,14 +231,30 @@ mod tests {
         assert_eq!(
             r,
             Request::ProfileAdd {
-                name: "alice".into(),
+                name: Some("alice".into()),
                 expires_days: None,
-                cipher: None,
+                note: None
+            }
+        );
+        let r: Request = serde_json::from_str(r#"{"profile_add": {}}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::ProfileAdd {
+                name: None,
+                expires_days: None,
                 note: None
             }
         );
         let r: Request = serde_json::from_str(r#"{"profile_deactivate": {"id": 7}}"#).unwrap();
         assert_eq!(r, Request::ProfileDeactivate { id: 7 });
+        let r: Request = serde_json::from_str(r#"{"profile_renew": {"id": 7}}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::ProfileRenew {
+                id: 7,
+                expires_days: None
+            }
+        );
     }
 
     #[tokio::test]
@@ -206,5 +272,21 @@ mod tests {
         let resp = request(&path, &Request::Status).await.unwrap();
         assert!(resp.ok);
         assert_eq!(resp.data.unwrap(), "Status");
+    }
+
+    /// The daemon closes a connection that sends no request.
+    #[tokio::test]
+    async fn idle_connection_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ctl.sock");
+        let (tx, _rx) = mpsc::channel(4);
+        serve_with(listen(&path).unwrap(), tx, Duration::from_millis(100));
+        let mut stream = UnixStream::connect(&path).await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut got))
+            .await
+            .expect("the daemon did not close the connection")
+            .unwrap();
+        assert!(got.is_empty());
     }
 }

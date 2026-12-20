@@ -1,0 +1,527 @@
+//! Tests of the main loop with a fake OpenVPN and a fake management interface.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::task::JoinHandle;
+
+use super::tests::pki_db;
+use super::*;
+use crate::control::{ProfileChangeResult, Request};
+use crate::db::Session;
+use crate::profiles::{self, tests::add_req};
+
+/// The fake programs: `openvpn` and `nft`.
+///
+/// The fake `openvpn` writes its PID to `fake.pid` and adds a line to
+/// `fake.starts`, in the directory of the config file. If the file
+/// `fake-exit` is in that directory, it stops with exit code 1. If not, it
+/// sleeps. The fake `nft` reads the ruleset and does nothing.
+fn fake_tools() -> Tools {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    let dir = DIR.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap().keep();
+        for (name, script) in [
+            (
+                "openvpn",
+                "dir=$(dirname \"$2\")\n\
+                 echo $$ > \"$dir/fake.pid\"\n\
+                 echo start >> \"$dir/fake.starts\"\n\
+                 [ -e \"$dir/fake-exit\" ] && exit 1\n\
+                 exec sleep 600\n",
+            ),
+            ("nft", "cat > /dev/null\n"),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir
+    });
+    let tool = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    Tools {
+        openvpn: tool("openvpn"),
+        nft: tool("nft"),
+    }
+}
+
+/// Send SIGTERM to the fake OpenVPN.
+fn stop_fake(run_dir: &Path) {
+    if let Some(pid) = fake_pid(run_dir) {
+        // SAFETY: kill has no memory safety requirements.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+}
+
+fn fake_pid(run_dir: &Path) -> Option<libc::pid_t> {
+    std::fs::read_to_string(run_dir.join("fake.pid"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// True if the process runs and is not a zombie.
+fn alive(pid: libc::pid_t) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+        s.rsplit_once(')')
+            .is_some_and(|(_, r)| !r.trim_start().starts_with('Z'))
+    })
+}
+
+async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(Instant::now() < deadline, "timeout: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+struct Harness {
+    _dir: tempfile::TempDir,
+    paths: Paths,
+    db: DbWorker,
+    ctl: mpsc::Sender<Incoming>,
+    shutdown: watch::Sender<bool>,
+    task: JoinHandle<Result<()>>,
+    /// The fake management socket, if the test made one.
+    listener: Option<UnixListener>,
+}
+
+/// Start the main loop. Profile 1 (`alice`) exists. With `mgmt`, the test
+/// makes the management socket. If not, the daemon cannot connect to it.
+/// With `exit`, the fake OpenVPN stops at once.
+// ohmyrust:allow RAW_BOOL_PARAM reason="test helper; the doc comment names each flag"
+async fn start(mgmt: bool, exit: bool) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::with_roots(dir.path().join("data"), dir.path());
+    std::fs::create_dir_all(&paths.run_dir).unwrap();
+    std::fs::create_dir_all(&paths.crl_dir).unwrap();
+    if exit {
+        std::fs::write(paths.run_dir.join("fake-exit"), "").unwrap();
+    }
+    let listener = mgmt.then(|| UnixListener::bind(paths.mgmt_sock()).unwrap());
+    let (conn, keys) = pki_db();
+    profiles::add_with_key(&conn, &keys, &add_req("alice"), "T").unwrap();
+    let db = DbWorker::start(conn).unwrap();
+    let (mut daemon, events_rx) =
+        Daemon::new(paths.clone(), db.clone(), logging::init(), fake_tools());
+    let (ctl, ctl_rx) = mpsc::channel(8);
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        daemon
+            .main_loop(Inputs::new(ctl_rx, events_rx, shutdown_rx))
+            .await
+    });
+    Harness {
+        _dir: dir,
+        paths,
+        db,
+        ctl,
+        shutdown,
+        task,
+        listener,
+    }
+}
+
+impl Harness {
+    /// Request a shutdown. Return the time until the main loop stopped.
+    async fn stop(self) -> Duration {
+        let t = Instant::now();
+        self.shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(15), self.task)
+            .await
+            .expect("the main loop did not stop")
+            .unwrap()
+            .unwrap();
+        t.elapsed()
+    }
+
+    fn starts(&self) -> usize {
+        std::fs::read_to_string(self.paths.run_dir.join("fake.starts"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    async fn request(&self, request: Request) -> Response {
+        let (reply, rx) = oneshot::channel();
+        self.ctl.send(Incoming { request, reply }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Accept the management connection of the daemon. Read its first commands.
+    async fn accept(&self) -> FakeMgmt {
+        let listener = self.listener.as_ref().unwrap();
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let (read, writer) = stream.into_split();
+        let (tx, lines) = mpsc::channel(64);
+        let run_dir = self.paths.run_dir.clone();
+        tokio::spawn(async move {
+            let mut r = BufReader::new(read).lines();
+            while let Ok(Some(line)) = r.next_line().await {
+                // As OpenVPN does: stop after `signal SIGTERM`.
+                if line == "signal SIGTERM" {
+                    stop_fake(&run_dir);
+                }
+                if tx.send(line).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut m = FakeMgmt { lines, writer };
+        m.expect("bytecount 60").await;
+        m.expect("hold release").await;
+        m
+    }
+
+    async fn open_sessions(&self) -> Vec<Session> {
+        self.db
+            .call(|c| db::sessions_open(c, None, None))
+            .await
+            .unwrap()
+    }
+
+    async fn serial(&self) -> String {
+        self.db
+            .call(|c| Ok(db::certs_active(c, 1)?.remove(0).serial))
+            .await
+            .unwrap()
+    }
+}
+
+struct FakeMgmt {
+    lines: mpsc::Receiver<String>,
+    writer: OwnedWriteHalf,
+}
+
+impl FakeMgmt {
+    async fn send(&mut self, lines: &[&str]) {
+        for l in lines {
+            self.writer
+                .write_all(format!("{l}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn expect(&mut self, want: &str) {
+        let got = tokio::time::timeout(Duration::from_secs(5), self.lines.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timeout: no '{want}'"))
+            .unwrap();
+        assert_eq!(got, want);
+    }
+
+    async fn client(&mut self, header: &str, serial: &str) {
+        let serial = format!(">CLIENT:ENV,tls_serial_hex_0={serial}");
+        self.send(&[
+            header,
+            &serial,
+            ">CLIENT:ENV,common_name=1",
+            ">CLIENT:ENV,untrusted_ip=198.51.100.7",
+            ">CLIENT:ENV,END",
+        ])
+        .await;
+    }
+}
+
+/// A shutdown request stops the start-up. The management socket does not
+/// exist, so the start-up would wait 15 s for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_stops_a_slow_start() {
+    let h = start(false, false).await;
+    let run_dir = h.paths.run_dir.clone();
+    wait_until("fake OpenVPN started", || fake_pid(&run_dir).is_some()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pid = fake_pid(&run_dir).unwrap();
+    assert!(alive(pid));
+    let elapsed = h.stop().await;
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+    assert!(!alive(pid));
+}
+
+/// If OpenVPN stops during the start-up, the daemon does not wait for the
+/// management socket. It starts OpenVPN again after the backoff (1 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_start_is_found_at_once() {
+    let h = start(false, true).await;
+    let t = Instant::now();
+    wait_until("second start", || h.starts() >= 2).await;
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_events_and_profile_changes() {
+    let h = start(true, false).await;
+    let mut m = h.accept().await;
+    let serial = h.serial().await;
+
+    m.client(">CLIENT:CONNECT,0,1", &serial).await;
+    m.expect("client-auth 0 1").await;
+    m.expect("data-ciphers AES-128-GCM:AES-256-GCM:CHACHA20-POLY1305")
+        .await;
+    m.expect("END").await;
+
+    m.client(">CLIENT:CONNECT,1,1", "0a:0b").await;
+    m.expect("client-deny 1 1 \"unknown certificate\"").await;
+
+    m.send(&[
+        ">CLIENT:ESTABLISHED,0",
+        ">CLIENT:ENV,ifconfig_pool_remote_ip=10.13.20.2",
+        ">CLIENT:ENV,END",
+        ">BYTECOUNT_CLI:0,100,200",
+    ])
+    .await;
+    let mut sessions = Vec::new();
+    for _ in 0..100 {
+        sessions = h.open_sessions().await;
+        if sessions.first().is_some_and(|s| s.bytes_out == 200) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].vpn_ip.as_deref(), Some("10.13.20.2"));
+    assert_eq!(sessions[0].real_addr.as_deref(), Some("198.51.100.7"));
+    let session_id = sessions[0].id;
+
+    let r = h.request(Request::SessionKill { id: session_id }).await;
+    assert!(r.ok, "{r:?}");
+    m.expect("client-kill 0").await;
+
+    let r = h.request(Request::ProfileDeactivate { id: 1 }).await;
+    assert!(r.ok, "{r:?}");
+    let r: ProfileChangeResult = serde_json::from_value(r.data.unwrap()).unwrap();
+    assert_eq!((r.disconnected, r.not_disconnected), (1, 0));
+    m.expect("client-kill 0 HALT").await;
+    assert!(h.paths.crl().exists());
+
+    m.client(">CLIENT:REAUTH,0,2", &serial).await;
+    m.expect("client-deny 0 2 \"profile is inactive\"").await;
+    m.expect("client-kill 0 HALT").await;
+
+    m.send(&[
+        ">CLIENT:DISCONNECT,0",
+        ">CLIENT:ENV,bytes_received=10",
+        ">CLIENT:ENV,bytes_sent=20",
+        ">CLIENT:ENV,END",
+    ])
+    .await;
+    for _ in 0..100 {
+        if h.open_sessions().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(h.open_sessions().await.is_empty());
+    let r = h.request(Request::SessionKill { id: session_id }).await;
+    assert_eq!(
+        r.error.as_deref(),
+        Some(format!("session {session_id} is not active").as_str())
+    );
+
+    let r = h.request(Request::Status).await;
+    let status: control::StatusInfo = serde_json::from_value(r.data.unwrap()).unwrap();
+    assert!(status.openvpn_running);
+    assert_eq!(status.sessions, 0);
+    assert_eq!(status.next_server_cert_not_after, None);
+
+    // A graceful stop: the daemon sends `signal SIGTERM`, and the fake
+    // management interface stops the fake OpenVPN.
+    let elapsed = h.stop().await;
+    assert!(elapsed < STOP_TIMEOUT, "{elapsed:?}");
+    m.expect("signal SIGTERM").await;
+}
+
+/// The main loop continues while the DB thread is busy. A client check that
+/// does not end in time gives a temporary deny, and the session that the
+/// late check opens is closed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busy_db_does_not_stop_the_main_loop() {
+    let h = start(true, false).await;
+    let mut m = h.accept().await;
+    let serial = h.serial().await;
+
+    h.db.submit("block the DB thread", |_| {
+        std::thread::sleep(AUTH_TIMEOUT + Duration::from_secs(1));
+        Ok(())
+    });
+    m.client(">CLIENT:CONNECT,0,1", &serial).await;
+    m.send(&[">BYTECOUNT_CLI:0,1,2", ">HOLD:Waiting for hold release:0"])
+        .await;
+    let t = Instant::now();
+    m.expect("hold release").await;
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        t.elapsed()
+    );
+    m.expect("client-deny 0 1 \"database timeout\" \"TEMP\"")
+        .await;
+
+    let counts = || {
+        h.db.call(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE disconnected_at IS NULL) FROM sessions",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )?)
+        })
+    };
+    let mut got = (0, 0);
+    for _ in 0..200 {
+        got = counts().await.unwrap();
+        if got == (1, 0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(got, (1, 0), "(sessions, open sessions)");
+    h.stop().await;
+}
+
+/// If the management connection closes, the daemon stops OpenVPN and starts
+/// it again after the backoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_management_connection_restarts_openvpn() {
+    let h = start(true, false).await;
+    let m = h.accept().await;
+    let run_dir = h.paths.run_dir.clone();
+    wait_until("fake OpenVPN started", || fake_pid(&run_dir).is_some()).await;
+    let first = fake_pid(&run_dir).unwrap();
+    drop(m);
+    let mut m = h.accept().await;
+    assert!(!alive(first));
+    wait_until("second start", || h.starts() == 2).await;
+    m.send(&[">INFO:OpenVPN Management Interface Version 5"])
+        .await;
+    h.stop().await;
+}
+
+/// A DISCONNECT right after a CONNECT closes the session that the check of
+/// the CONNECT opens: the DB jobs run in the order of the events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_after_connect_closes_the_session() {
+    let h = start(true, false).await;
+    let mut m = h.accept().await;
+    let serial = h.serial().await;
+    // Hold the DB thread for more than one second, so that both jobs wait in
+    // the queue and the CONNECT job runs in a later second than the events.
+    h.db.submit("hold the DB thread", |_| {
+        std::thread::sleep(Duration::from_millis(1100));
+        Ok(())
+    });
+    m.client(">CLIENT:CONNECT,0,1", &serial).await;
+    m.send(&[">CLIENT:DISCONNECT,0", ">CLIENT:ENV,END"]).await;
+    m.expect("client-auth 0 1").await;
+    let counts =
+        h.db.call(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE disconnected_at IS NULL \
+                 OR disconnected_at < connected_at) FROM sessions",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(counts, (1, 0), "(sessions, open sessions)");
+    h.stop().await;
+}
+
+/// A DISCONNECT when the DB queue is full is not lost: the daemon closes
+/// the session when the queue has space again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_with_a_full_db_queue_closes_the_session() {
+    let h = start(true, false).await;
+    let mut m = h.accept().await;
+    let serial = h.serial().await;
+    m.client(">CLIENT:CONNECT,0,1", &serial).await;
+    m.expect("client-auth 0 1").await;
+
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let blocked =
+        h.db.enqueue(move |_| {
+            wait.recv()?;
+            Ok(())
+        })
+        .unwrap();
+    // The DB thread can take the first job from the queue before it blocks.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    while h.db.enqueue(|_| Ok(())).is_ok() {}
+    m.send(&[">CLIENT:DISCONNECT,0", ">CLIENT:ENV,END"]).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    release.send(()).unwrap();
+    db::worker::receive(blocked).await.unwrap();
+
+    let open = || {
+        h.db.call(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM sessions WHERE disconnected_at IS NULL",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?)
+        })
+    };
+    let mut got = -1;
+    for _ in 0..150 {
+        got = open().await.unwrap();
+        if got == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(got, 0, "open sessions");
+    h.stop().await;
+}
+
+/// At a shutdown, a control request that runs gets its result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_waits_for_control_requests() {
+    let h = start(true, false).await;
+    let _m = h.accept().await;
+    h.db.submit("hold the DB thread", |_| {
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    });
+    let (reply, rx) = oneshot::channel();
+    let request = Request::ProfileDeactivate { id: 1 };
+    h.ctl.send(Incoming { request, reply }).await.unwrap();
+    // Let the main loop start the request before the shutdown.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.stop().await;
+    let r = rx.await.unwrap();
+    assert!(r.ok, "{r:?}");
+}
+
+/// A maintenance result for an earlier OpenVPN run does not restart OpenVPN.
+#[tokio::test]
+async fn maintenance_restart_applies_only_to_the_examined_run() {
+    let (conn, _) = pki_db();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::with_roots(dir.path().join("data"), dir.path());
+    let db = DbWorker::start(conn).unwrap();
+    let (mut daemon, _events) = Daemon::new(paths, db, logging::init(), fake_tools());
+    daemon.running_server_not_after = Some(2_000);
+    let report = |checked| maint::Report {
+        restart: true,
+        checked_server_not_after: Some(checked),
+        ..maint::Report::default()
+    };
+    assert!(!daemon.on_maintenance_done(report(1_000)));
+    assert!(daemon.on_maintenance_done(report(2_000)));
+}

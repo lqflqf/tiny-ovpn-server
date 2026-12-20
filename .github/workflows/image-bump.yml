@@ -1,6 +1,7 @@
-# Weekly: open a pull request if a newer OpenVPN release exists. The pull
-# request comes from GITHUB_TOKEN, so approve its workflow runs.
-name: openvpn-bump
+# Weekly: open or update a pull request if Alpine has newer base images or
+# packages for the Dockerfile. The pull request comes from GITHUB_TOKEN, so
+# approve its workflow runs.
+name: image-bump
 
 on:
   schedule:
@@ -22,4 +23,4 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/openvpn-bump.sh
+        run: .github/scripts/image-bump.sh

@@ -10,6 +10,7 @@ pub mod error;
 pub mod fsutil;
 pub mod logging;
 pub mod mgmt;
+pub mod nft;
 pub mod openvpn;
 pub mod orphan;
 pub mod paths;
@@ -21,21 +22,16 @@ pub mod settings;
 
 /// Name of the tunnel interface.
 pub const TUN_DEV: &str = "ovpn0";
-/// Tunnel subnet (fixed).
-pub const TUN_NETWORK: &str = "10.13.20.0";
-/// Netmask of the tunnel subnet.
-pub const TUN_NETMASK: &str = "255.255.255.0";
-/// Tunnel subnet in CIDR notation.
-pub const TUN_CIDR: &str = "10.13.20.0/24";
-/// Server IP address in the tunnel. dnsmasq listens on this address.
-pub const TUN_SERVER_IP: &str = "10.13.20.1";
 /// Port that OpenVPN listens on inside the container (UDP and TCP).
-pub const LISTEN_PORT: u16 = 1194;
+pub const LISTEN_PORT: u16 = 443;
 /// Number of client addresses in the pool.
 pub const MAX_CLIENTS: u32 = 253;
 /// Common name of the server certificate.
 pub const SERVER_CN: &str = "tiny-ovpn-server";
-/// Data channel ciphers (fixed).
+/// Number of seconds in one day.
+pub const SECS_PER_DAY: i64 = 86_400;
+/// Data channel ciphers that the server accepts (`settings::CIPHERS`). For
+/// each new client, the daemon sends the order from `server.data_cipher`.
 pub const DATA_CIPHERS: &str = "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305";
 
 /// Version string. The image build sets `TOVPN_VERSION` (for example `2.7.10-r1`).

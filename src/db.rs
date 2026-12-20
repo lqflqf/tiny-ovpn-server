@@ -12,8 +12,11 @@ use zeroize::Zeroizing;
 
 use crate::settings::{self, SettingDef};
 
+pub mod worker;
+pub use worker::DbWorker;
+
 /// The value of `user_version` after the schema is written. Version 0 is an empty DB.
-const SCHEMA_VERSION: usize = 2;
+const SCHEMA_VERSION: usize = 1;
 
 /// The DB schema. The tables do not change, so there are no migrations.
 const SCHEMA: &str = r#"
@@ -39,7 +42,6 @@ CREATE TABLE profiles (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
     status TEXT NOT NULL CHECK (status IN ('active', 'inactive')),
-    data_cipher TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
     deactivated_at INTEGER,
@@ -79,14 +81,24 @@ CREATE TABLE state (
 );
 "#;
 
+/// An open DB.
+#[derive(Debug)]
+pub struct Opened {
+    pub conn: Connection,
+    /// True if this call made the DB.
+    pub created: bool,
+}
+
 /// Open the DB, create the data directory, write the schema and seed the settings.
 ///
-/// If the DB is new, set `server.public_host` to the public IPv4 address from
-/// ifconfig.me. This can take some seconds and blocks the thread.
+/// If the DB is new, store the values in `seeds` (key and value in normal
+/// form, see [`settings::seeds_from`]). If `seeds` has no
+/// `server.public_host`, set it to the public IPv4 address from ifconfig.me.
+/// This can take some seconds and blocks the thread.
 ///
 /// The caller must set the umask to 077 before it calls this function.
-pub fn open(path: &Path) -> Result<Connection> {
-    open_with(path, detect_public_host)
+pub fn open(path: &Path, seeds: &[(&'static str, String)]) -> Result<Opened> {
+    open_with(path, seeds, detect_public_host)
 }
 
 fn detect_public_host() -> Option<String> {
@@ -106,7 +118,11 @@ fn detect_public_host() -> Option<String> {
 }
 
 /// Like [`open`], but `detect` gives the public host for a new DB.
-pub fn open_with(path: &Path, detect: impl FnOnce() -> Option<String>) -> Result<Connection> {
+pub fn open_with(
+    path: &Path,
+    seeds: &[(&'static str, String)],
+    detect: impl FnOnce() -> Option<String>,
+) -> Result<Opened> {
     if let Some(dir) = path.parent() {
         crate::fsutil::ensure_dir(dir, 0o700)?;
     }
@@ -116,13 +132,13 @@ pub fn open_with(path: &Path, detect: impl FnOnce() -> Option<String>) -> Result
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    init(&conn, detect)?;
+    let created = init(&conn, seeds, detect)?;
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.as_os_str().to_owned();
         p.push(suffix);
         crate::fsutil::chmod_if_exists(Path::new(&p), 0o600)?;
     }
-    Ok(conn)
+    Ok(Opened { conn, created })
 }
 
 /// Open a DB that the daemon made. Do not create or seed it.
@@ -150,7 +166,7 @@ pub fn open_existing(path: &Path) -> Result<Connection> {
 pub fn open_in_memory() -> Result<Connection> {
     let conn = Connection::open_in_memory()?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    init(&conn, || None)?;
+    init(&conn, &[], || None)?;
     Ok(conn)
 }
 
@@ -160,18 +176,32 @@ fn schema_version(conn: &Connection) -> Result<usize> {
 }
 
 /// Write the schema to a new DB and seed the settings in one transaction.
+/// Return true if the DB is new.
 ///
-/// For a new DB, call `detect` before the transaction, and store the public
-/// host in the same transaction. If the process stops before the commit, the
-/// DB stays at version 0 and the next start tries again.
-fn init(conn: &Connection, detect: impl FnOnce() -> Option<String>) -> Result<()> {
+/// For a new DB, store the `seeds`. If they have no public host, call
+/// `detect` before the transaction. Store the public host in the same
+/// transaction. If the process stops before the commit, the DB stays at
+/// version 0 and the next start tries again.
+fn init(
+    conn: &Connection,
+    seeds: &[(&'static str, String)],
+    detect: impl FnOnce() -> Option<String>,
+) -> Result<bool> {
     let version = schema_version(conn)?;
     let is_new = match version {
         0 => true,
         SCHEMA_VERSION => false,
         v => bail!("the DB schema version {v} is not supported"),
     };
-    let host = if is_new { detect() } else { None };
+    let seeded_host = seeds
+        .iter()
+        .find(|(k, _)| *k == settings::PUBLIC_HOST)
+        .map(|(_, v)| v.clone());
+    let host = if is_new {
+        seeded_host.or_else(detect)
+    } else {
+        None
+    };
     let tx = conn.unchecked_transaction()?;
     if is_new {
         tx.execute_batch(SCHEMA)
@@ -179,11 +209,16 @@ fn init(conn: &Connection, detect: impl FnOnce() -> Option<String>) -> Result<()
         tx.pragma_update(None, "user_version", SCHEMA_VERSION as i64)?;
     }
     seed_settings(&tx)?;
+    if is_new {
+        for (key, value) in seeds.iter().filter(|(k, _)| *k != settings::PUBLIC_HOST) {
+            set_setting(&tx, key, value)?;
+        }
+    }
     if let Some(host) = host {
         init_public_host(&tx, &host)?;
     }
     tx.commit()?;
-    Ok(())
+    Ok(is_new)
 }
 
 fn seed_settings(conn: &Connection) -> Result<()> {
@@ -222,26 +257,49 @@ pub struct SettingRow {
     pub description: String,
 }
 
-/// Get a setting value. Return the default value if the row is missing.
-pub fn get_setting(conn: &Connection, key: &str) -> Result<String> {
-    let def: &SettingDef =
-        settings::find(key).with_context(|| format!("unknown setting '{key}'"))?;
-    let value: Option<String> = conn
+/// The registry definition of a setting.
+fn setting_def(key: &str) -> Result<&'static SettingDef> {
+    settings::find(key).with_context(|| format!("unknown setting '{key}'"))
+}
+
+/// The value and the default value of a setting. Return the registry default
+/// for both if the row is missing.
+fn setting_values(conn: &Connection, key: &str) -> Result<(String, String)> {
+    let def = setting_def(key)?;
+    let row: Option<(String, String)> = conn
         .query_row(
-            "SELECT value FROM settings WHERE key = ?1",
+            "SELECT value, default_value FROM settings WHERE key = ?1",
             params![key],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(value.unwrap_or_else(|| def.default.to_string()))
+    Ok(row.unwrap_or_else(|| (def.default.to_string(), def.default.to_string())))
+}
+
+/// Get a setting value. Return the default value if the row is missing.
+pub fn get_setting(conn: &Connection, key: &str) -> Result<String> {
+    Ok(setting_values(conn, key)?.0)
 }
 
 /// Check and store a setting value. Return the stored (normal form) value.
+///
+/// A DB from an earlier version can have no row for a new setting. Then
+/// insert the row with the registry data.
 pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<String> {
+    let def = setting_def(key)?;
     let value = settings::validate(key, value)?;
     conn.execute(
-        "UPDATE settings SET value = ?2, updated_at = ?3 WHERE key = ?1",
-        params![key, value, crate::now()],
+        "INSERT INTO settings (key, value, default_value, value_type, description, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![
+            key,
+            value,
+            def.default,
+            def.value_type.as_str(),
+            def.description,
+            crate::now()
+        ],
     )?;
     Ok(value)
 }
@@ -249,15 +307,7 @@ pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<String> 
 /// Get the default value of a setting from the DB. Return the registry
 /// default if the row is missing.
 pub fn default_setting(conn: &Connection, key: &str) -> Result<String> {
-    let def = settings::find(key).with_context(|| format!("unknown setting '{key}'"))?;
-    let value: Option<String> = conn
-        .query_row(
-            "SELECT default_value FROM settings WHERE key = ?1",
-            params![key],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(value.unwrap_or_else(|| def.default.to_string()))
+    Ok(setting_values(conn, key)?.1)
 }
 
 /// Set a setting back to its default value.
@@ -276,18 +326,26 @@ fn init_public_host(conn: &Connection, host: &str) -> Result<()> {
     Ok(())
 }
 
-/// All settings, in registry order.
+/// All settings, in registry order. A missing row gives the registry default.
 pub fn list_settings(conn: &Connection) -> Result<Vec<SettingRow>> {
-    let mut out = Vec::new();
-    for def in settings::SETTINGS {
-        out.push(SettingRow {
-            key: def.key.to_string(),
-            value: get_setting(conn, def.key)?,
-            default_value: default_setting(conn, def.key)?,
-            description: def.description.to_string(),
-        });
-    }
-    Ok(out)
+    let mut stmt = conn.prepare("SELECT key, value, default_value FROM settings")?;
+    let mut stored: std::collections::HashMap<String, (String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(settings::SETTINGS
+        .iter()
+        .map(|def| {
+            let (value, default_value) = stored
+                .remove(def.key)
+                .unwrap_or_else(|| (def.default.to_string(), def.default.to_string()));
+            SettingRow {
+                key: def.key.to_string(),
+                value,
+                default_value,
+                description: def.description.to_string(),
+            }
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -341,6 +399,11 @@ pub fn pki_get(conn: &Connection) -> Result<Option<PkiRow>> {
         .optional()?)
 }
 
+/// The `pki` row. Return an error if the PKI is not initialized.
+pub fn pki_require(conn: &Connection) -> Result<PkiRow> {
+    pki_get(conn)?.context("the PKI is not initialized")
+}
+
 pub fn pki_insert(conn: &Connection, row: &PkiRow) -> Result<()> {
     conn.execute(
         "INSERT INTO pki (id, ca_cert, ca_key, server_cert, server_key, server_not_after,
@@ -380,18 +443,77 @@ pub fn next_crl_number(conn: &Connection) -> Result<i64> {
 // Profiles and certificates
 // ---------------------------------------------------------------------------
 
-/// Status of an active profile.
-pub const ACTIVE: &str = "active";
-/// Status of an inactive profile.
-pub const INACTIVE: &str = "inactive";
+/// An enum that the DB stores as lowercase TEXT. Make `as_str`, `Display`,
+/// `ToSql` and `FromSql` from the list of variants and their texts.
+macro_rules! text_enum {
+    ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text,)+
+                }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl rusqlite::types::ToSql for $name {
+            fn to_sql(&self, a: rusqlite::types::Assign) -> rusqlite::Result<()> {
+                self.as_str().to_sql(a)
+            }
+        }
+
+        impl rusqlite::types::FromSql for $name {
+            fn column_result(
+                value: rusqlite::types::ValueRef<'_>,
+            ) -> rusqlite::types::FromSqlResult<Self> {
+                match value.as_str()? {
+                    $($text => Ok(Self::$variant),)+
+                    other => Err(rusqlite::types::FromSqlError::Other(
+                        format!("unknown {} '{other}'", stringify!($name)).into(),
+                    )),
+                }
+            }
+        }
+    };
+}
+
+/// Status of a profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProfileStatus {
+    Active,
+    Inactive,
+}
+
+text_enum!(ProfileStatus {
+    Active => "active",
+    Inactive => "inactive",
+});
+
+/// Status of a client certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertStatus {
+    Active,
+    /// `renew` replaced the certificate.
+    Superseded,
+}
+
+text_enum!(CertStatus {
+    Active => "active",
+    Superseded => "superseded",
+});
 
 /// A row of the `profiles` table.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Profile {
     pub id: i64,
     pub name: String,
-    pub status: String,
-    pub data_cipher: String,
+    pub status: ProfileStatus,
     pub created_at: i64,
     pub expires_at: i64,
     pub deactivated_at: Option<i64>,
@@ -401,34 +523,31 @@ pub struct Profile {
 /// Data for a new profile. The DB gives the ID.
 pub struct NewProfile<'a> {
     pub name: &'a str,
-    pub data_cipher: &'a str,
     pub created_at: i64,
     pub expires_at: i64,
     pub note: Option<&'a str>,
 }
 
-const PROFILE_COLS: &str =
-    "id, name, status, data_cipher, created_at, expires_at, deactivated_at, note";
+const PROFILE_COLS: &str = "id, name, status, created_at, expires_at, deactivated_at, note";
 
 fn profile_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
     Ok(Profile {
         id: r.get(0)?,
         name: r.get(1)?,
         status: r.get(2)?,
-        data_cipher: r.get(3)?,
-        created_at: r.get(4)?,
-        expires_at: r.get(5)?,
-        deactivated_at: r.get(6)?,
-        note: r.get(7)?,
+        created_at: r.get(3)?,
+        expires_at: r.get(4)?,
+        deactivated_at: r.get(5)?,
+        note: r.get(6)?,
     })
 }
 
 /// Insert an active profile. Return its ID.
 pub fn profile_insert(conn: &Connection, p: &NewProfile<'_>) -> Result<i64> {
     conn.execute(
-        "INSERT INTO profiles (name, status, data_cipher, created_at, expires_at, note)
-         VALUES (?1, 'active', ?2, ?3, ?4, ?5)",
-        params![p.name, p.data_cipher, p.created_at, p.expires_at, p.note],
+        "INSERT INTO profiles (name, status, created_at, expires_at, note)
+         VALUES (?1, 'active', ?2, ?3, ?4)",
+        params![p.name, p.created_at, p.expires_at, p.note],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -461,12 +580,25 @@ pub fn profile_list(conn: &Connection) -> Result<Vec<Profile>> {
 }
 
 /// Set the status. `inactive` records the time in `deactivated_at`, `active` clears it.
-pub fn profile_set_status(conn: &Connection, id: i64, status: &str, now: i64) -> Result<()> {
+pub fn profile_set_status(
+    conn: &Connection,
+    id: i64,
+    status: ProfileStatus,
+    now: i64,
+) -> Result<()> {
     conn.execute(
         "UPDATE profiles SET status = ?2,
              deactivated_at = CASE WHEN ?2 = 'inactive' THEN ?3 ELSE NULL END
          WHERE id = ?1",
         params![id, status, now],
+    )?;
+    Ok(())
+}
+
+pub fn profile_set_name(conn: &Connection, id: i64, name: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE profiles SET name = ?2 WHERE id = ?1",
+        params![id, name],
     )?;
     Ok(())
 }
@@ -491,7 +623,7 @@ pub struct CertRow {
     pub serial: String,
     pub fingerprint: String,
     pub profile_id: i64,
-    pub status: String,
+    pub status: CertStatus,
     pub cert: String,
     pub not_after: i64,
     pub revoked_at: Option<i64>,

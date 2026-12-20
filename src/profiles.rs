@@ -1,41 +1,45 @@
 //! Profile operations that the daemon runs for the CLI: add, renew,
 //! deactivate, activate, delete, and the CRL.
 
-use std::sync::{Arc, Mutex, MutexGuard};
-
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use zeroize::Zeroizing;
 
-use crate::db::{self, NewCert, NewProfile, Profile};
+use crate::db::{self, DbWorker, NewCert, NewProfile, Profile, ProfileStatus};
 use crate::paths::Paths;
 use crate::pki;
-
-/// Shared DB connection.
-pub type Db = Arc<Mutex<Connection>>;
-
-/// Lock the shared DB connection.
-pub fn lock(db: &Db) -> Result<MutexGuard<'_, Connection>> {
-    db.lock().map_err(|_| anyhow!("the DB lock is poisoned"))
-}
 
 /// Maximum certificate lifetime for `--expires`.
 pub const MAX_DAYS: i64 = 3650;
 
-/// Data ciphers that a profile can use. The server accepts all of them.
-pub const CIPHERS: &[&str] = &["AES-128-GCM", "AES-256-GCM", "CHACHA20-POLY1305"];
+/// Prefix of the name that a profile without a name gets: `profile-<ID>`.
+const DEFAULT_NAME_PREFIX: &str = "profile-";
 
-/// Default data cipher of a new profile.
-pub const DEFAULT_CIPHER: &str = "AES-128-GCM";
-
-/// Check a profile name: `^[a-z0-9][a-z0-9._-]{0,63}$`.
+/// Check a profile name: `^[a-z0-9][a-z0-9._-]{0,63}$`. Names of the form
+/// `profile-<digits>` are kept for profiles without a name.
 pub fn validate_name(name: &str) -> Result<()> {
     if !is_valid_name(name) {
         bail!(
             "invalid profile name '{name}': use 1 to 64 characters a-z, 0-9, '.', '_' or '-', and start with a-z or 0-9"
         );
     }
+    if is_reserved_name(name) {
+        bail!(
+            "invalid profile name '{name}': names of the form '{DEFAULT_NAME_PREFIX}<number>' are kept for profiles without a name"
+        );
+    }
     Ok(())
+}
+
+/// True if `name` has the form `profile-<digits>`.
+fn is_reserved_name(name: &str) -> bool {
+    name.strip_prefix(DEFAULT_NAME_PREFIX)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The name of a profile that was added without a name.
+fn default_name(id: i64) -> String {
+    format!("{DEFAULT_NAME_PREFIX}{id}")
 }
 
 /// True if `name` agrees with `^[a-z0-9][a-z0-9._-]{0,63}$`.
@@ -47,15 +51,6 @@ pub fn is_valid_name(name: &str) -> bool {
         && bytes.iter().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
         })
-}
-
-/// Check a data cipher. The value is not case-sensitive. Return the normal form.
-pub fn parse_cipher(value: &str) -> Result<&'static str> {
-    CIPHERS
-        .iter()
-        .copied()
-        .find(|c| c.eq_ignore_ascii_case(value.trim()))
-        .ok_or_else(|| anyhow!("invalid data cipher '{value}': use {}", CIPHERS.join(", ")))
 }
 
 fn validate_note(note: Option<&str>) -> Result<()> {
@@ -97,7 +92,7 @@ fn ca_expiry(ca_not_after: i64, not_after: i64, now: i64) -> CaExpiry {
     if not_after <= ca_not_after {
         return CaExpiry::Ok;
     }
-    let max_days = (i128::from(ca_not_after) - i128::from(now)) / 86_400;
+    let max_days = (i128::from(ca_not_after) - i128::from(now)) / i128::from(crate::SECS_PER_DAY);
     if max_days < 1 {
         CaExpiry::CaExpired
     } else {
@@ -130,7 +125,7 @@ pub struct CaKeys {
 }
 
 fn ca_keys(conn: &Connection) -> Result<CaKeys> {
-    let pki = db::pki_get(conn)?.context("the PKI is not initialized")?;
+    let pki = db::pki_require(conn)?;
     Ok(CaKeys {
         ca_not_after: pki::cert_not_after(&pki.ca_cert)?,
         ca_cert: pki.ca_cert,
@@ -147,48 +142,57 @@ pub fn get(conn: &Connection, id: i64) -> Result<Profile> {
 /// Request for a new profile.
 #[derive(Debug, Clone, Default)]
 pub struct AddRequest {
-    pub name: String,
+    /// `None` gives the name `profile-<ID>`.
+    pub name: Option<String>,
     pub days: Option<i64>,
-    pub cipher: Option<String>,
     pub note: Option<String>,
 }
 
 /// Checked values of a new profile.
 struct AddPlan<'a> {
-    name: &'a str,
+    name: Option<&'a str>,
     days: i64,
-    cipher: &'static str,
     note: Option<&'a str>,
 }
 
 fn plan(req: &AddRequest) -> Result<AddPlan<'_>> {
-    validate_name(&req.name)?;
+    if let Some(name) = &req.name {
+        validate_name(name)?;
+    }
     validate_note(req.note.as_deref())?;
     let days = req.days.unwrap_or(pki::CLIENT_CERT_DAYS);
     validate_days(days)?;
-    let cipher = parse_cipher(req.cipher.as_deref().unwrap_or(DEFAULT_CIPHER))?;
     Ok(AddPlan {
-        name: &req.name,
+        name: req.name.as_deref(),
         days,
-        cipher,
         note: req.note.as_deref(),
     })
 }
 
+fn check_name_free(conn: &Connection, name: &str) -> Result<()> {
+    if db::profile_by_name(conn, name)?.is_some() {
+        bail!("profile name '{name}' is in use");
+    }
+    Ok(())
+}
+
 /// Make a new profile with a client certificate and a tls-crypt-v2 client key.
-pub async fn add(db: &Db, paths: &Paths, openvpn: &str, req: &AddRequest) -> Result<Profile> {
-    let p = plan(req)?;
-    let keys = {
-        let conn = lock(db)?;
-        if db::profile_by_name(&conn, p.name)?.is_some() {
-            bail!("profile name '{}' is in use", p.name);
-        }
-        ca_keys(&conn)?
-    };
+pub async fn add(db: &DbWorker, paths: &Paths, openvpn: &str, req: AddRequest) -> Result<Profile> {
+    let days = plan(&req)?.days;
+    let name = req.name.clone();
+    let keys = db
+        .call(move |conn| {
+            if let Some(name) = &name {
+                check_name_free(conn, name)?;
+            }
+            ca_keys(conn)
+        })
+        .await?;
     let now = crate::now();
-    check_ca_expiry(keys.ca_not_after, now + p.days * 86_400, now)?;
+    check_ca_expiry(keys.ca_not_after, now + days * crate::SECS_PER_DAY, now)?;
     let tc2 = pki::genkey_tls_crypt_v2_client(openvpn, &paths.run_dir, &keys.tc2_server).await?;
-    add_with_key(&*lock(db)?, &keys, req, &tc2)
+    db.call(move |conn| add_with_key(conn, &keys, &req, &tc2))
+        .await
 }
 
 /// Store a new profile. The caller made the tls-crypt-v2 client key.
@@ -200,21 +204,31 @@ pub fn add_with_key(
 ) -> Result<Profile> {
     let p = plan(req)?;
     let now = crate::now();
-    check_ca_expiry(keys.ca_not_after, now + p.days * 86_400, now)?;
+    check_ca_expiry(keys.ca_not_after, now + p.days * crate::SECS_PER_DAY, now)?;
     let tx = conn.unchecked_transaction()?;
-    if db::profile_by_name(&tx, p.name)?.is_some() {
-        bail!("profile name '{}' is in use", p.name);
+    if let Some(name) = p.name {
+        check_name_free(&tx, name)?;
     }
+    // The DB gives the ID only at the insert. Without a name, insert an
+    // empty name (no valid name is empty) and then set `profile-<ID>`.
     let id = db::profile_insert(
         &tx,
         &NewProfile {
-            name: p.name,
-            data_cipher: p.cipher,
+            name: p.name.unwrap_or(""),
             created_at: now,
-            expires_at: now + p.days * 86_400,
+            expires_at: now + p.days * crate::SECS_PER_DAY,
             note: p.note,
         },
     )?;
+    if p.name.is_none() {
+        let name = default_name(id);
+        if db::profile_by_name(&tx, &name)?.is_some() {
+            bail!(
+                "the default name '{name}' is in use by an older profile. Give the new profile a name"
+            );
+        }
+        db::profile_set_name(&tx, id, &name)?;
+    }
     let issued = pki::issue_client(&keys.ca_cert, &keys.ca_key, &id.to_string(), p.days)?;
     check_ca_expiry(keys.ca_not_after, issued.not_after, now)?;
     store_cert(&tx, id, &issued, tc2)?;
@@ -240,7 +254,7 @@ fn store_cert(conn: &Connection, profile_id: i64, issued: &pki::Issued, tc2: &st
 
 fn active_profile(conn: &Connection, id: i64) -> Result<Profile> {
     let p = get(conn, id)?;
-    if p.status != db::ACTIVE {
+    if p.status != ProfileStatus::Active {
         bail!(
             "profile {id} is {}. Run `tovpn profile activate {id}` first",
             p.status
@@ -250,41 +264,45 @@ fn active_profile(conn: &Connection, id: i64) -> Result<Profile> {
 }
 
 /// Make a new certificate and tls-crypt-v2 key for an active profile. The old
-/// certificates become `superseded`. Return the profile and the old serials.
+/// certificates become `superseded`. `days` is the lifetime of the new
+/// certificate (default 3650). Return the profile and the old serials.
 pub async fn renew(
-    db: &Db,
+    db: &DbWorker,
     paths: &Paths,
     openvpn: &str,
     id: i64,
+    days: Option<i64>,
 ) -> Result<(Profile, Vec<String>)> {
-    let keys = {
-        let conn = lock(db)?;
-        active_profile(&conn, id)?;
-        ca_keys(&conn)?
-    };
+    let days = days.unwrap_or(pki::CLIENT_CERT_DAYS);
+    validate_days(days)?;
+    let keys = db
+        .call(move |conn| {
+            active_profile(conn, id)?;
+            ca_keys(conn)
+        })
+        .await?;
     let now = crate::now();
-    check_ca_expiry(keys.ca_not_after, now + pki::CLIENT_CERT_DAYS * 86_400, now)?;
+    check_ca_expiry(keys.ca_not_after, now + days * crate::SECS_PER_DAY, now)?;
     let tc2 = pki::genkey_tls_crypt_v2_client(openvpn, &paths.run_dir, &keys.tc2_server).await?;
-    renew_with_key(&*lock(db)?, &keys, id, &tc2)
+    db.call(move |conn| renew_with_key(conn, &keys, id, days, &tc2))
+        .await
 }
 
-/// Store a new certificate for an active profile. The caller made the
-/// tls-crypt-v2 client key.
+/// Store a new certificate with a lifetime of `days` for an active profile.
+/// The caller made the tls-crypt-v2 client key.
 pub fn renew_with_key(
     conn: &Connection,
     keys: &CaKeys,
     id: i64,
+    days: i64,
     tc2: &str,
 ) -> Result<(Profile, Vec<String>)> {
+    validate_days(days)?;
     let now = crate::now();
+    check_ca_expiry(keys.ca_not_after, now + days * crate::SECS_PER_DAY, now)?;
     let tx = conn.unchecked_transaction()?;
     let profile = active_profile(&tx, id)?;
-    let issued = pki::issue_client(
-        &keys.ca_cert,
-        &keys.ca_key,
-        &profile.id.to_string(),
-        pki::CLIENT_CERT_DAYS,
-    )?;
+    let issued = pki::issue_client(&keys.ca_cert, &keys.ca_key, &profile.id.to_string(), days)?;
     check_ca_expiry(keys.ca_not_after, issued.not_after, now)?;
     let old: Vec<String> = db::certs_active(&tx, id)?
         .into_iter()
@@ -303,20 +321,20 @@ pub fn renew_with_key(
 /// Set an active profile to inactive.
 pub fn deactivate(conn: &Connection, id: i64) -> Result<Profile> {
     let p = get(conn, id)?;
-    if p.status != db::ACTIVE {
+    if p.status != ProfileStatus::Active {
         bail!("profile {id} is {} already", p.status);
     }
-    db::profile_set_status(conn, id, db::INACTIVE, crate::now())?;
+    db::profile_set_status(conn, id, ProfileStatus::Inactive, crate::now())?;
     get(conn, id)
 }
 
 /// Set an inactive profile to active.
 pub fn activate(conn: &Connection, id: i64) -> Result<Profile> {
     let p = get(conn, id)?;
-    if p.status != db::INACTIVE {
+    if p.status != ProfileStatus::Inactive {
         bail!("profile {id} is {} already", p.status);
     }
-    db::profile_set_status(conn, id, db::ACTIVE, crate::now())?;
+    db::profile_set_status(conn, id, ProfileStatus::Active, crate::now())?;
     get(conn, id)
 }
 
@@ -324,7 +342,7 @@ pub fn activate(conn: &Connection, id: i64) -> Result<Profile> {
 /// Return the profile as it was before the delete.
 pub fn delete(conn: &Connection, id: i64) -> Result<Profile> {
     let p = get(conn, id)?;
-    if p.status != db::INACTIVE {
+    if p.status != ProfileStatus::Inactive {
         bail!(
             "profile {id} is {}. Run `tovpn profile deactivate {id}` first",
             p.status
@@ -337,7 +355,7 @@ pub fn delete(conn: &Connection, id: i64) -> Result<Profile> {
 
 /// Sign a new CRL and write it to `/run/openvpn/crl.pem`.
 pub fn rebuild_crl(conn: &Connection, paths: &Paths) -> Result<()> {
-    let pki_row = db::pki_get(conn)?.context("the PKI is not initialized")?;
+    let pki_row = db::pki_require(conn)?;
     let entries: Vec<pki::CrlEntry> = db::certs_for_crl(conn, crate::now())?
         .into_iter()
         .map(|c| pki::CrlEntry {
@@ -437,35 +455,94 @@ pub(crate) mod tests {
         }
     }
 
+    /// An in-memory DB with a PKI. Return the CA keys.
+    pub(crate) fn pki_db() -> (Connection, CaKeys) {
+        let conn = db::open_in_memory().unwrap();
+        let keys = test_keys();
+        let srv = pki::issue_server(&keys.ca_cert, &keys.ca_key).unwrap();
+        db::pki_insert(
+            &conn,
+            &db::PkiRow {
+                ca_cert: keys.ca_cert.clone(),
+                ca_key: keys.ca_key.clone(),
+                server_cert: srv.cert_pem,
+                server_key: srv.key_pem,
+                server_not_after: srv.not_after,
+                tls_crypt_v2_server_key: keys.tc2_server.clone(),
+                crl_number: 0,
+            },
+        )
+        .unwrap();
+        (conn, keys)
+    }
+
     pub(crate) fn add_req(name: &str) -> AddRequest {
         AddRequest {
-            name: name.into(),
+            name: Some(name.into()),
             ..AddRequest::default()
         }
     }
 
     #[test]
     fn names() {
-        for ok in ["alice", "a", "bob-laptop.2", "0x_y"] {
+        for ok in [
+            "alice",
+            "a",
+            "bob-laptop.2",
+            "0x_y",
+            "profile",
+            "profile-",
+            "profile-a",
+            "profile-1a",
+            "profile.1",
+        ] {
             validate_name(ok).unwrap();
         }
         for bad in ["", "Alice", "-a", ".a", "a b", "a/b", &"a".repeat(65)] {
             assert!(validate_name(bad).is_err(), "{bad}");
         }
+        for reserved in ["profile-0", "profile-7", "profile-0123"] {
+            let err = validate_name(reserved).unwrap_err().to_string();
+            assert!(err.contains("without a name"), "{err}");
+        }
     }
 
     #[test]
-    fn ciphers() {
-        assert_eq!(parse_cipher("aes-256-gcm").unwrap(), "AES-256-GCM");
+    fn add_without_name_uses_the_id() {
+        let conn = db::open_in_memory().unwrap();
+        let keys = test_keys();
+        let none = AddRequest::default;
+        let a = add_with_key(&conn, &keys, &none(), "T").unwrap();
+        let b = add_with_key(&conn, &keys, &add_req("bob"), "T").unwrap();
+        let c = add_with_key(&conn, &keys, &none(), "T").unwrap();
         assert_eq!(
-            parse_cipher("ChaCha20-Poly1305").unwrap(),
-            "CHACHA20-POLY1305"
+            [a.name.as_str(), &b.name, &c.name],
+            [
+                format!("profile-{}", a.id),
+                "bob".into(),
+                format!("profile-{}", c.id)
+            ]
         );
-        let err = parse_cipher("AES-256-CBC").unwrap_err().to_string();
-        assert!(
-            err.contains("AES-128-GCM, AES-256-GCM, CHACHA20-POLY1305"),
-            "{err}"
-        );
+
+        // A name from before the names `profile-<number>` were kept.
+        let next = c.id + 2;
+        db::profile_insert(
+            &conn,
+            &NewProfile {
+                name: &format!("profile-{next}"),
+                created_at: 0,
+                expires_at: 0,
+                note: None,
+            },
+        )
+        .unwrap();
+        let err = add_with_key(&conn, &keys, &none(), "T")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Give the new profile a name"), "{err}");
+        assert_eq!(db::profile_list(&conn).unwrap().len(), 4);
+        let d = add_with_key(&conn, &keys, &add_req("dave"), "T").unwrap();
+        assert_eq!((d.id, d.name.as_str()), (next, "dave"));
     }
 
     #[test]
@@ -473,8 +550,7 @@ pub(crate) mod tests {
         let conn = db::open_in_memory().unwrap();
         let keys = test_keys();
         let p = add_with_key(&conn, &keys, &add_req("alice"), "T").unwrap();
-        assert_eq!(p.status, "active");
-        assert_eq!(p.data_cipher, "AES-128-GCM");
+        assert_eq!(p.status, ProfileStatus::Active);
         let days = (p.expires_at - crate::now()) / 86_400;
         assert!((3649..=3650).contains(&days), "{days}");
         let cert = db::certs_active(&conn, p.id).unwrap().remove(0);
@@ -493,13 +569,11 @@ pub(crate) mod tests {
         let conn = db::open_in_memory().unwrap();
         let keys = test_keys();
         let req = AddRequest {
-            name: "bob".into(),
+            name: Some("bob".into()),
             days: Some(30),
-            cipher: Some("chacha20-poly1305".into()),
             note: Some("Bob".into()),
         };
         let p = add_with_key(&conn, &keys, &req, "T").unwrap();
-        assert_eq!(p.data_cipher, "CHACHA20-POLY1305");
         assert_eq!(p.note.as_deref(), Some("Bob"));
         for (req, hint) in [
             (
@@ -515,13 +589,6 @@ pub(crate) mod tests {
                     ..add_req("c")
                 },
                 "1 to 3650",
-            ),
-            (
-                AddRequest {
-                    cipher: Some("BF-CBC".into()),
-                    ..add_req("c")
-                },
-                "invalid data cipher",
             ),
             (
                 AddRequest {
@@ -583,14 +650,13 @@ pub(crate) mod tests {
         let keys = test_keys();
         let req = AddRequest {
             days: Some(30),
-            cipher: Some("AES-256-GCM".into()),
             ..add_req("alice")
         };
         let p = add_with_key(&conn, &keys, &req, "T1").unwrap();
         let old = db::certs_active(&conn, p.id).unwrap().remove(0).serial;
-        let (renewed, retired) = renew_with_key(&conn, &keys, p.id, "T2").unwrap();
+        let (renewed, retired) =
+            renew_with_key(&conn, &keys, p.id, pki::CLIENT_CERT_DAYS, "T2").unwrap();
         assert_eq!(retired, vec![old.clone()]);
-        assert_eq!(renewed.data_cipher, "AES-256-GCM");
         assert!(renewed.expires_at > p.expires_at);
         let active = db::cert_active_keys(&conn, p.id).unwrap().unwrap();
         assert_ne!(active.cert.serial, old);
@@ -601,10 +667,28 @@ pub(crate) mod tests {
         assert!(!crl[0].on_hold);
 
         deactivate(&conn, p.id).unwrap();
-        let err = renew_with_key(&conn, &keys, p.id, "T3")
+        let err = renew_with_key(&conn, &keys, p.id, 30, "T3")
             .unwrap_err()
             .to_string();
         assert!(err.contains("is inactive"), "{err}");
+    }
+
+    /// Near the expiry of the CA, the default lifetime is too long, but a
+    /// shorter one is permitted.
+    #[test]
+    fn renew_with_a_shorter_lifetime() {
+        let conn = db::open_in_memory().unwrap();
+        let mut keys = test_keys();
+        let p = add_with_key(&conn, &keys, &add_req("alice"), "T1").unwrap();
+        let now = crate::now();
+        keys.ca_not_after = now + 100 * 86_400 + 3600;
+        let err = renew_with_key(&conn, &keys, p.id, pki::CLIENT_CERT_DAYS, "T2")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--expires 100d or less"), "{err}");
+        let (renewed, _) = renew_with_key(&conn, &keys, p.id, 100, "T2").unwrap();
+        assert!((renewed.expires_at - now - 100 * 86_400).abs() < 60);
+        assert!(renew_with_key(&conn, &keys, p.id, 0, "T3").is_err());
     }
 
     #[test]
@@ -619,13 +703,13 @@ pub(crate) mod tests {
         assert!(err.contains("tovpn profile deactivate"), "{err}");
 
         let p = deactivate(&conn, a.id).unwrap();
-        assert_eq!(p.status, "inactive");
+        assert_eq!(p.status, ProfileStatus::Inactive);
         assert!(deactivate(&conn, a.id).is_err());
         let crl = db::certs_for_crl(&conn, crate::now()).unwrap();
         assert_eq!(crl.len(), 1);
         assert!(crl[0].on_hold);
 
-        assert_eq!(activate(&conn, a.id).unwrap().status, "active");
+        assert_eq!(activate(&conn, a.id).unwrap().status, ProfileStatus::Active);
         assert!(db::certs_for_crl(&conn, crate::now()).unwrap().is_empty());
 
         deactivate(&conn, a.id).unwrap();
@@ -645,22 +729,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::with_roots(dir.path().join("data"), dir.path());
         std::fs::create_dir_all(&paths.crl_dir).unwrap();
-        let conn = db::open_in_memory().unwrap();
-        let keys = test_keys();
-        let srv = pki::issue_server(&keys.ca_cert, &keys.ca_key).unwrap();
-        db::pki_insert(
-            &conn,
-            &db::PkiRow {
-                ca_cert: keys.ca_cert.clone(),
-                ca_key: keys.ca_key.clone(),
-                server_cert: srv.cert_pem,
-                server_key: srv.key_pem,
-                server_not_after: srv.not_after,
-                tls_crypt_v2_server_key: Zeroizing::new("S".into()),
-                crl_number: 0,
-            },
-        )
-        .unwrap();
+        let (conn, keys) = pki_db();
         let p = add_with_key(&conn, &keys, &add_req("alice"), "T").unwrap();
         deactivate(&conn, p.id).unwrap();
         rebuild_crl(&conn, &paths).unwrap();

@@ -7,21 +7,17 @@ use std::net::Ipv4Addr;
 use zeroize::Zeroizing;
 
 use crate::paths::Paths;
-use crate::{
-    DATA_CIPHERS, LISTEN_PORT, MAX_CLIENTS, SERVER_CN, TUN_CIDR, TUN_DEV, TUN_NETMASK, TUN_NETWORK,
-    TUN_SERVER_IP,
-};
+use crate::settings::{Mtu, Subnet};
+use crate::{DATA_CIPHERS, LISTEN_PORT, MAX_CLIENTS, SERVER_CN, TUN_DEV};
 
 /// Name of the nftables table.
 pub const NFT_TABLE: &str = "tovpn";
-/// TCP MSS value for the clamp rule. DCO does not do `mssfix`.
-pub const TCP_MSS: u16 = 1360;
 /// IPv6 address that all clients get, to send their IPv6 traffic into the tunnel.
 pub const CLIENT_IPV6: &str = "fd00:7476:706e::2/64 fd00:7476:706e::1";
 
 /// Render the OpenVPN server configuration.
 // ohmyrust:allow RAW_BOOL_PARAM reason="the bool is the disable-dco state of the daemon, with the same name"
-pub fn server_conf(paths: &Paths, disable_dco: bool) -> String {
+pub fn server_conf(paths: &Paths, disable_dco: bool, subnet: Subnet, mtu: Mtu) -> String {
     let p = |path: std::path::PathBuf| path.to_string_lossy().into_owned();
     let mut s = String::new();
     let mut line = |l: String| {
@@ -34,7 +30,11 @@ pub fn server_conf(paths: &Paths, disable_dco: bool) -> String {
     line(format!("dev {TUN_DEV}"));
     line("dev-type tun".into());
     line("topology subnet".into());
-    line(format!("server {TUN_NETWORK} {TUN_NETMASK}"));
+    // OpenVPN pushes the MTU to each client that announces `IV_MTU` (OpenVPN
+    // 2.6 and later, OpenVPN Connect). Do not push it again: OpenVPN 2.5 does
+    // not accept a pushed `tun-mtu`.
+    line(format!("tun-mtu {mtu}"));
+    line(format!("server {} {}", subnet.network(), Subnet::NETMASK));
     line(format!("max-clients {MAX_CLIENTS}"));
     line("duplicate-cn".into());
     line("keepalive 10 60".into());
@@ -60,7 +60,7 @@ pub fn server_conf(paths: &Paths, disable_dco: bool) -> String {
     line("auth-user-pass-optional".into());
     // One push for IPv4 and IPv6. Two `redirect-gateway` pushes make the client warn.
     line("push \"redirect-gateway def1 ipv6\"".into());
-    line(format!("push \"dhcp-option DNS {TUN_SERVER_IP}\""));
+    line(format!("push \"dhcp-option DNS {}\"", subnet.server_ip()));
     line("push \"block-outside-dns\"".into());
     line(format!("push \"ifconfig-ipv6 {CLIENT_IPV6}\""));
     line("push \"block-ipv6\"".into());
@@ -74,11 +74,12 @@ pub fn server_conf(paths: &Paths, disable_dco: bool) -> String {
 
 /// Render the nftables ruleset. The first two lines make the load atomic:
 /// they create the table if it is missing, then delete it, in the same
-/// transaction as the new table.
-pub fn nft_ruleset() -> String {
+/// transaction as the new table. The rules clamp the TCP MSS to the tunnel
+/// MTU, because DCO does not do `mssfix`.
+pub fn nft_ruleset(subnet: Subnet, mtu: Mtu) -> String {
     let t = NFT_TABLE;
     let d = TUN_DEV;
-    let mss = TCP_MSS;
+    let mss = mtu.tcp_mss();
     let mut s = String::new();
     let _ = write!(
         s,
@@ -91,7 +92,7 @@ table inet {t} {{
   }}
   chain postrouting {{
     type nat hook postrouting priority srcnat; policy accept;
-    ip saddr {TUN_CIDR} oifname != "{d}" masquerade
+    ip saddr {subnet} oifname != "{d}" masquerade
   }}
   chain input {{
     type filter hook input priority filter; policy accept;
@@ -119,6 +120,36 @@ pub fn dnsmasq_servers(upstreams: &[Ipv4Addr]) -> String {
         .collect()
 }
 
+/// Transport protocol of a `<connection>` block in a client profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Udp,
+    Tcp,
+}
+
+/// Protocols of an exported profile if the operator gives none.
+pub const DEFAULT_PROTOCOLS: &[Protocol] = &[Protocol::Udp, Protocol::Tcp];
+
+/// Parse the `--proto` value of `profile export`: `udp`, `tcp`, `udp,tcp`
+/// or `tcp,udp`. The value is not case-sensitive. Spaces around each item
+/// are removed. The result is never empty and has no protocol two times.
+pub fn parse_protocols(value: &str) -> Result<Vec<Protocol>, String> {
+    let invalid = || format!("invalid protocols '{value}': use udp, tcp, udp,tcp or tcp,udp");
+    let mut out = Vec::new();
+    for item in value.split(',') {
+        let p = match item.trim().to_ascii_lowercase().as_str() {
+            "udp" => Protocol::Udp,
+            "tcp" => Protocol::Tcp,
+            _ => return Err(invalid()),
+        };
+        if out.contains(&p) {
+            return Err(invalid());
+        }
+        out.push(p);
+    }
+    Ok(out)
+}
+
 /// Values for a client profile (`.ovpn` file).
 pub struct ClientConf<'a> {
     pub profile_id: i64,
@@ -126,14 +157,20 @@ pub struct ClientConf<'a> {
     pub host: &'a str,
     pub udp_port: u16,
     pub tcp_port: u16,
-    pub data_cipher: &'a str,
+    /// The `<connection>` blocks, in order. If empty, [`DEFAULT_PROTOCOLS`].
+    pub protocols: &'a [Protocol],
     pub ca_cert: &'a str,
     pub cert: &'a str,
     pub key: &'a str,
     pub tls_crypt_v2_key: &'a str,
 }
 
-/// Render a client profile. The client tries UDP first, then TCP.
+/// Render a client profile. The client tries the `<connection>` blocks in
+/// order. Each block that is not the last has `server-poll-timeout 10`, so
+/// that the client goes to the next block after 10 s without an answer.
+///
+/// The file has no `data-ciphers`: the client announces its default
+/// ciphers, and the server selects one with `server.data_cipher`.
 ///
 /// The inline keys come before the `<connection>` blocks. OpenVPN does not
 /// apply a `tls-crypt-v2` key that comes after them to these blocks, and
@@ -156,7 +193,6 @@ pub fn client_conf(c: &ClientConf<'_>) -> Zeroizing<String> {
     line("remote-cert-tls server");
     line(&format!("verify-x509-name {SERVER_CN} name"));
     line("tls-version-min 1.3");
-    line(&format!("data-ciphers {}", c.data_cipher));
     for (tag, pem) in [
         ("ca", c.ca_cert),
         ("cert", c.cert),
@@ -167,14 +203,25 @@ pub fn client_conf(c: &ClientConf<'_>) -> Zeroizing<String> {
         line(pem.trim());
         line(&format!("</{tag}>"));
     }
-    line("<connection>");
-    line(&format!("remote {} {} udp4", c.host, c.udp_port));
-    line("explicit-exit-notify");
-    line("server-poll-timeout 10");
-    line("</connection>");
-    line("<connection>");
-    line(&format!("remote {} {} tcp4-client", c.host, c.tcp_port));
-    line("</connection>");
+    let protocols = if c.protocols.is_empty() {
+        DEFAULT_PROTOCOLS
+    } else {
+        c.protocols
+    };
+    for (i, proto) in protocols.iter().enumerate() {
+        line("<connection>");
+        match proto {
+            Protocol::Udp => {
+                line(&format!("remote {} {} udp4", c.host, c.udp_port));
+                line("explicit-exit-notify");
+            }
+            Protocol::Tcp => line(&format!("remote {} {} tcp4-client", c.host, c.tcp_port)),
+        }
+        if i + 1 < protocols.len() {
+            line("server-poll-timeout 10");
+        }
+        line("</connection>");
+    }
     s
 }
 
@@ -183,20 +230,39 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    #[test]
-    fn client_conf_template() {
-        let conf = client_conf(&ClientConf {
+    fn default_subnet() -> Subnet {
+        let def = crate::settings::find(crate::settings::VPN_SUBNET).unwrap();
+        Subnet::parse(def.default).unwrap()
+    }
+
+    fn default_mtu() -> Mtu {
+        let def = crate::settings::find(crate::settings::VPN_MTU).unwrap();
+        Mtu::parse(def.default).unwrap()
+    }
+
+    fn render(protocols: &[Protocol]) -> Zeroizing<String> {
+        client_conf(&ClientConf {
             profile_id: 7,
             profile_name: "alice",
             host: "vpn.example.com",
             udp_port: 1194,
             tcp_port: 443,
-            data_cipher: "AES-128-GCM",
+            protocols,
             ca_cert: "CA\n",
             cert: "CERT",
             key: "KEY\n",
             tls_crypt_v2_key: "TC2",
-        });
+        })
+    }
+
+    /// The `<connection>` blocks of a client profile.
+    fn blocks(conf: &str) -> &str {
+        &conf[conf.find("<connection>").unwrap()..]
+    }
+
+    #[test]
+    fn client_conf_template() {
+        let conf = render(DEFAULT_PROTOCOLS);
         assert_eq!(
             conf.as_str(),
             concat!(
@@ -207,7 +273,6 @@ mod tests {
                 "remote-cert-tls server\n",
                 "verify-x509-name tiny-ovpn-server name\n",
                 "tls-version-min 1.3\n",
-                "data-ciphers AES-128-GCM\n",
                 "<ca>\nCA\n</ca>\n",
                 "<cert>\nCERT\n</cert>\n",
                 "<key>\nKEY\n</key>\n",
@@ -223,17 +288,73 @@ mod tests {
             )
         );
         assert!(!conf.contains("\ncipher "));
+        assert!(!conf.contains("data-ciphers"));
+        assert_eq!(render(&[]), conf);
+    }
+
+    #[test]
+    fn client_conf_protocols() {
+        use Protocol::{Tcp, Udp};
+        assert_eq!(
+            blocks(&render(&[Udp])),
+            "<connection>\nremote vpn.example.com 1194 udp4\nexplicit-exit-notify\n</connection>\n"
+        );
+        assert_eq!(
+            blocks(&render(&[Tcp])),
+            "<connection>\nremote vpn.example.com 443 tcp4-client\n</connection>\n"
+        );
+        assert_eq!(
+            blocks(&render(&[Tcp, Udp])),
+            concat!(
+                "<connection>\n",
+                "remote vpn.example.com 443 tcp4-client\n",
+                "server-poll-timeout 10\n",
+                "</connection>\n",
+                "<connection>\n",
+                "remote vpn.example.com 1194 udp4\n",
+                "explicit-exit-notify\n",
+                "</connection>\n",
+            )
+        );
+    }
+
+    #[test]
+    fn protocols_are_parsed() {
+        use Protocol::{Tcp, Udp};
+        assert_eq!(parse_protocols("udp"), Ok(vec![Udp]));
+        assert_eq!(parse_protocols("TCP"), Ok(vec![Tcp]));
+        assert_eq!(parse_protocols(" UDP , tcp "), Ok(vec![Udp, Tcp]));
+        assert_eq!(parse_protocols("tcp,Udp"), Ok(vec![Tcp, Udp]));
+        for bad in [
+            "",
+            " ",
+            "udp,udp",
+            "UDP,udp",
+            "udp,",
+            ",tcp",
+            "udp,,tcp",
+            "icmp",
+            "u dp",
+            "udp,tcp,udp",
+        ] {
+            let err = parse_protocols(bad).unwrap_err();
+            assert!(
+                err.contains("use udp, tcp, udp,tcp or tcp,udp"),
+                "{bad:?}: {err}"
+            );
+        }
     }
 
     #[test]
     fn server_conf_has_fixed_security_options() {
         let paths = Paths::with_roots("/data", Path::new("/run"));
-        let conf = server_conf(&paths, false);
+        let conf = server_conf(&paths, false, default_subnet(), default_mtu());
         for expected in [
-            "local 0.0.0.0 1194 udp\n",
-            "local 0.0.0.0 1194 tcp\n",
+            "local 0.0.0.0 443 udp\n",
+            "local 0.0.0.0 443 tcp\n",
             "dev ovpn0\n",
             "server 10.13.20.0 255.255.255.0\n",
+            "\ntun-mtu 1420\n",
             "max-clients 253\n",
             "tls-version-min 1.3\n",
             "tls-crypt-v2 /run/tovpn/tls-crypt-v2-server.key allow-noncookie\n",
@@ -251,12 +372,31 @@ mod tests {
         assert!(!conf.contains("server-ipv6"));
         assert_eq!(conf.matches("redirect-gateway").count(), 1);
         assert!(!conf.contains("disable-dco"));
-        assert!(server_conf(&paths, true).contains("\ndisable-dco\n"));
+        assert!(
+            server_conf(&paths, true, default_subnet(), default_mtu()).contains("\ndisable-dco\n")
+        );
+
+        let subnet = Subnet::parse("192.168.77.0/24").unwrap();
+        let mtu = Mtu::parse("1300").unwrap();
+        let conf = server_conf(&paths, false, subnet, mtu);
+        assert!(
+            conf.contains("server 192.168.77.0 255.255.255.0\n"),
+            "{conf}"
+        );
+        assert!(
+            conf.contains("push \"dhcp-option DNS 192.168.77.1\"\n"),
+            "{conf}"
+        );
+        assert!(conf.contains("\ntun-mtu 1300\n"), "{conf}");
+        assert!(!conf.contains("push \"tun-mtu"), "{conf}");
+        let rules = nft_ruleset(subnet, mtu);
+        assert!(rules.contains("ip saddr 192.168.77.0/24 oifname"));
+        assert!(rules.contains("maxseg size > 1240 tcp option maxseg size set 1240"));
     }
 
     #[test]
     fn nft_ruleset_is_scoped_to_own_table() {
-        let rules = nft_ruleset();
+        let rules = nft_ruleset(default_subnet(), default_mtu());
         assert!(rules.starts_with("table inet tovpn\ndelete table inet tovpn\n"));
         assert!(!rules.contains("flush ruleset"));
         assert!(rules.contains("ip saddr 10.13.20.0/24 oifname != \"ovpn0\" masquerade"));
@@ -283,7 +423,7 @@ mod tests {
             .stdin
             .take()
             .unwrap()
-            .write_all(nft_ruleset().as_bytes())
+            .write_all(nft_ruleset(default_subnet(), default_mtu()).as_bytes())
             .unwrap();
         let out = child.wait_with_output().unwrap();
         assert!(

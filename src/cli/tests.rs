@@ -85,7 +85,7 @@ fn list_shows_value_default_and_description() {
         .lines()
         .find(|l| l.starts_with(settings::UDP_PORT))
         .unwrap();
-    assert!(line.contains("51820") && line.contains("1194") && line.contains("Public UDP"));
+    assert!(line.contains("51820") && line.contains("1194") && line.contains("Host UDP"));
     assert!(text.starts_with("KEY"));
     assert_eq!(text.lines().count(), settings::SETTINGS.len() + 1);
 }
@@ -102,15 +102,17 @@ fn cli_does_not_make_the_db() {
 #[test]
 fn port_map_note() {
     let udp = change_notes(settings::UDP_PORT, "51820").join("\n");
-    assert!(udp.contains("\"51820:1194/udp\""), "{udp}");
+    assert!(udp.contains("\"51820:443/udp\""), "{udp}");
     assert!(udp.contains("export the profiles again"), "{udp}");
     let tcp = change_notes(settings::TCP_PORT, "8443").join("\n");
-    assert!(tcp.contains("\"8443:1194/tcp\""), "{tcp}");
+    assert!(tcp.contains("\"8443:443/tcp\""), "{tcp}");
     assert!(
         change_notes(settings::PUBLIC_HOST, "vpn.example.com")
             .join("\n")
             .contains("export the profiles again")
     );
+    let cipher = change_notes(settings::DATA_CIPHER, "AES-256-GCM").join("\n");
+    assert!(cipher.contains("applies to new connections"), "{cipher}");
     assert!(change_notes(settings::LOG_LEVEL, "debug").is_empty());
     assert!(change_notes(settings::DNS_UPSTREAMS, "9.9.9.9").is_empty());
 }
@@ -173,23 +175,8 @@ async fn daemon_answers() {
 
 /// A DB with a PKI and two profiles: 1 (`alice`, active) and 2 (`bob`, inactive).
 fn profile_db() -> Connection {
-    use crate::profiles::tests::{add_req, test_keys};
-    let c = conn();
-    let keys = test_keys();
-    let srv = crate::pki::issue_server(&keys.ca_cert, &keys.ca_key).unwrap();
-    db::pki_insert(
-        &c,
-        &db::PkiRow {
-            ca_cert: keys.ca_cert.clone(),
-            ca_key: keys.ca_key.clone(),
-            server_cert: srv.cert_pem,
-            server_key: srv.key_pem,
-            server_not_after: srv.not_after,
-            tls_crypt_v2_server_key: Zeroizing::new("S".into()),
-            crl_number: 0,
-        },
-    )
-    .unwrap();
+    use crate::profiles::tests::{add_req, pki_db};
+    let (c, keys) = pki_db();
     let req = profiles::AddRequest {
         note: Some("Alice, sales".into()),
         ..add_req("alice")
@@ -250,10 +237,8 @@ fn profile_list_and_show() {
         "{text}"
     );
     assert!(lines[1].starts_with("1   alice  active"), "{text}");
-    assert!(
-        lines[1].contains("AES-128-GCM  1         Alice, sales"),
-        "{text}"
-    );
+    assert!(lines[1].ends_with("  1         Alice, sales"), "{text}");
+    assert!(!text.contains("CIPHER") && !text.contains("GCM"), "{text}");
     assert!(lines[2].starts_with("2   bob    inactive"), "{text}");
     assert!(lines[2].ends_with("0         -"), "{text}");
 
@@ -262,6 +247,7 @@ fn profile_list_and_show() {
     assert!(show.contains("deactivated: "), "{show}");
     let show = profile_show(&c, 1, now).unwrap();
     assert!(show.contains("sessions: 1\n"), "{show}");
+    assert!(!show.contains("cipher"), "{show}");
     assert!(!show.contains("deactivated"), "{show}");
     let later = crate::now() + 4000 * 86_400;
     assert!(profile_show(&c, 1, later).unwrap().contains("(expired)"));
@@ -288,23 +274,31 @@ fn profile_list_and_show() {
 #[test]
 fn export() {
     let c = profile_db();
-    let err = profile_export(&c, 1).unwrap_err().to_string();
+    let both = render::DEFAULT_PROTOCOLS;
+    let err = profile_export(&c, 1, both).unwrap_err().to_string();
     assert!(err.contains("server.public_host is not set"), "{err}");
     config_set(&c, settings::PUBLIC_HOST, "vpn.example.com").unwrap();
     config_set(&c, settings::UDP_PORT, "51820").unwrap();
-    let (p, conf) = profile_export(&c, 1).unwrap();
+    config_set(&c, settings::DATA_CIPHER, "chacha20-poly1305").unwrap();
+    let (p, conf) = profile_export(&c, 1, both).unwrap();
     assert_eq!(p.name, "alice");
     assert!(conf.contains("remote vpn.example.com 51820 udp4\n"));
     assert!(conf.contains("remote vpn.example.com 443 tcp4-client\n"));
-    assert!(conf.contains("data-ciphers AES-128-GCM\n"));
+    assert!(!conf.contains("cipher"));
     assert!(conf.contains("<tls-crypt-v2>\nTC2 KEY\n</tls-crypt-v2>"));
     assert!(conf.contains("PRIVATE KEY-----\n</key>"));
     let ca = db::pki_get(&c).unwrap().unwrap().ca_cert;
     assert!(conf.contains(ca.trim()));
+    let (_, tcp) = profile_export(&c, 1, &[render::Protocol::Tcp]).unwrap();
+    assert!(tcp.contains("remote vpn.example.com 443 tcp4-client\n"));
+    assert!(!tcp.contains(" udp4\n"));
     // An inactive profile can be exported.
-    assert_eq!(profile_export(&c, 2).unwrap().0.status, "inactive");
     assert_eq!(
-        profile_export(&c, 9).unwrap_err().to_string(),
+        profile_export(&c, 2, both).unwrap().0.status,
+        db::ProfileStatus::Inactive
+    );
+    assert_eq!(
+        profile_export(&c, 9, both).unwrap_err().to_string(),
         "no profile 9"
     );
 }
@@ -312,27 +306,35 @@ fn export() {
 #[test]
 fn change_output() {
     let p = json!({
-        "id": 7, "name": "alice", "status": "active", "data_cipher": "AES-128-GCM",
+        "id": 7, "name": "alice", "status": "active",
         "created_at": 0, "expires_at": 2_082_758_400, "deactivated_at": null, "note": null,
     });
     let data = json!({"profile": p, "disconnected": 2});
-    let text = format_change(ProfileChange::Renew, &data).unwrap();
+    let text = format_change(ProfileChange::Renew { expires_days: None }, data.clone()).unwrap();
     assert!(
         text.starts_with(
-            "Profile 7 (alice) renewed. It expires on 2036-01-01. 2 sessions disconnected."
+            "Profile 7 (alice) renewed. It expires on 2036-01-01. \
+             The daemon sent a disconnect command to 2 sessions."
         ),
         "{text}"
     );
+    assert!(!text.contains("Warning"), "{text}");
     let data = json!({"profile": p, "disconnected": 1});
-    let text = format_change(ProfileChange::Deactivate, &data).unwrap();
+    let text = format_change(ProfileChange::Deactivate, data.clone()).unwrap();
     assert!(
-        text.contains("deactivated. 1 session disconnected."),
+        text.contains("deactivated. The daemon sent a disconnect command to 1 session."),
         "{text}"
     );
     assert!(text.contains("tovpn profile activate 7"), "{text}");
-    let text = format_change(ProfileChange::Delete, &data).unwrap();
+    let text = format_change(ProfileChange::Delete, data).unwrap();
     assert_eq!(text, "Profile 7 (alice) deleted.\n");
-    assert!(format_change(ProfileChange::Activate, &json!({})).is_err());
+    let data = json!({"profile": p, "disconnected": 0, "not_disconnected": 3});
+    let text = format_change(ProfileChange::Deactivate, data).unwrap();
+    assert!(
+        text.contains("Warning: the daemon cannot send a disconnect command to 3 sessions."),
+        "{text}"
+    );
+    assert!(format_change(ProfileChange::Activate, json!({})).is_err());
 }
 
 #[test]
@@ -372,7 +374,7 @@ async fn profile_commands_need_the_daemon() {
     let dir = tempfile::tempdir().unwrap();
     let paths = test_paths(dir.path());
     for err in [
-        profile_add(&paths, "alice", None, None, None)
+        profile_add(&paths, Some("alice"), None, None)
             .await
             .unwrap_err(),
         profile_change(&paths, ProfileChange::Deactivate, 1)
@@ -385,23 +387,27 @@ async fn profile_commands_need_the_daemon() {
     }
 }
 
-fn status_data(openvpn: &str, healthy: bool) -> Value {
-    json!({
-        "version": "2.7.10-r1",
-        "openvpn": openvpn,
-        "dco": {"active": false, "reason": "kernel module ovpn is missing on the host"},
-        "dnsmasq": "up",
-        "sessions": 2,
-        "server_cert_not_after": 1_798_761_600,
-        "ca_not_after": 2_082_758_400,
-        "public_host": "",
-        "healthy": healthy,
-    })
+fn status_info(openvpn_running: bool, healthy: bool) -> StatusInfo {
+    StatusInfo {
+        version: "2.7.10-r1".into(),
+        openvpn_running,
+        dco: crate::openvpn::DcoState {
+            active: false,
+            reason: "kernel module ovpn is missing on the host".into(),
+        },
+        dnsmasq: crate::dnsmasq::ServiceState::Up,
+        sessions: 2,
+        server_cert_not_after: 1_798_761_600,
+        next_server_cert_not_after: None,
+        ca_not_after: 2_082_758_400,
+        public_host: String::new(),
+        healthy,
+    }
 }
 
 #[test]
 fn status_output() {
-    let s = format_status(Some(&status_data("running", true))).unwrap();
+    let s = format_status(Some(&status_info(true, true)));
     assert!(s.healthy);
     for part in [
         "daemon:      running",
@@ -416,14 +422,35 @@ fn status_output() {
     ] {
         assert!(s.text.contains(part), "missing '{part}' in:\n{}", s.text);
     }
+    assert!(!s.text.contains("next server cert"), "{}", s.text);
 
-    let s = format_status(Some(&status_data("stopped", false))).unwrap();
+    let s = format_status(Some(&status_info(false, false)));
     assert!(!s.healthy);
+    assert!(s.text.contains("openvpn:     stopped"), "{}", s.text);
     assert!(s.text.contains("health:      not healthy"));
 
-    let s = format_status(None).unwrap();
+    let next = StatusInfo {
+        next_server_cert_not_after: Some(1_830_297_600),
+        ..status_info(true, true)
+    };
+    let s = format_status(Some(&next));
+    assert!(
+        s.text.contains(
+            "next server cert: expires 2028-01-01 00:00 UTC; it applies at the next OpenVPN start"
+        ),
+        "{}",
+        s.text
+    );
+
+    let s = format_status(None);
     assert!(!s.healthy);
     assert_eq!(s.text, "daemon: not running\nhealth: not healthy\n");
+}
 
-    assert!(format_status(Some(&json!({}))).is_err());
+#[test]
+fn status_info_wire_format() {
+    let info = status_info(true, true);
+    let v = serde_json::to_value(&info).unwrap();
+    assert!(v.get("next_server_cert_not_after").is_none());
+    assert_eq!(serde_json::from_value::<StatusInfo>(v).unwrap(), info);
 }
