@@ -36,12 +36,14 @@ pub(super) struct Ctx {
 pub(super) enum Outcome {
     /// Send this response.
     Reply(Response),
-    /// A profile changed. Disconnect `sessions` with HALT, then send a
-    /// [`crate::control::ProfileChangeResult`]. `crl` is the result of the
-    /// CRL write.
+    /// A profile changed and the change is committed. Disconnect `sessions`
+    /// with HALT, then send a [`crate::control::ProfileChangeResult`].
+    /// `sessions` is the result of the session lookup and `crl` is the result
+    /// of the CRL write. Both run after the commit, so their errors do not
+    /// stop the operation.
     ProfileChanged {
         profile: Profile,
-        sessions: Vec<Session>,
+        sessions: std::result::Result<Vec<Session>, String>,
         crl: std::result::Result<(), String>,
     },
     /// Disconnect this session without HALT.
@@ -164,9 +166,10 @@ async fn change(
 /// After a DB change that changes the CRL: write the CRL and find the
 /// sessions to disconnect.
 ///
-/// A CRL write error does not stop the operation: the DB change is committed,
-/// and the client-auth check uses the DB. The main loop disconnects the
-/// sessions and reports the CRL error.
+/// An error of the CRL write or of the session lookup does not stop the
+/// operation: the DB change is committed, and the client-auth check uses the
+/// DB. The main loop disconnects the sessions that it found and reports the
+/// errors.
 fn after_crl_change(
     conn: &Connection,
     paths: &Paths,
@@ -176,7 +179,7 @@ fn after_crl_change(
     let crl = profiles::rebuild_crl(conn, paths).map_err(|e| format!("{e:#}"));
     Ok(Outcome::ProfileChanged {
         profile,
-        sessions: sessions(conn)?,
+        sessions: sessions(conn).map_err(|e| format!("{e:#}")),
         crl,
     })
 }
@@ -358,26 +361,108 @@ impl Daemon {
                 }
                 // Disconnect the sessions also if the CRL write failed: the
                 // DB change is committed, and the client check uses the DB.
-                let kills = self.kill_sessions(&sessions, true).await;
-                match crl {
-                    Ok(()) => Response::ok(ProfileChangeResult {
-                        profile,
-                        disconnected: kills.sent,
-                        not_disconnected: kills.failed,
-                    }),
-                    Err(e) => Response::err(format!(
-                        "the change is saved and the daemon sent a disconnect command to {} \
-                         session(s), but it cannot write the CRL: {e}. It tries again in one hour",
-                        kills.sent
-                    )),
-                }
+                let kills = match &sessions {
+                    Ok(s) => self.kill_sessions(s, true).await,
+                    Err(e) => {
+                        error!("cannot find the sessions to disconnect: {e}");
+                        Kills::default()
+                    }
+                };
+                change_response(profile, kills, sessions.err(), crl.err())
             }
         }
     }
 }
 
+/// The response to a committed profile change. `lookup` is the error of the
+/// session lookup and `crl` is the error of the CRL write.
+fn change_response(
+    profile: Profile,
+    kills: Kills,
+    lookup: Option<String>,
+    crl: Option<String>,
+) -> Response {
+    let mut problems = Vec::new();
+    if let Some(e) = lookup {
+        problems.push(format!(
+            "it cannot find the sessions to disconnect: {e}. \
+             Run `tovpn server restart` to disconnect all sessions"
+        ));
+    }
+    if let Some(e) = crl {
+        problems.push(format!(
+            "it cannot write the CRL: {e}. It tries again in one hour"
+        ));
+    }
+    if problems.is_empty() {
+        return Response::ok(ProfileChangeResult {
+            profile,
+            disconnected: kills.sent,
+            not_disconnected: kills.failed,
+        });
+    }
+    Response::err(format!(
+        "the change is saved and the daemon sent a disconnect command to {} session(s), but {}",
+        kills.sent,
+        problems.join("; and ")
+    ))
+}
+
 pub(super) fn send_reply(reply: oneshot::Sender<Response>, response: Response) {
     if reply.send(response).is_err() {
         debug!("the control client closed the connection before the reply");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::tests::pki_db;
+
+    fn profile(conn: &Connection) -> Profile {
+        let id = db::profile_insert(
+            conn,
+            &db::NewProfile {
+                name: "alice",
+                created_at: 0,
+                expires_at: i64::MAX,
+                note: None,
+            },
+        )
+        .unwrap();
+        profiles::get(conn, id).unwrap()
+    }
+
+    #[test]
+    fn lookup_error_keeps_the_committed_change() {
+        let (conn, _) = pki_db();
+        let p = profile(&conn);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::with_roots(dir.path(), dir.path());
+        std::fs::create_dir_all(&paths.crl_dir).unwrap();
+        let outcome = after_crl_change(&conn, &paths, p, |_| anyhow::bail!("boom")).unwrap();
+        let Outcome::ProfileChanged { sessions, crl, .. } = outcome else {
+            panic!("not a profile change");
+        };
+        assert_eq!(sessions.unwrap_err(), "boom");
+        assert!(crl.is_ok());
+        assert!(paths.crl().exists());
+    }
+
+    #[test]
+    fn change_response_reports_each_problem() {
+        let (conn, _) = pki_db();
+        let p = profile(&conn);
+        let kills = Kills { sent: 2, failed: 0 };
+        let ok = change_response(p.clone(), kills, None, None);
+        assert!(ok.ok);
+        let err = change_response(p, kills, Some("boom".into()), Some("disk full".into()));
+        let msg = err.error.unwrap();
+        assert!(msg.starts_with("the change is saved"), "{msg}");
+        assert!(
+            msg.contains("cannot find the sessions to disconnect: boom"),
+            "{msg}"
+        );
+        assert!(msg.contains("cannot write the CRL: disk full"), "{msg}");
     }
 }
