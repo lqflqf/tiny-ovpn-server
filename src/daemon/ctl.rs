@@ -235,7 +235,7 @@ pub(super) async fn status(ctx: Ctx, snap: Snapshot) -> Result<StatusInfo> {
         version: crate::version().to_string(),
         openvpn_running: snap.openvpn_running,
         dco: snap.dco,
-        dnsmasq: dnsmasq.to_string(),
+        dnsmasq,
         sessions,
         server_cert_not_after: running.unwrap_or(stored_not_after),
         next_server_cert_not_after: running
@@ -243,7 +243,7 @@ pub(super) async fn status(ctx: Ctx, snap: Snapshot) -> Result<StatusInfo> {
             .map(|_| stored_not_after),
         ca_not_after: pki::cert_not_after(&ca_cert)?,
         public_host,
-        healthy: snap.openvpn_running && dnsmasq == "up",
+        healthy: snap.openvpn_running && dnsmasq == dnsmasq::ServiceState::Up,
     })
 }
 

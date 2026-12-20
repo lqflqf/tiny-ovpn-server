@@ -16,6 +16,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::db::Profile;
+use crate::dnsmasq::ServiceState;
 use crate::openvpn::DcoState;
 
 /// Maximum size of a request line.
@@ -68,8 +69,7 @@ pub struct StatusInfo {
     /// True if OpenVPN runs and the daemon has its management connection.
     pub openvpn_running: bool,
     pub dco: DcoState,
-    /// dnsmasq state: `up`, `down` or `unknown`.
-    pub dnsmasq: String,
+    pub dnsmasq: ServiceState,
     /// Number of open sessions.
     pub sessions: usize,
     /// Expiry of the server certificate that OpenVPN uses. If OpenVPN does

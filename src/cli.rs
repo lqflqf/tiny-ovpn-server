@@ -229,7 +229,7 @@ pub fn format_status(info: Option<&StatusInfo>) -> Status {
                     s.dco.reason
                 ),
             ));
-            lines.push(("dnsmasq", s.dnsmasq.clone()));
+            lines.push(("dnsmasq", s.dnsmasq.to_string()));
             lines.push(("sessions", s.sessions.to_string()));
             lines.push((
                 "public host",

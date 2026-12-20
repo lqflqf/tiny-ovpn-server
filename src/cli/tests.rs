@@ -410,7 +410,7 @@ fn status_info(openvpn_running: bool, healthy: bool) -> StatusInfo {
             active: false,
             reason: "kernel module ovpn is missing on the host".into(),
         },
-        dnsmasq: "up".into(),
+        dnsmasq: crate::dnsmasq::ServiceState::Up,
         sessions: 2,
         server_cert_not_after: 1_798_761_600,
         next_server_cert_not_after: None,
