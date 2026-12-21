@@ -86,7 +86,7 @@ docker compose exec tiny-ovpn-server tovpn server status
 docker run -d --name tiny-ovpn-server --restart unless-stopped \
   --cap-add NET_ADMIN --device /dev/net/tun \
   --sysctl net.ipv4.ip_forward=1 \
-  -p 1194:443/udp -p 443:443/tcp \
+  -p 443:443/udp -p 443:443/tcp \
   -v "$PWD/data:/data" \
   --tmpfs /run/tovpn:mode=0700 \
   --stop-timeout 30 \
@@ -139,7 +139,7 @@ tovpn config reset <key>          # set the default again
 | Key | Default | Use | Applies |
 |---|---|---|---|
 | `server.public_host` | IPv4 from ifconfig.me | Host name or IPv4 address in exported profiles | Next export |
-| `server.udp_port` | `1194` | Host UDP port in exported profiles | Next export |
+| `server.udp_port` | `443` | Host UDP port in exported profiles | Next export |
 | `server.tcp_port` | `443` | Host TCP port in exported profiles | Next export |
 | `server.data_cipher` | `AES-128-GCM` | Preferred cipher: `AES-128-GCM`, `AES-256-GCM` or `CHACHA20-POLY1305` | New connections |
 | `dns.upstreams` | `1.1.1.1,1.0.0.1` | 1 to 8 upstream DNS IPv4 addresses | At once |
@@ -154,6 +154,10 @@ tovpn config reset <key>          # set the default again
 - The container always listens on port 443. `server.udp_port` and
   `server.tcp_port` are only the host ports. If you change one, also change
   the port map, for example `-p 51820:443/udp`.
+- In earlier versions, the default of `server.udp_port` was `1194`. A
+  database from an earlier version keeps its value. To use `443`, run
+  `tovpn config reset server.udp_port`, change the port map to `443:443/udp`
+  and export the profiles again.
 - `tovpn server restart` applies `vpn.subnet` and `vpn.mtu` at once. All
   sessions are disconnected.
 - After a change to `server.public_host` or a port, export the profiles again.

@@ -164,8 +164,7 @@ check_dco tovpn-server "at start"
 begin "Set the public host, add profiles and export them."
 docker exec tovpn-server tovpn config set server.public_host "$server_ip"
 # The clients connect to the container IP, not through a port map. The
-# container listens on 443/udp. The compose file maps host port 1194 to it.
-docker exec tovpn-server tovpn config set server.udp_port 443
+# container listens on 443/udp, and 443 is the default of server.udp_port.
 docker exec tovpn-server tovpn profile add alice
 docker exec tovpn-server tovpn profile add bob
 alice=$(export_profile tovpn-server 1)
@@ -266,7 +265,6 @@ begin "IPv6 turned off in the container. The server starts and a client connects
 start_server tovpn-server6 172.30.0.11 --sysctl net.ipv6.conf.all.disable_ipv6=1
 wait_for 120 healthy tovpn-server6 || fail "the server with IPv6 off is not healthy"
 docker exec tovpn-server6 tovpn config set server.public_host 172.30.0.11
-docker exec tovpn-server6 tovpn config set server.udp_port 443
 docker exec tovpn-server6 tovpn profile add dave
 dave=$(export_profile tovpn-server6 1)
 start_client tovpn-c3 "$dave"

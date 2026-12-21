@@ -112,7 +112,7 @@ fn seeds_apply_only_to_a_new_db() {
     assert!(opened.created);
     let conn = opened.conn;
     assert_eq!(get_setting(&conn, settings::UDP_PORT).unwrap(), "51820");
-    assert_eq!(default_setting(&conn, settings::UDP_PORT).unwrap(), "1194");
+    assert_eq!(default_setting(&conn, settings::UDP_PORT).unwrap(), "443");
     assert_eq!(
         default_setting(&conn, settings::PUBLIC_HOST).unwrap(),
         "vpn.example.com"
