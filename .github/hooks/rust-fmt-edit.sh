@@ -1,6 +1,8 @@
+# shellcheck shell=bash
 # postToolUse: rustfmt the .rs files touched by edit/create/apply_patch.
 # Never blocks; silent unless a file was reformatted.
 set -u
+# shellcheck source=rust-common.sh
 . "$(dirname "$0")/rust-common.sh"
 have jq rustfmt cargo realpath || exit 0
 

@@ -243,6 +243,9 @@ cargo test --locked
 
 - CI does these checks and the ohmyrust audit for each pull request and each
   push to `main` ([`ci.yml`](.github/workflows/ci.yml)).
+- CI also runs shellcheck on all shell scripts and actionlint on the
+  workflows. To do the same checks locally, install shellcheck and
+  actionlint, then run `.github/scripts/shellcheck.sh` and `actionlint`.
 - At build time, `TOVPN_VERSION` sets the value of `tovpn --version`. Without
   it, `tovpn --version` shows the version from `Cargo.toml`.
   `TOVPN_BUILD_TIME` sets the build time in the start-up banner.
