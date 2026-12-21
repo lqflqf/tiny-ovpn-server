@@ -112,17 +112,7 @@ IPv4 address from `https://ifconfig.me/ip` on the first start.
   profiles stop working. Keep `tovpn.db`, its backups and the `.ovpn` files
   private.
 
-### Build the image from the source
-
-In [`docker-compose.yml`](docker-compose.yml), remove the comment characters
-from the `build` section. The build argument `TOVPN_VERSION` is necessary. The
-build argument `TOVPN_BUILD_TIME` is optional. It is the build time for the
-start-up banner (UTC, `YYYY-MM-DDTHH:MM:SSZ`). Without it, the banner shows
-`unknown`:
-
-```sh
-TOVPN_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) docker compose build
-```
+To build the image from the source, see [Package](#package).
 
 ## Settings
 
@@ -238,6 +228,115 @@ narrow screen, for example a phone, use
 `docker compose logs --no-log-prefix tiny-ovpn-server`. If s6 starts the
 daemon again after a crash, the banner shows again.
 
+## Build
+
+You need Rust `1.100.1` with `rustfmt` and `clippy`.
+[`rust-toolchain.toml`](rust-toolchain.toml) sets this version, thus `rustup`
+installs it if necessary.
+
+```sh
+cargo build --release --locked                       # target/release/tovpn
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
+
+- CI does these checks and the ohmyrust audit for each pull request and each
+  push to `main` ([`ci.yml`](.github/workflows/ci.yml)).
+- At build time, `TOVPN_VERSION` sets the value of `tovpn --version`. Without
+  it, `tovpn --version` shows the version from `Cargo.toml`.
+  `TOVPN_BUILD_TIME` sets the build time in the start-up banner.
+- The daemon needs OpenVPN, dnsmasq, nftables and iproute2 at run time. Use
+  the image to run it.
+
+## Package
+
+The package is a container image. The [`Dockerfile`](Dockerfile) has two
+stages:
+
+1. `tovpn`: builds `tovpn` in the Alpine `rust` image.
+2. Runtime: Alpine Linux with OpenVPN, dnsmasq, nftables, iproute2,
+   s6-overlay, `tovpn` from stage 1 and the files in `docker/rootfs/`.
+
+The base images have fixed digests, and the Alpine packages have fixed
+versions. Each week, [`image-bump.yml`](.github/workflows/image-bump.yml) opens
+a pull request if there are newer versions. `.dockerignore` sends only
+`Cargo.toml`, `Cargo.lock`, `src/` and `docker/rootfs/` to the build.
+
+| Build argument | Necessary | Use |
+|---|---|---|
+| `TOVPN_VERSION` | Yes | Value of `tovpn --version` and of the image label |
+| `TOVPN_BUILD_TIME` | No | Build time for the start-up banner (UTC, `YYYY-MM-DDTHH:MM:SSZ`). Without it, the banner shows `unknown` |
+
+Build the image with Docker:
+
+```sh
+docker build -t tiny-ovpn-server:local \
+  --build-arg TOVPN_VERSION=local \
+  --build-arg TOVPN_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) .
+```
+
+Or, in [`docker-compose.yml`](docker-compose.yml), remove the comment
+characters from the `build` section, then:
+
+```sh
+TOVPN_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) docker compose build
+```
+
+Test the image. The end-to-end test needs `/dev/net/tun` and access to the
+internet. With `REQUIRE_DCO=1`, it also needs the `ovpn` kernel module:
+
+```sh
+tests/image/smoke.sh tiny-ovpn-server:local local 2.7.10 <build time>
+tests/image/e2e.sh tiny-ovpn-server:local
+```
+
+## Release
+
+CI makes all releases. Do not push tags or images manually.
+
+- For a pull request to `main`, [`pr.yml`](.github/workflows/pr.yml) runs the
+  checks. If the pull request changes an input of the image, it also builds
+  the image and runs the smoke test and the end-to-end test on `linux/amd64`
+  and `linux/arm64`.
+- For a push to `main`, [`main.yml`](.github/workflows/main.yml) runs the
+  checks. If an input of the image changed (`Dockerfile`, `.dockerignore`,
+  `Cargo.toml`, `Cargo.lock`, `src/` or `docker/`), it makes a release:
+  1. It finds the next tag `<OpenVPN version>-r<N>`, makes the git tag and a
+     draft GitHub release.
+  2. It builds the image for the two architectures and pushes them by digest.
+     It runs the smoke test and the end-to-end test (with DCO) on each digest.
+  3. It makes a multi-arch index and attests its build provenance.
+  4. In the `release` environment, it tags the index as
+     `<OpenVPN version>-r<N>`, `sha-<short commit>` and `latest`, and
+     publishes the GitHub release.
+- To release `main` when no input of the image changed, run the `main`
+  workflow manually.
+- To continue a failed release, use *Re-run failed jobs*. The re-run keeps
+  the commit and the tag.
+
+Make sure that an image comes from this repository:
+
+```sh
+gh attestation verify oci://ghcr.io/lqflqf/tiny-ovpn-server:latest \
+  --repo lqflqf/tiny-ovpn-server
+```
+
 ## License
 
-MIT. See [LICENSE](LICENSE).
+tiny-ovpn-server is available under the MIT License. See [LICENSE](LICENSE).
+
+The image also contains software from other projects. Each of them has its
+own license, for example:
+
+| Software | License |
+|---|---|
+| OpenVPN | `GPL-2.0-only WITH openvpn-openssl-exception` |
+| dnsmasq, nftables, iproute2 | `GPL-2.0-or-later` |
+| s6-overlay | `ISC` |
+
+To see the license of each package in the image:
+
+```sh
+docker run --rm --entrypoint apk ghcr.io/lqflqf/tiny-ovpn-server:latest list --installed
+```
