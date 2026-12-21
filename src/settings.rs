@@ -73,7 +73,7 @@ pub const SETTINGS: &[SettingDef] = &[
     },
     SettingDef {
         key: UDP_PORT,
-        default: "1194",
+        default: "443",
         value_type: ValueType::Int,
         description: "Host UDP port (compose port map). Used in exported profiles.",
         apply: Apply::NextExport,

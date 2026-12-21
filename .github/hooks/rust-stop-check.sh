@@ -1,7 +1,9 @@
+# shellcheck shell=bash
 # agentStop: gate turn completion on `cargo fmt --check` and clippy.
 # On failure the agent continues with the errors, at most MAX_BLOCKS times in a row.
 # Skips when Rust/Cargo files are unchanged since the last passing check.
 set -u
+# shellcheck source=rust-common.sh
 . "$(dirname "$0")/rust-common.sh"
 have jq cargo git sha1sum timeout || exit 0
 

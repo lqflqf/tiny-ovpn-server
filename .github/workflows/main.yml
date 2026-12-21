@@ -58,7 +58,7 @@ jobs:
           # --no-renames: a moved file counts at its old and its new path.
           files=$(git diff --no-renames --name-only "$BEFORE" "$GITHUB_SHA")
           printf '%s\n' "$files"
-          if printf '%s\n' "$files" | grep -qE "$IMAGE_INPUTS"; then
+          if grep -qE "$IMAGE_INPUTS" <<<"$files"; then
             echo "image=true" >> "$GITHUB_OUTPUT"
           else
             echo "image=false" >> "$GITHUB_OUTPUT"

@@ -69,4 +69,13 @@ has "│ ▸ version  $version "
 has "│ ▸ built    $build_time "
 echo "banner: OK"
 
+# s6-overlay tells about deprecated configuration with a warning at boot. A
+# future version can remove the old behaviour, so fix each such warning. The
+# other s6 warnings in this log are normal, because the daemon stops. The
+# prefix is the name or the path of the s6-overlay part, for example
+# "/run/s6/basedir/scripts/rc.init" or "fix-attrs".
+s6_deprecated=$(grep -iE '^[A-Za-z0-9/._-]+: warning: .*deprecated' <<<"$banner_log" || true)
+[[ -z $s6_deprecated ]] || fail "s6-overlay deprecation warnings at boot: $s6_deprecated"
+echo "s6-overlay: no deprecation warnings"
+
 echo "smoke test: PASS"

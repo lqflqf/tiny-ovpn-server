@@ -85,7 +85,7 @@ fn list_shows_value_default_and_description() {
         .lines()
         .find(|l| l.starts_with(settings::UDP_PORT))
         .unwrap();
-    assert!(line.contains("51820") && line.contains("1194") && line.contains("Host UDP"));
+    assert!(line.contains("51820") && line.contains("443") && line.contains("Host UDP"));
     assert!(text.starts_with("KEY"));
     assert_eq!(text.lines().count(), settings::SETTINGS.len() + 1);
 }

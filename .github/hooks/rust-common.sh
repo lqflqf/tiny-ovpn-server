@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared helpers for the Rust Copilot CLI hooks. Sourced, not executed.
 
 # Fallback only: a toolchain already on PATH wins.

@@ -1,0 +1,3 @@
+# Follow the files that a script sources. Find them relative to the script.
+external-sources=true
+source-path=SCRIPTDIR

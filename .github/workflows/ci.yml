@@ -1,5 +1,5 @@
-# Checks for each commit: format, lints, tests and the ohmyrust audit.
-# pr.yml and main.yml call this workflow.
+# Checks for each commit: format, lints, tests, shell scripts, workflows and
+# the ohmyrust audit. pr.yml and main.yml call this workflow.
 name: ci
 
 on:
@@ -27,6 +27,40 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  shell:
+    name: shell
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      # Examine each new version before you change these values. shellcheck
+      # gives no checksum file. Its SHA-256 is the digest of the release asset.
+      SHELLCHECK_VERSION: 0.12.0
+      SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+      ACTIONLINT_VERSION: 1.7.12
+      ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install shellcheck and actionlint
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSLo shellcheck.tar.xz \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          echo "$SHELLCHECK_SHA256  shellcheck.tar.xz" | sha256sum -c -
+          curl -fsSLo actionlint.tar.gz \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "$ACTIONLINT_SHA256  actionlint.tar.gz" | sha256sum -c -
+          mkdir bin
+          tar -xJf shellcheck.tar.xz -C bin --strip-components=1 "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+          tar -xzf actionlint.tar.gz -C bin actionlint
+          # Before the shellcheck of the runner image on PATH.
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: .github/scripts/shellcheck.sh
+      # actionlint also runs shellcheck on the run steps of the workflows.
+      - run: actionlint -verbose
 
   ohmyrust:
     name: ohmyrust
