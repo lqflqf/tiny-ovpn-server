@@ -1,8 +1,17 @@
 # tiny-ovpn-server
 
-A small OpenVPN Community 2.7 server in a container. The `tovpn` program
-configures and supervises OpenVPN and dnsmasq. You manage it with a CLI.
-There is no web page.
+```text
+ ██╗ ███╗ ████╗█╗ █╗█╗  █╗███╗ █╗ █╗
+█╔═█╗█╔═█╗█╔══╝██╗█║█║  █║█╔═█╗██╗█║
+█║ █║███╔╝███╗ █╚██║█║  █║███╔╝█╚██║
+█║ █║█╔═╝ █╔═╝ █║╚█║╚█╗█╔╝█╔═╝ █║╚█║
+╚██╔╝█║   ████╗█║ █║ ╚█╔╝ █║   █║ █║
+ ╚═╝ ╚╝   ╚═══╝╚╝ ╚╝  ╚╝  ╚╝   ╚╝ ╚╝
+```
+
+A small OpenVPN Community 2.7 server in a container, for hosts with little
+memory. The `tovpn` program configures and supervises OpenVPN and dnsmasq. You
+manage it with a CLI. There is no web page.
 
 - One OpenVPN process accepts clients on `443/udp` and `443/tcp` in the
   container. It uses data channel offload (DCO) if the host has the `ovpn`
@@ -18,6 +27,38 @@ There is no web page.
 
 Supported clients: OpenVPN 2.5 or later, and OpenVPN Connect 3.x.
 
+## Low memory use
+
+Low memory use is the main goal of tiny-ovpn-server. Use it on small hosts,
+for example a small VPS or a single-board computer.
+
+Measured values of the image `2.7.10-r4` on `linux/amd64`. The values are
+approximately the same with DCO and with a tun interface:
+
+| Process | Idle | 10 connected clients |
+|---|---|---|
+| `tovpn` daemon | 6.5 MB | 6.5 MB |
+| `openvpn` | 6.7 MB | 9.2 MB |
+| `dnsmasq` | 1.2 MB | 1.2 MB |
+| All of the container (`docker stats`) | 5 to 12 MiB | 8 to 14 MiB |
+
+- The process values are RSS. In the test, each client added approximately
+  0.25 MB to OpenVPN.
+- The `docker stats` value includes some page cache, thus it changes.
+
+Why the memory use is low:
+
+- One Rust program, `tovpn`, does all of the management. It is the daemon and
+  the CLI. The daemon has 4 threads and less than 1 MB of heap and stack. The
+  remaining RSS is the program file.
+- There is no web server, no web page and no script interpreter (for example
+  Python or Node.js).
+- SQLite runs in the `tovpn` process. There is no database server.
+- One OpenVPN process serves UDP and TCP.
+- A CLI command starts, does its work and stops. It does not stay in memory.
+- The image uses Alpine Linux and s6-overlay. It is approximately 13 MB
+  compressed and 45 MB on the disk.
+
 ## Deploy
 
 The image is `ghcr.io/lqflqf/tiny-ovpn-server` (`linux/amd64`, `linux/arm64`).
@@ -31,15 +72,6 @@ Copy [`docker-compose.yml`](docker-compose.yml) to the host, then:
 ```sh
 docker compose up -d
 docker compose exec tiny-ovpn-server tovpn server status
-```
-
-To build from the source, remove the comment characters from the `build`
-section. The build needs the build argument `TOVPN_VERSION`. The build argument
-`TOVPN_BUILD_TIME` is optional. It is the build time for the start-up banner
-(UTC, `YYYY-MM-DDTHH:MM:SSZ`). Without it, the banner shows `unknown`:
-
-```sh
-TOVPN_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) docker compose build
 ```
 
 ### Docker run
@@ -71,7 +103,20 @@ IPv4 address from `https://ifconfig.me/ip` on the first start.
   `ovpn-backports`. Put `ovpn` in `/etc/modules-load.d/ovpn.conf`.
 - **Back up `./data`.** `tovpn.db` contains the CA key and all client keys in
   plain text. If you delete it, the next start makes a new CA and all old
-  profiles stop working. Do not commit `*.db` or `.ovpn` files.
+  profiles stop working. Keep `tovpn.db`, its backups and the `.ovpn` files
+  private.
+
+### Build the image from the source
+
+In [`docker-compose.yml`](docker-compose.yml), remove the comment characters
+from the `build` section. The build argument `TOVPN_VERSION` is necessary. The
+build argument `TOVPN_BUILD_TIME` is optional. It is the build time for the
+start-up banner (UTC, `YYYY-MM-DDTHH:MM:SSZ`). Without it, the banner shows
+`unknown`:
+
+```sh
+TOVPN_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) docker compose build
+```
 
 ## Settings
 
@@ -177,45 +222,11 @@ Import it with `openvpn --config alice.ovpn` (OpenVPN 2.5 or later) or
 `openvpn` or `dnsmasq[<pid>]`. `log.level` changes only the `tovpn` lines.
 
 When the daemon starts, it writes a banner before the first line. The banner
-shows the version and the build time of the image (the start time of the image
-build in CI). It is 40 columns wide and uses box-drawing characters, thus it
-needs a UTF-8 terminal. On a narrow screen, for example a phone, use
+shows the logo, the version and the build time of the image. It is 40 columns
+wide and uses box-drawing characters, thus it needs a UTF-8 terminal. On a
+narrow screen, for example a phone, use
 `docker compose logs --no-log-prefix tiny-ovpn-server`. If s6 starts the
 daemon again after a crash, the banner shows again.
-
-## Development
-
-```sh
-cargo fmt
-cargo clippy --all-targets -- -D warnings
-cargo test
-ohmyrust audit --strict --min-score 100   # cargo install --locked ohmyrust --version 0.5.0
-
-# Ignored tests that need external tools
-TOVPN_TEST_OPENVPN=/path/to/openvpn cargo test -- --ignored tls_crypt_v2
-sudo unshare -n env "PATH=$PATH" TOVPN_TEST_NFT=1 cargo test -- --ignored nft_syntax
-
-# Image tests (need /dev/net/tun and internet access)
-build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-docker build --build-arg TOVPN_VERSION=test --build-arg TOVPN_BUILD_TIME="$build_time" \
-  --label org.opencontainers.image.created="$build_time" -t tovpn-test .
-tests/image/smoke.sh tovpn-test test 2.7.10 "$build_time"
-tests/image/e2e.sh tovpn-test
-```
-
-- Production code must not use `unwrap()`, `expect()` or `panic!()`. Each
-  `unsafe` block needs a `// SAFETY:` comment. Each `#[allow]` and each
-  `// ohmyrust:allow` waiver needs a reason.
-- Open a pull request to `main` (squash merge). CI runs only on pull requests.
-  A merge to `main` that changes the image inputs makes a release
-  `<OpenVPN version>-rN`. The image gets OpenVPN and the other tools from
-  Alpine packages. The Dockerfile pins the base images by digest and each
-  package to one version. Each week, `image-bump.yml` opens or updates a pull
-  request with the newest digests and package versions. Alpine keeps only the
-  newest version of a package, thus an old pin can stop the build. After a
-  change of `ALPINE_VERSION` or `RUST_VERSION`, run
-  `.github/scripts/image-bump.sh --edit-only`. Dependabot updates the actions
-  and the Cargo dependencies each week.
 
 ## License
 
