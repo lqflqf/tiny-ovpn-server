@@ -135,6 +135,13 @@ mod tests {
     }
 
     #[test]
+    fn readme_has_the_same_logo() {
+        let readme = include_str!("../README.md");
+        let block = format!("```text\n{}\n```\n", LOGO.join("\n"));
+        assert!(readme.contains(&block), "README.md logo is not LOGO");
+    }
+
+    #[test]
     fn empty_or_missing_build_time_is_unknown() {
         assert_eq!(or_unknown(None), "unknown");
         assert_eq!(or_unknown(Some("")), "unknown");
