@@ -271,10 +271,15 @@ a pull request if there are newer versions. `.dockerignore` sends only
 Build the image with Docker:
 
 ```sh
+BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 docker build -t tiny-ovpn-server:local \
   --build-arg TOVPN_VERSION=local \
-  --build-arg TOVPN_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) .
+  --build-arg TOVPN_BUILD_TIME="$BUILD_TIME" \
+  --label org.opencontainers.image.created="$BUILD_TIME" .
 ```
+
+The smoke test checks the `org.opencontainers.image.created` label. CI sets
+this label. For a local build, set it with `--label`, as above.
 
 Or, in [`docker-compose.yml`](docker-compose.yml), remove the comment
 characters from the `build` section, then:
@@ -283,11 +288,12 @@ characters from the `build` section, then:
 TOVPN_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) docker compose build
 ```
 
-Test the image. The end-to-end test needs `/dev/net/tun` and access to the
-internet. With `REQUIRE_DCO=1`, it also needs the `ovpn` kernel module:
+Test the image from `docker build`. The end-to-end test needs `/dev/net/tun`
+and access to the internet. With `REQUIRE_DCO=1`, it also needs the `ovpn`
+kernel module:
 
 ```sh
-tests/image/smoke.sh tiny-ovpn-server:local local 2.7.10 <build time>
+tests/image/smoke.sh tiny-ovpn-server:local local 2.7.10 "$BUILD_TIME"
 tests/image/e2e.sh tiny-ovpn-server:local
 ```
 
