@@ -1,17 +1,12 @@
 # tiny-ovpn-server
 
-<div align="center">
-
-```text
- ██╗ ███╗ ████╗█╗ █╗█╗  █╗███╗ █╗ █╗
+<div align="center"><pre> ██╗ ███╗ ████╗█╗ █╗█╗  █╗███╗ █╗ █╗
 █╔═█╗█╔═█╗█╔══╝██╗█║█║  █║█╔═█╗██╗█║
 █║ █║███╔╝███╗ █╚██║█║  █║███╔╝█╚██║
 █║ █║█╔═╝ █╔═╝ █║╚█║╚█╗█╔╝█╔═╝ █║╚█║
 ╚██╔╝█║   ████╗█║ █║ ╚█╔╝ █║   █║ █║
  ╚═╝ ╚╝   ╚═══╝╚╝ ╚╝  ╚╝  ╚╝   ╚╝ ╚╝
-```
-
-</div>
+</pre></div>
 
 A small OpenVPN Community 2.7 server in a container, for hosts with little
 memory. The `tovpn` program configures and supervises OpenVPN and dnsmasq. You
