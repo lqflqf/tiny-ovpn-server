@@ -77,11 +77,13 @@ fn width(s: &str) -> usize {
     s.chars().count()
 }
 
-/// Write the banner on stdout. An error is not important: the daemon continues.
+/// Write the banner on stdout. An error is not important: the daemon logs it and continues.
 pub fn print() {
     let text = render(crate::version(), build_time());
     let mut out = std::io::stdout().lock();
-    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        tracing::debug!("cannot write the start-up banner: {e}");
+    }
 }
 
 #[cfg(test)]
