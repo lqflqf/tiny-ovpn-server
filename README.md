@@ -317,8 +317,10 @@ CI makes all releases. Do not push tags or images manually.
      It runs the smoke test and the end-to-end test (with DCO) on each digest.
   3. It makes a multi-arch index and attests its build provenance.
   4. In the `release` environment, it tags the index as
-     `<OpenVPN version>-r<N>`, `sha-<short commit>` and `latest`, and
-     publishes the GitHub release.
+     `<OpenVPN version>-r<N>` and `sha-<short commit>`, and publishes the
+     GitHub release. It also tags the index as `latest`, but only if the
+     release commit is newer than the commit of the current `latest` (in the
+     history of `main`).
 - To release `main` when no input of the image changed, run the `main`
   workflow manually.
 - To continue a failed release, use *Re-run failed jobs*. The re-run keeps

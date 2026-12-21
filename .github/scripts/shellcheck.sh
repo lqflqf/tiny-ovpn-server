@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 files=()
-while IFS= read -r f; do
+while IFS= read -r -d '' f; do
     [[ -f $f ]] || continue
     first=$(head -n 1 -- "$f")
     case $first in
@@ -16,7 +16,7 @@ while IFS= read -r f; do
         files+=("$f")
         ;;
     esac
-done < <(git ls-files)
+done < <(git ls-files -z)
 
 if [[ ${#files[@]} -eq 0 ]]; then
     echo "shellcheck.sh: found no shell scripts" >&2
@@ -24,4 +24,4 @@ if [[ ${#files[@]} -eq 0 ]]; then
 fi
 shellcheck --version
 printf 'Check %s\n' "${files[@]}"
-shellcheck "${files[@]}"
+shellcheck -- "${files[@]}"
