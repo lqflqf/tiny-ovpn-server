@@ -3,10 +3,12 @@ services:
     image: ghcr.io/lqflqf/tiny-ovpn-server:latest
     # To build the image from the source, remove the comment characters.
     # The image build needs a version string for `tovpn --version`.
+    # TOVPN_BUILD_TIME is optional: the build time for the start-up banner.
     # build:
     #   context: .
     #   args:
     #     TOVPN_VERSION: local
+    #     TOVPN_BUILD_TIME: ${TOVPN_BUILD_TIME:-}
     container_name: tiny-ovpn-server
     restart: unless-stopped
     # Bridge network only. Host networking is not supported.

@@ -34,7 +34,13 @@ docker compose exec tiny-ovpn-server tovpn server status
 ```
 
 To build from the source, remove the comment characters from the `build`
-section. The build needs the build argument `TOVPN_VERSION`.
+section. The build needs the build argument `TOVPN_VERSION`. The build argument
+`TOVPN_BUILD_TIME` is optional. It is the build time for the start-up banner
+(UTC, `YYYY-MM-DDTHH:MM:SSZ`). Without it, the banner shows `unknown`:
+
+```sh
+TOVPN_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) docker compose build
+```
 
 ### Docker run
 
@@ -129,7 +135,7 @@ tovpn server restart                      # restart OpenVPN, disconnect all sess
 tovpn profile add [name] [--expires 3650d] [--note TEXT]
 tovpn profile list
 tovpn profile show <id>
-tovpn profile export <id> [-o [FILE]] [--proto udp,tcp]
+tovpn profile export <id> [-o [FILE]] [--tcp]
 tovpn profile renew <id> [--expires 3650d] # new keys; the old file stops working
 tovpn profile deactivate <id>              # disconnect and block
 tovpn profile activate <id>                # the same file works again
@@ -146,9 +152,11 @@ tovpn session kill <session-id>            # the client connects again
   `0-9`.
 - `--expires` is 1 to 3650 days and cannot go past the CA expiry (20 years
   from the first start).
-- `--proto` sets the `<connection>` blocks and their order: `udp`, `tcp`,
-  `udp,tcp` (default) or `tcp,udp`. The client tries the next block after
-  10 s without an answer.
+- `export` writes a profile with one protocol. The default is UDP
+  (`server.udp_port`). With `--tcp`, the profile uses TCP
+  (`server.tcp_port`). A profile never has the two protocols. For TCP,
+  export a second file.
+- `-o` without FILE writes `<name>.ovpn`, or `<name>+tcp.ovpn` with `--tcp`.
 - `list`, `show` and `export` read the database. All other profile and
   session commands need the daemon.
 
@@ -157,6 +165,7 @@ line ends. The file contains the private key: send it through a safe channel.
 
 ```sh
 docker compose exec -T tiny-ovpn-server tovpn profile export 1 > alice.ovpn
+docker compose exec -T tiny-ovpn-server tovpn profile export 1 --tcp > alice+tcp.ovpn
 ```
 
 Import it with `openvpn --config alice.ovpn` (OpenVPN 2.5 or later) or
@@ -166,6 +175,13 @@ Import it with `openvpn --config alice.ovpn` (OpenVPN 2.5 or later) or
 
 `docker compose logs -f tiny-ovpn-server`. Lines start with `tovpn`,
 `openvpn` or `dnsmasq[<pid>]`. `log.level` changes only the `tovpn` lines.
+
+When the daemon starts, it writes a banner before the first line. The banner
+shows the version and the build time of the image (the start time of the image
+build in CI). It is 40 columns wide and uses box-drawing characters, thus it
+needs a UTF-8 terminal. On a narrow screen, for example a phone, use
+`docker compose logs --no-log-prefix tiny-ovpn-server`. If s6 starts the
+daemon again after a crash, the banner shows again.
 
 ## Development
 
@@ -180,8 +196,10 @@ TOVPN_TEST_OPENVPN=/path/to/openvpn cargo test -- --ignored tls_crypt_v2
 sudo unshare -n env "PATH=$PATH" TOVPN_TEST_NFT=1 cargo test -- --ignored nft_syntax
 
 # Image tests (need /dev/net/tun and internet access)
-docker build --build-arg TOVPN_VERSION=test -t tovpn-test .
-tests/image/smoke.sh tovpn-test test 2.7.10
+build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+docker build --build-arg TOVPN_VERSION=test --build-arg TOVPN_BUILD_TIME="$build_time" \
+  --label org.opencontainers.image.created="$build_time" -t tovpn-test .
+tests/image/smoke.sh tovpn-test test 2.7.10 "$build_time"
 tests/image/e2e.sh tovpn-test
 ```
 

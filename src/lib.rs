@@ -1,6 +1,7 @@
 //! Core of tiny-ovpn-server: the `tovpn serve` daemon and the shared modules
 //! that the CLI commands use.
 
+pub mod banner;
 pub mod cli;
 pub mod control;
 pub mod daemon;

@@ -31,11 +31,22 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && touch src/lib.rs \
 COPY src ./src
 # The image tag, for `tovpn --version`.
 ARG TOVPN_VERSION
+# The image build time (UTC, YYYY-MM-DDTHH:MM:SSZ) for the start-up banner.
+# Optional: without it, the banner shows "unknown". Only this step uses it, thus
+# a new value does not change the dependency layer.
+ARG TOVPN_BUILD_TIME
 # COPY keeps the file times of the build context. Touch the sources, so that
 # Cargo builds the real crate and not the stub again.
 RUN test -n "${TOVPN_VERSION}" \
+    && if [ -n "${TOVPN_BUILD_TIME}" ]; then \
+        test "${#TOVPN_BUILD_TIME}" -eq 20 \
+        && echo "${TOVPN_BUILD_TIME}" \
+            | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' \
+        || { echo "TOVPN_BUILD_TIME must be YYYY-MM-DDTHH:MM:SSZ" >&2; exit 1; }; \
+    fi \
     && touch src/main.rs src/lib.rs \
-    && TOVPN_VERSION="${TOVPN_VERSION}" cargo build --release --locked \
+    && TOVPN_VERSION="${TOVPN_VERSION}" TOVPN_BUILD_TIME="${TOVPN_BUILD_TIME}" \
+        cargo build --release --locked \
     && ./target/release/tovpn --version
 
 # --- Runtime ---------------------------------------------------------------

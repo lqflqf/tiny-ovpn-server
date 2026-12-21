@@ -137,13 +137,16 @@ openvpn_pid() {
     docker exec tovpn-server cat /run/tovpn/openvpn.pid
 }
 
-# Export profile ID from SERVER to a file. Print the file name.
+# Export profile ID from SERVER to a file. Print the file name. More
+# arguments go to `tovpn profile export`.
 export_profile() {
     local server=$1 id=$2
-    local file="$work/profile-$id.ovpn"
-    docker exec "$server" tovpn profile export "$id" >"$file"
+    shift 2
+    local file="$work/profile-$id${1:-}.ovpn"
+    docker exec "$server" tovpn profile export "$id" "$@" >"$file"
     chmod 0644 "$file"
-    grep -q '^remote ' "$file" || fail "profile $id has no remote line"
+    [[ $(grep -c '^remote ' "$file") -eq 1 ]] || fail "profile $id does not have one remote line"
+    ! grep -q '^<connection>' "$file" || fail "profile $id has a connection block"
     ! grep -q '^data-ciphers' "$file" || fail "profile $id has a data-ciphers line"
     echo "$file"
 }
@@ -166,11 +169,11 @@ docker exec tovpn-server tovpn config set server.udp_port 443
 docker exec tovpn-server tovpn profile add alice
 docker exec tovpn-server tovpn profile add bob
 alice=$(export_profile tovpn-server 1)
-bob=$(export_profile tovpn-server 2)
-tcp_only=$(docker exec tovpn-server tovpn profile export 1 --proto tcp)
-[[ $(grep -c '^<connection>' <<<"$tcp_only") -eq 1 ]] || fail "--proto tcp did not give one block"
-grep -q ' tcp4-client$' <<<"$tcp_only" || fail "--proto tcp has no TCP remote"
-! grep -q 'udp4\|server-poll-timeout' <<<"$tcp_only" || fail "--proto tcp has UDP lines"
+grep -q '^remote .* udp4$' "$alice" || fail "the default profile has no UDP remote"
+! grep -q '^remote .* tcp4-client$' "$alice" || fail "the default profile has a TCP remote"
+bob=$(export_profile tovpn-server 2 --tcp)
+grep -q '^remote .* tcp4-client$' "$bob" || fail "the --tcp profile has no TCP remote"
+! grep -q '^remote .* udp4$\|^explicit-exit-notify$' "$bob" || fail "the --tcp profile has UDP lines"
 
 begin "Connect a client over UDP and ping through the tunnel."
 start_client tovpn-c1 "$alice"
@@ -186,7 +189,7 @@ wait_for 30 docker exec tovpn-c1 nslookup -type=a github.com 10.13.20.1 ||
     fail "client 1 cannot resolve a name through 10.13.20.1"
 docker exec tovpn-c1 nslookup -type=a github.com 10.13.20.1
 
-begin "Block UDP. A client connects over TCP. A UDP client connects at the same time (DCO)."
+begin "Block UDP. A client with a --tcp profile connects. A UDP client connects at the same time (DCO)."
 start_client tovpn-c2 "$bob" -e BLOCK_UDP="$server_ip"
 wait_for 90 has_tun_ip tovpn-c2 || fail "client 2 did not connect over TCP"
 # Read the log first: with pipefail, `grep -q` can make `docker logs` fail.

@@ -436,12 +436,12 @@ pub fn profile_show(conn: &Connection, id: i64, now: i64) -> Result<String> {
     Ok(labeled(&lines))
 }
 
-/// Make the `.ovpn` file of a profile with one `<connection>` block for each
-/// protocol, in order. Return the profile and the file contents.
+/// Make the `.ovpn` file of a profile for one protocol. Return the profile
+/// and the file contents.
 pub fn profile_export(
     conn: &Connection,
     id: i64,
-    protocols: &[Protocol],
+    protocol: Protocol,
 ) -> Result<(Profile, Zeroizing<String>)> {
     let p = profiles::get(conn, id)?;
     let host = db::get_setting(conn, settings::PUBLIC_HOST)?;
@@ -452,13 +452,13 @@ pub fn profile_export(
             settings::PUBLIC_HOST
         );
     }
-    let port = |key: &str| -> Result<u16> {
-        db::get_setting(conn, key)?
-            .parse()
-            .with_context(|| format!("invalid value of {key}"))
+    let port_key = match protocol {
+        Protocol::Udp => settings::UDP_PORT,
+        Protocol::Tcp => settings::TCP_PORT,
     };
-    let udp_port = port(settings::UDP_PORT)?;
-    let tcp_port = port(settings::TCP_PORT)?;
+    let port: u16 = db::get_setting(conn, port_key)?
+        .parse()
+        .with_context(|| format!("invalid value of {port_key}"))?;
     let keys = db::cert_active_keys(conn, id)?
         .with_context(|| format!("profile {id} has no active certificate"))?;
     let pki = db::pki_require(conn)?;
@@ -466,9 +466,8 @@ pub fn profile_export(
         profile_id: p.id,
         profile_name: &p.name,
         host: &host,
-        udp_port,
-        tcp_port,
-        protocols,
+        protocol,
+        port,
         ca_cert: &pki.ca_cert,
         cert: &keys.cert.cert,
         key: &keys.key,
