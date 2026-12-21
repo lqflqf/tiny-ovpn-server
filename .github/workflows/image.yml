@@ -31,7 +31,33 @@ env:
   REGISTRY_IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
+  # One build time for all architectures. "Re-run failed jobs" keeps the
+  # outputs of this job, thus a re-run gets the same values.
+  meta:
+    runs-on: ubuntu-24.04
+    outputs:
+      tovpn: ${{ steps.version.outputs.tovpn }}
+      openvpn: ${{ steps.version.outputs.openvpn }}
+      build_time: ${{ steps.version.outputs.build_time }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find the versions and the build time
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          echo "tovpn=${INPUT_VERSION:-test-${GITHUB_SHA::7}}" >> "$GITHUB_OUTPUT"
+          openvpn=$(sed -n 's/^ARG OPENVPN_VERSION=//p' Dockerfile)
+          test -n "$openvpn"
+          echo "openvpn=$openvpn" >> "$GITHUB_OUTPUT"
+          build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          echo "build time: $build_time"
+          echo "build_time=$build_time" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: meta
     name: e2e (${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -50,15 +76,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Find the versions
-        id: version
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          echo "tovpn=${INPUT_VERSION:-test-${GITHUB_SHA::7}}" >> "$GITHUB_OUTPUT"
-          openvpn=$(sed -n 's/^ARG OPENVPN_VERSION=//p' Dockerfile)
-          test -n "$openvpn"
-          echo "openvpn=$openvpn" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to GHCR
         if: env.RELEASE == 'true'
@@ -72,8 +89,12 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          build-args: TOVPN_VERSION=${{ steps.version.outputs.tovpn }}
-          labels: org.opencontainers.image.revision=${{ github.sha }}
+          build-args: |
+            TOVPN_VERSION=${{ needs.meta.outputs.tovpn }}
+            TOVPN_BUILD_TIME=${{ needs.meta.outputs.build_time }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ needs.meta.outputs.build_time }}
           cache-from: type=gha,scope=image-${{ matrix.arch }}
           cache-to: type=gha,scope=image-${{ matrix.arch }},mode=max
           # Test mode: load into the local Docker. Release mode: push by digest only.
@@ -92,9 +113,10 @@ jobs:
           echo "$DIGEST" > "$RUNNER_TEMP/digests/${{ matrix.arch }}"
       - name: Smoke test
         env:
-          TOVPN_VERSION: ${{ steps.version.outputs.tovpn }}
-          OPENVPN_VERSION: ${{ steps.version.outputs.openvpn }}
-        run: tests/image/smoke.sh "$IMAGE" "$TOVPN_VERSION" "$OPENVPN_VERSION"
+          TOVPN_VERSION: ${{ needs.meta.outputs.tovpn }}
+          OPENVPN_VERSION: ${{ needs.meta.outputs.openvpn }}
+          BUILD_TIME: ${{ needs.meta.outputs.build_time }}
+        run: tests/image/smoke.sh "$IMAGE" "$TOVPN_VERSION" "$OPENVPN_VERSION" "$BUILD_TIME"
       - name: End-to-end test
         env:
           # The kernel of the GitHub-hosted runners has the ovpn module.

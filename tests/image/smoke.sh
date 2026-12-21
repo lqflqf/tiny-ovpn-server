@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
-# Smoke test of the image: the binaries start and have the correct versions.
-# Usage: smoke.sh IMAGE TOVPN_VERSION OPENVPN_VERSION
+# Smoke test of the image: the binaries start and have the correct versions,
+# and the start-up banner shows the version and the build time.
+# Usage: smoke.sh IMAGE TOVPN_VERSION OPENVPN_VERSION BUILD_TIME
 set -euo pipefail
 
 image=$1
 version=$2
 openvpn_version=$3
+build_time=$4
+banner=tovpn-smoke-$$
+
+cleanup() {
+    docker rm -f "$banner" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
 
 fail() {
     echo "FAIL: $*" >&2
@@ -42,5 +50,23 @@ label() {
 }
 [[ $(label org.opencontainers.image.version) == "$version" ]] || fail "wrong image version label"
 [[ $(label io.openvpn.version) == "$openvpn_version" ]] || fail "wrong OpenVPN version label"
+[[ $build_time =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
+    || fail "the build time '$build_time' is not YYYY-MM-DDTHH:MM:SSZ"
+[[ $(label org.opencontainers.image.created) == "$build_time" ]] || fail "wrong image created label"
+
+# The banner. Without the /run/tovpn tmpfs, the daemon writes the banner, then
+# stops with an error, and the container stops. s6 can start the daemon again,
+# thus the test does not count the banners.
+docker run -d --name "$banner" "$image" >/dev/null
+timeout 90 docker wait "$banner" >/dev/null || fail "the container did not stop"
+# Read the log first: with pipefail, `grep -q` can make `docker logs` fail.
+banner_log=$(docker logs "$banner" 2>&1)
+has() {
+    grep -qF -- "$1" <<<"$banner_log" || fail "the banner has no '$1'"
+}
+has "█╔═█╗█╔═█╗█╔══╝██╗█║"
+has "│ ▸ version  $version "
+has "│ ▸ built    $build_time "
+echo "banner: OK"
 
 echo "smoke test: PASS"

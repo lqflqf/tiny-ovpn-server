@@ -2,6 +2,8 @@
 //!
 //! Daemon lines start with `tovpn`. OpenVPN lines start with `openvpn` (see
 //! [`crate::openvpn`]). All lines go to stdout, so `docker compose logs` shows them.
+//! The one exception is the start-up banner ([`crate::banner`]): it is plain
+//! text before the first log line.
 
 use std::fmt;
 

@@ -75,6 +75,7 @@ impl Default for Tools {
 /// Run the daemon until SIGTERM or SIGINT.
 pub async fn run(opts: Options, log: logging::Handle) -> Result<()> {
     fsutil::set_umask(0o077);
+    crate::banner::print();
     run_with(Paths::from_env(), opts, log, Tools::default()).await
 }
 
@@ -86,7 +87,11 @@ pub fn cleanup(paths: &Paths) -> Result<()> {
 }
 
 async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tools) -> Result<()> {
-    info!(version = crate::version(), "starting");
+    info!(
+        version = crate::version(),
+        build_time = crate::banner::build_time(),
+        "starting"
+    );
     startup::check_run_dir(&paths)?;
     fsutil::ensure_dir(&paths.crl_dir, 0o755).map_err(|e| fatal(format!("{e:#}")))?;
     fsutil::ensure_dir(&paths.dnsmasq_dir, 0o755).map_err(|e| fatal(format!("{e:#}")))?;
