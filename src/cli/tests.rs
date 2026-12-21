@@ -273,32 +273,33 @@ fn profile_list_and_show() {
 
 #[test]
 fn export() {
+    use render::Protocol::{Tcp, Udp};
     let c = profile_db();
-    let both = render::DEFAULT_PROTOCOLS;
-    let err = profile_export(&c, 1, both).unwrap_err().to_string();
+    let err = profile_export(&c, 1, Udp).unwrap_err().to_string();
     assert!(err.contains("server.public_host is not set"), "{err}");
     config_set(&c, settings::PUBLIC_HOST, "vpn.example.com").unwrap();
     config_set(&c, settings::UDP_PORT, "51820").unwrap();
+    config_set(&c, settings::TCP_PORT, "8443").unwrap();
     config_set(&c, settings::DATA_CIPHER, "chacha20-poly1305").unwrap();
-    let (p, conf) = profile_export(&c, 1, both).unwrap();
+    let (p, conf) = profile_export(&c, 1, Udp).unwrap();
     assert_eq!(p.name, "alice");
     assert!(conf.contains("remote vpn.example.com 51820 udp4\n"));
-    assert!(conf.contains("remote vpn.example.com 443 tcp4-client\n"));
+    assert!(!conf.contains("tcp4-client"));
     assert!(!conf.contains("cipher"));
     assert!(conf.contains("<tls-crypt-v2>\nTC2 KEY\n</tls-crypt-v2>"));
     assert!(conf.contains("PRIVATE KEY-----\n</key>"));
     let ca = db::pki_get(&c).unwrap().unwrap().ca_cert;
     assert!(conf.contains(ca.trim()));
-    let (_, tcp) = profile_export(&c, 1, &[render::Protocol::Tcp]).unwrap();
-    assert!(tcp.contains("remote vpn.example.com 443 tcp4-client\n"));
-    assert!(!tcp.contains(" udp4\n"));
+    let (_, tcp) = profile_export(&c, 1, Tcp).unwrap();
+    assert!(tcp.contains("remote vpn.example.com 8443 tcp4-client\n"));
+    assert!(!tcp.contains("udp4"));
     // An inactive profile can be exported.
     assert_eq!(
-        profile_export(&c, 2, both).unwrap().0.status,
+        profile_export(&c, 2, Udp).unwrap().0.status,
         db::ProfileStatus::Inactive
     );
     assert_eq!(
-        profile_export(&c, 9, both).unwrap_err().to_string(),
+        profile_export(&c, 9, Udp).unwrap_err().to_string(),
         "no profile 9"
     );
 }

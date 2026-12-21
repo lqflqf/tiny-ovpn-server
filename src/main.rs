@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use tiny_ovpn_server::cli::ProfileChange;
-use tiny_ovpn_server::render::{self, Protocol};
+use tiny_ovpn_server::render::Protocol;
 use tiny_ovpn_server::{cli, daemon, db, error, fsutil, logging, paths::Paths, profiles};
 
 #[derive(Parser)]
@@ -95,13 +95,13 @@ enum ProfileCommand {
     Export {
         #[arg(value_parser = clap::value_parser!(i64).range(1..))]
         id: i64,
-        /// Write to FILE (mode 0600), not to stdout. Without FILE: <name>.ovpn.
+        /// Write to FILE (mode 0600), not to stdout.
+        /// Without FILE: <name>.ovpn, or <name>-tcp.ovpn with --tcp.
         #[arg(short = 'o', long = "output", value_name = "FILE", num_args = 0..=1)]
         output: Option<Option<PathBuf>>,
-        /// Protocols of the connection blocks, in the order that the client tries them:
-        /// udp, tcp, udp,tcp or tcp,udp.
-        #[arg(long, value_name = "PROTOCOLS", default_value = "udp,tcp", value_parser = render::parse_protocols)]
-        proto: ::std::vec::Vec<Protocol>,
+        /// Connect over TCP (server.tcp_port), not over UDP (server.udp_port).
+        #[arg(long)]
+        tcp: bool,
     },
     /// Make a new certificate and key. Devices with the old file are disconnected.
     Renew {
@@ -253,8 +253,9 @@ async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
         } => cli::profile_add(&paths, name.as_deref(), expires, note.as_deref()).await?,
         ProfileCommand::List => cli::profile_list(&cli::open_db(&paths)?, now())?,
         ProfileCommand::Show { id } => cli::profile_show(&cli::open_db(&paths)?, id, now())?,
-        ProfileCommand::Export { id, output, proto } => {
-            let (p, conf) = cli::profile_export(&cli::open_db(&paths)?, id, &proto)?;
+        ProfileCommand::Export { id, output, tcp } => {
+            let protocol = if tcp { Protocol::Tcp } else { Protocol::Udp };
+            let (p, conf) = cli::profile_export(&cli::open_db(&paths)?, id, protocol)?;
             if p.status != db::ProfileStatus::Active {
                 eprintln!(
                     "warning: profile {id} is {}. The file cannot connect until you run: tovpn profile activate {id}",
@@ -269,7 +270,8 @@ async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
                     return Ok(ExitCode::SUCCESS);
                 }
                 Some(path) => {
-                    let path = path.unwrap_or_else(|| PathBuf::from(format!("{}.ovpn", p.name)));
+                    let path =
+                        path.unwrap_or_else(|| PathBuf::from(export_file_name(&p.name, protocol)));
                     fsutil::set_umask(0o077);
                     fsutil::atomic_write(&path, conf.as_bytes(), 0o600)?;
                     format!("Profile {id} ({}) written to {}\n", p.name, path.display())
@@ -294,6 +296,15 @@ async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
     };
     print!("{text}");
     Ok(ExitCode::SUCCESS)
+}
+
+/// Default file name of `profile export -o`. A TCP profile gets its own
+/// name, so that it does not replace the UDP profile.
+fn export_file_name(name: &str, protocol: Protocol) -> String {
+    match protocol {
+        Protocol::Udp => format!("{name}.ovpn"),
+        Protocol::Tcp => format!("{name}-tcp.ovpn"),
+    }
 }
 
 async fn session(command: SessionCommand) -> anyhow::Result<ExitCode> {
@@ -459,33 +470,25 @@ mod tests {
     }
 
     #[test]
-    fn export_proto_argument() {
-        use Protocol::{Tcp, Udp};
+    fn export_tcp_argument() {
         let export = |args: &[&str]| match parse(args).unwrap().command {
             Command::Profile {
-                command: ProfileCommand::Export { output, proto, .. },
-            } => (output, proto),
+                command: ProfileCommand::Export { output, tcp, .. },
+            } => (output, tcp),
             _ => panic!("not profile export"),
         };
-        assert_eq!(export(&["profile", "export", "7"]), (None, vec![Udp, Tcp]));
+        assert_eq!(export(&["profile", "export", "7"]), (None, false));
+        assert_eq!(export(&["profile", "export", "7", "--tcp"]), (None, true));
         assert_eq!(
-            export(&["profile", "export", "7", "--proto", "TCP, udp"]),
-            (None, vec![Tcp, Udp])
+            export(&["profile", "export", "7", "-o", "--tcp"]),
+            (Some(None), true)
         );
         assert_eq!(
-            export(&["profile", "export", "7", "-o", "--proto", "tcp"]),
-            (Some(None), vec![Tcp])
+            export(&["profile", "export", "7", "--tcp", "-o", "a.ovpn"]),
+            (Some(Some(PathBuf::from("a.ovpn"))), true)
         );
-        assert_eq!(
-            export(&["profile", "export", "7", "--proto", "udp", "-o", "a.ovpn"]),
-            (Some(Some(PathBuf::from("a.ovpn"))), vec![Udp])
-        );
-        for bad in ["udp,udp", "", "udp,", "icmp"] {
-            assert!(
-                parse(&["profile", "export", "7", "--proto", bad]).is_err(),
-                "{bad:?}"
-            );
-        }
+        assert_eq!(export_file_name("alice", Protocol::Udp), "alice.ovpn");
+        assert_eq!(export_file_name("alice", Protocol::Tcp), "alice-tcp.ovpn");
     }
 
     #[test]

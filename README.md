@@ -135,7 +135,7 @@ tovpn server restart                      # restart OpenVPN, disconnect all sess
 tovpn profile add [name] [--expires 3650d] [--note TEXT]
 tovpn profile list
 tovpn profile show <id>
-tovpn profile export <id> [-o [FILE]] [--proto udp,tcp]
+tovpn profile export <id> [-o [FILE]] [--tcp]
 tovpn profile renew <id> [--expires 3650d] # new keys; the old file stops working
 tovpn profile deactivate <id>              # disconnect and block
 tovpn profile activate <id>                # the same file works again
@@ -152,9 +152,11 @@ tovpn session kill <session-id>            # the client connects again
   `0-9`.
 - `--expires` is 1 to 3650 days and cannot go past the CA expiry (20 years
   from the first start).
-- `--proto` sets the `<connection>` blocks and their order: `udp`, `tcp`,
-  `udp,tcp` (default) or `tcp,udp`. The client tries the next block after
-  10 s without an answer.
+- `export` writes a profile with one protocol. The default is UDP
+  (`server.udp_port`). With `--tcp`, the profile uses TCP
+  (`server.tcp_port`). A profile never has the two protocols. For TCP,
+  export a second file.
+- `-o` without FILE writes `<name>.ovpn`, or `<name>-tcp.ovpn` with `--tcp`.
 - `list`, `show` and `export` read the database. All other profile and
   session commands need the daemon.
 
@@ -163,6 +165,7 @@ line ends. The file contains the private key: send it through a safe channel.
 
 ```sh
 docker compose exec -T tiny-ovpn-server tovpn profile export 1 > alice.ovpn
+docker compose exec -T tiny-ovpn-server tovpn profile export 1 --tcp > alice-tcp.ovpn
 ```
 
 Import it with `openvpn --config alice.ovpn` (OpenVPN 2.5 or later) or
