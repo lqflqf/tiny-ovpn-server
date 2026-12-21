@@ -38,7 +38,8 @@ dnsmasq. You manage it with a CLI. There is no web page.
 - **Live revocation.** The daemon checks each client certificate against the
   database at connect and at each re-authentication, and keeps a CRL.
 
-Clients: OpenVPN 2.5 or later, and OpenVPN Connect 3.x.
+Clients: OpenVPN 2.5 or later, and OpenVPN Connect 3.x. On macOS and
+Windows, I strongly recommend [Viscosity](https://www.sparklabs.com/viscosity/).
 
 ## Light-weight by design
 
@@ -287,8 +288,8 @@ docker compose exec -T tiny-ovpn-server tovpn profile export 1 > alice.ovpn
 docker compose exec -T tiny-ovpn-server tovpn profile export 1 --tcp > alice+tcp.ovpn
 ```
 
-Import it with `openvpn --config alice.ovpn` or *Import Profile* in OpenVPN
-Connect.
+Import it in Viscosity, with *Import Profile* in OpenVPN Connect, or with
+`openvpn --config alice.ovpn`.
 
 ## Logs
 
