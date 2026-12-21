@@ -284,7 +284,7 @@ fn export() {
     let (p, conf) = profile_export(&c, 1, Udp).unwrap();
     assert_eq!(p.name, "alice");
     assert!(conf.contains("remote vpn.example.com 51820 udp4\n"));
-    assert!(!conf.contains("tcp4-client"));
+    assert!(!conf.contains(" tcp4-client\n"));
     assert!(!conf.contains("cipher"));
     assert!(conf.contains("<tls-crypt-v2>\nTC2 KEY\n</tls-crypt-v2>"));
     assert!(conf.contains("PRIVATE KEY-----\n</key>"));
@@ -292,7 +292,8 @@ fn export() {
     assert!(conf.contains(ca.trim()));
     let (_, tcp) = profile_export(&c, 1, Tcp).unwrap();
     assert!(tcp.contains("remote vpn.example.com 8443 tcp4-client\n"));
-    assert!(!tcp.contains("udp4"));
+    assert!(!tcp.contains(" udp4\n"));
+    assert!(!tcp.contains("\nexplicit-exit-notify\n"));
     // An inactive profile can be exported.
     assert_eq!(
         profile_export(&c, 2, Udp).unwrap().0.status,

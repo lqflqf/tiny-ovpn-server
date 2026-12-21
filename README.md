@@ -156,7 +156,7 @@ tovpn session kill <session-id>            # the client connects again
   (`server.udp_port`). With `--tcp`, the profile uses TCP
   (`server.tcp_port`). A profile never has the two protocols. For TCP,
   export a second file.
-- `-o` without FILE writes `<name>.ovpn`, or `<name>-tcp.ovpn` with `--tcp`.
+- `-o` without FILE writes `<name>.ovpn`, or `<name>+tcp.ovpn` with `--tcp`.
 - `list`, `show` and `export` read the database. All other profile and
   session commands need the daemon.
 
@@ -165,7 +165,7 @@ line ends. The file contains the private key: send it through a safe channel.
 
 ```sh
 docker compose exec -T tiny-ovpn-server tovpn profile export 1 > alice.ovpn
-docker compose exec -T tiny-ovpn-server tovpn profile export 1 --tcp > alice-tcp.ovpn
+docker compose exec -T tiny-ovpn-server tovpn profile export 1 --tcp > alice+tcp.ovpn
 ```
 
 Import it with `openvpn --config alice.ovpn` (OpenVPN 2.5 or later) or

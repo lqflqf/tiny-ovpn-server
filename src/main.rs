@@ -96,7 +96,7 @@ enum ProfileCommand {
         #[arg(value_parser = clap::value_parser!(i64).range(1..))]
         id: i64,
         /// Write to FILE (mode 0600), not to stdout.
-        /// Without FILE: <name>.ovpn, or <name>-tcp.ovpn with --tcp.
+        /// Without FILE: <name>.ovpn, or <name>+tcp.ovpn with --tcp.
         #[arg(short = 'o', long = "output", value_name = "FILE", num_args = 0..=1)]
         output: Option<Option<PathBuf>>,
         /// Connect over TCP (server.tcp_port), not over UDP (server.udp_port).
@@ -299,11 +299,12 @@ async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
 }
 
 /// Default file name of `profile export -o`. A TCP profile gets its own
-/// name, so that it does not replace the UDP profile.
+/// name, so that it does not replace the UDP profile. Profile names cannot
+/// contain `+`, so the TCP name cannot be the name of a different profile.
 fn export_file_name(name: &str, protocol: Protocol) -> String {
     match protocol {
         Protocol::Udp => format!("{name}.ovpn"),
-        Protocol::Tcp => format!("{name}-tcp.ovpn"),
+        Protocol::Tcp => format!("{name}+tcp.ovpn"),
     }
 }
 
@@ -488,7 +489,7 @@ mod tests {
             (Some(Some(PathBuf::from("a.ovpn"))), true)
         );
         assert_eq!(export_file_name("alice", Protocol::Udp), "alice.ovpn");
-        assert_eq!(export_file_name("alice", Protocol::Tcp), "alice-tcp.ovpn");
+        assert_eq!(export_file_name("alice", Protocol::Tcp), "alice+tcp.ovpn");
     }
 
     #[test]

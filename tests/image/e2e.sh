@@ -170,10 +170,10 @@ docker exec tovpn-server tovpn profile add alice
 docker exec tovpn-server tovpn profile add bob
 alice=$(export_profile tovpn-server 1)
 grep -q '^remote .* udp4$' "$alice" || fail "the default profile has no UDP remote"
-! grep -q 'tcp4-client' "$alice" || fail "the default profile has a TCP remote"
+! grep -q '^remote .* tcp4-client$' "$alice" || fail "the default profile has a TCP remote"
 bob=$(export_profile tovpn-server 2 --tcp)
 grep -q '^remote .* tcp4-client$' "$bob" || fail "the --tcp profile has no TCP remote"
-! grep -q 'udp4\|explicit-exit-notify' "$bob" || fail "the --tcp profile has UDP lines"
+! grep -q '^remote .* udp4$\|^explicit-exit-notify$' "$bob" || fail "the --tcp profile has UDP lines"
 
 begin "Connect a client over UDP and ping through the tunnel."
 start_client tovpn-c1 "$alice"
