@@ -23,71 +23,134 @@
 </p>
 
 A small OpenVPN Community 2.7 server in a container, for hosts with little
-memory. The `tovpn` program configures and supervises OpenVPN and dnsmasq. You
-manage it with a CLI. There is no web page.
+memory. One Rust program, `tovpn`, configures and supervises OpenVPN and
+dnsmasq. You manage it with a CLI. There is no web page.
 
-- One OpenVPN process accepts clients on `443/udp` and `443/tcp` in the
-  container. It uses data channel offload (DCO) if the host has the `ovpn`
-  kernel module. If not, it uses a normal tun interface.
-- Full tunnel. Clients get addresses from `10.13.20.0/24` (253 clients) and
-  cannot reach other clients. Client IPv6 traffic is blocked.
-- dnsmasq on the first address of the subnet is the DNS server of the clients.
-  All client DNS queries on port 53 go to dnsmasq.
-- TLS 1.3 only, tls-crypt-v2 for each profile, data ciphers `AES-256-GCM`,
-  `AES-128-GCM` and `CHACHA20-POLY1305`.
-- The daemon checks each client certificate against the database at connect
-  and at each re-authentication, and keeps a CRL.
+- **One process, two protocols.** OpenVPN accepts clients on `443/udp` and
+  `443/tcp`. It uses data channel offload (DCO) if the host has the `ovpn`
+  kernel module, and a tun interface if not.
+- **Full tunnel.** Clients get addresses from `10.13.20.0/24` (253 clients)
+  and cannot reach other clients. Client IPv6 traffic is blocked.
+- **Own DNS.** dnsmasq on the first address of the subnet answers all client
+  DNS queries on port 53.
+- **Strict TLS.** TLS 1.3 only, tls-crypt-v2 for each profile, data ciphers
+  `AES-256-GCM`, `AES-128-GCM` and `CHACHA20-POLY1305`.
+- **Live revocation.** The daemon checks each client certificate against the
+  database at connect and at each re-authentication, and keeps a CRL.
 
-Supported clients: OpenVPN 2.5 or later, and OpenVPN Connect 3.x.
+Clients: OpenVPN 2.5 or later, and OpenVPN Connect 3.x.
 
-## Low memory use
+## Light-weight by design
 
-Low memory use is the main goal of tiny-ovpn-server. Use it on small hosts,
-for example a small VPS or a single-board computer.
+Light-weight solutions are my technical preference: few parts, small parts,
+and no process that stays in memory without work to do. The image follows
+this rule, and I recommend the same rule for the host.
 
-Measured values of the image `2.7.10-r4` on `linux/amd64`. The values are
-approximately the same with DCO and with a tun interface:
+### The image
 
-| Process | Idle | 10 connected clients |
+Measured memory use of `2.7.10-r4` on `linux/amd64`. The process values are
+RSS. The container value is from `docker stats` and includes some page cache.
+The values are almost the same with DCO and with tun:
+
+| Process | Idle | 10 clients |
 |---|---|---|
-| `tovpn` daemon | 6.5 MB | 6.5 MB |
+| `tovpn` | 6.5 MB | 6.5 MB |
 | `openvpn` | 6.7 MB | 9.2 MB |
 | `dnsmasq` | 1.2 MB | 1.2 MB |
-| All of the container (`docker stats`) | 5 to 12 MiB | 8 to 14 MiB |
+| All of the container | 5 to 12 MiB | 8 to 14 MiB |
 
-- The process values are RSS. In the test, each client added approximately
-  0.25 MB to OpenVPN.
-- The `docker stats` value includes some page cache, thus it changes.
+- I selected Rust, not Go, for `tovpn` to keep the memory use low. Rust does
+  not need a garbage collector or a large runtime.
+- `tovpn` is the daemon and the CLI. The daemon has 4 threads and less than
+  1 MB of heap and stack. The remaining RSS is the program file. A CLI
+  command starts, does its work and stops.
+- SQLite runs in the `tovpn` process. There is no database server, no web
+  server and no script interpreter.
+- One OpenVPN process serves UDP and TCP. Each client adds approximately
+  0.25 MB.
+- Alpine Linux and s6-overlay: approximately 13 MB compressed and 45 MB on
+  the disk.
 
-Why the memory use is low:
+### The host
 
-- One Rust program, `tovpn`, does all of the management. It is the daemon and
-  the CLI. The daemon has 4 threads and less than 1 MB of heap and stack. The
-  remaining RSS is the program file.
-- There is no web server, no web page and no script interpreter (for example
-  Python or Node.js).
-- SQLite runs in the `tovpn` process. There is no database server.
-- One OpenVPN process serves UDP and TCP.
-- A CLI command starts, does its work and stops. It does not stay in memory.
-- The image uses Alpine Linux and s6-overlay. It is approximately 13 MB
-  compressed and 45 MB on the disk.
+| Layer | My choice | Instead of |
+|---|---|---|
+| OS | Alpine Linux | A general-purpose distribution |
+| Containers | containerd and nerdctl | The Docker daemon |
+| Upstream DNS | Unbound on the host, DNS over TLS | A public resolver in plain text |
+
+```text
+Alpine Linux host
+├── containerd + nerdctl
+│   └── network "tovpn" 10.4.10.0/24
+│       └── tiny-ovpn-server 10.4.10.2
+│           ├── tovpn     daemon, CLI and SQLite
+│           ├── openvpn   443/udp and 443/tcp
+│           └── dnsmasq   ──► 10.4.10.1:53
+└── unbound 10.4.10.1:53  ──► DNS over TLS ──► Cloudflare or Google
+```
+
+A dedicated network gives the server a fixed address. Unbound answers only
+this network and sends the queries through TLS. Make the network:
+
+```sh
+nerdctl network create --subnet 10.4.10.0/24 --gateway 10.4.10.1 tovpn
+```
+
+Add the network to the service in
+[`docker-compose.yml`](docker-compose.yml). It replaces the default network:
+
+```yaml
+services:
+  tiny-ovpn-server:
+    networks:
+      tovpn:
+        ipv4_address: 10.4.10.2
+networks:
+  tovpn:
+    external: true
+```
+
+Add an Unbound configuration file:
+
+```text
+# /etc/unbound/unbound.conf.d/tovpn.conf
+server:
+    interface: 10.4.10.1
+    ip-freebind: yes                      # start before the bridge exists
+    access-control: 10.4.10.0/24 allow
+    tls-cert-bundle: /etc/ssl/certs/ca-certificates.crt
+forward-zone:
+    name: "."
+    forward-tls-upstream: yes
+    forward-addr: 1.1.1.1@853#cloudflare-dns.com
+    forward-addr: 8.8.8.8@853#dns.google
+```
+
+After the container starts, set the upstream:
+
+```sh
+nerdctl compose exec tiny-ovpn-server tovpn config set dns.upstreams 10.4.10.1
+```
+
+This host is a recommendation, not a requirement. The image operates the
+same with Docker and with public DNS servers.
 
 ## Deploy
 
-The image is `ghcr.io/lqflqf/tiny-ovpn-server` (`linux/amd64`, `linux/arm64`).
-Tags: `<OpenVPN version>-r<N>` (for example `2.7.10-r1`, does not change),
-`latest` and `sha-<short commit>`.
+Image: `ghcr.io/lqflqf/tiny-ovpn-server` (`linux/amd64`, `linux/arm64`).
+Tags: `<OpenVPN version>-r<N>` (fixed, for example `2.7.10-r1`), `latest` and
+`sha-<short commit>`. The examples use `docker`. With nerdctl, write
+`nerdctl` for `docker`.
 
-### Docker Compose
-
-Copy [`docker-compose.yml`](docker-compose.yml) to the host, then:
+With [`docker-compose.yml`](docker-compose.yml):
 
 ```sh
 docker compose up -d
 docker compose exec tiny-ovpn-server tovpn server status
 ```
 
-### Docker run
+Or with `docker run`:
 
 ```sh
 docker run -d --name tiny-ovpn-server --restart unless-stopped \
@@ -99,7 +162,6 @@ docker run -d --name tiny-ovpn-server --restart unless-stopped \
   --stop-timeout 30 \
   -e TOVPN_SERVER_PUBLIC_HOST=vpn.example.com \
   ghcr.io/lqflqf/tiny-ovpn-server:latest
-docker exec tiny-ovpn-server tovpn server status
 ```
 
 `TOVPN_SERVER_PUBLIC_HOST` is optional. Without it, the daemon gets the public
@@ -107,25 +169,26 @@ IPv4 address from `https://ifconfig.me/ip` on the first start.
 
 ### Requirements
 
-- `NET_ADMIN`, `/dev/net/tun` and `net.ipv4.ip_forward=1`. Use the bridge
+- `NET_ADMIN`, `/dev/net/tun` and `net.ipv4.ip_forward=1` on a bridge
   network. Host networking is not supported.
-- `/run/tovpn` must be a tmpfs with mode 0700. If not, the container stops
-  with exit code 100.
-- Do not drop `SETPCAP`. OpenVPN needs it to keep `NET_ADMIN` as `nobody`.
+- `/run/tovpn` is a tmpfs with mode 0700. If not, the container stops with
+  exit code 100.
+- Keep `SETPCAP`. OpenVPN needs it to keep `NET_ADMIN` as `nobody`.
 - For DCO, the host needs the `ovpn` module: Linux 6.16 or later, or
   `ovpn-backports`. Put `ovpn` in `/etc/modules-load.d/ovpn.conf`.
-- **Back up `./data`.** `tovpn.db` contains the CA key and all client keys in
-  plain text. If you delete it, the next start makes a new CA and all old
-  profiles stop working. Keep `tovpn.db`, its backups and the `.ovpn` files
-  private.
 
-### Build the image from the source
+> [!WARNING]
+> Back up `./data`. `tovpn.db` contains the CA key and all client keys in
+> plain text. Without it, the next start makes a new CA and all old profiles
+> stop working. Keep `tovpn.db`, its backups and the `.ovpn` files private.
 
-In [`docker-compose.yml`](docker-compose.yml), remove the comment characters
-from the `build` section. The build argument `TOVPN_VERSION` is necessary. The
-build argument `TOVPN_BUILD_TIME` is optional. It is the build time for the
-start-up banner (UTC, `YYYY-MM-DDTHH:MM:SSZ`). Without it, the banner shows
-`unknown`:
+### Build from the source
+
+Remove the comment characters from the `build` section of
+[`docker-compose.yml`](docker-compose.yml). The build argument
+`TOVPN_VERSION` is necessary. `TOVPN_BUILD_TIME` (UTC,
+`YYYY-MM-DDTHH:MM:SSZ`) is optional. It is the build time in the start-up
+banner:
 
 ```sh
 TOVPN_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) docker compose build
@@ -154,45 +217,41 @@ tovpn config reset <key>          # set the default again
 | `vpn.mtu` | `1420` | Tunnel MTU, `1280` to `1500`. TCP MSS is clamped to MTU minus 60 | Next OpenVPN start |
 | `log.level` | `info` | `error`, `warn`, `info`, `debug` or `trace` | At once |
 
-| Variable | Default | Use |
-|---|---|---|
-| `TOVPN_DATA_DIR` | `/data` | Directory of `tovpn.db` |
-
-- The container always listens on port 443. `server.udp_port` and
-  `server.tcp_port` are only the host ports. If you change one, also change
-  the port map, for example `-p 51820:443/udp`.
-- In earlier versions, the default of `server.udp_port` was `1194`. A
-  database from an earlier version keeps its value. To use `443`, run
-  `tovpn config reset server.udp_port`, change the port map to `443:443/udp`
-  and export the profiles again.
-- `tovpn server restart` applies `vpn.subnet` and `vpn.mtu` at once. All
-  sessions are disconnected.
-- After a change to `server.public_host` or a port, export the profiles again.
-- The client sends its cipher list, and the server selects the first match
-  in the order of `server.data_cipher`. Exported files have no cipher, so a
-  cipher change needs no new export.
-- If the daemon does not run, `config set` saves the value. It applies at the
-  next start.
+- The container always listens on port 443. The port settings are only the
+  host ports. If you change one, also change the port map, for example
+  `-p 51820:443/udp`.
+- After a change to `server.public_host` or a port, export the profiles
+  again. Old profile files keep the old values.
+- Databases from earlier versions keep the old UDP default `1194`. To use
+  `443`, run `tovpn config reset server.udp_port`. Then change the port map
+  to `443:443/udp` and export the profiles again.
+- `tovpn server restart` applies `vpn.subnet` and `vpn.mtu` at once and
+  disconnects all sessions.
+- The server selects the first cipher in the order of `server.data_cipher`
+  that the client also has. Exported files have no cipher, thus a cipher
+  change needs no new export.
+- If the daemon does not run, `config set` saves the value for the next
+  start.
+- `TOVPN_DATA_DIR` (default `/data`) is the directory of `tovpn.db`.
 
 ### First values from the environment
 
-On the first start only (when the daemon makes the database), the variable
-`TOVPN_<KEY>` gives the first value of a setting. `<KEY>` is the key in upper
-case with `_` for `.`, for example `TOVPN_SERVER_PUBLIC_HOST`,
-`TOVPN_VPN_SUBNET` or `TOVPN_LOG_LEVEL`.
+When the daemon makes the database, `TOVPN_<KEY>` gives the first value of a
+setting. `<KEY>` is the key in upper case with `_` for `.`, for example
+`TOVPN_SERVER_PUBLIC_HOST` or `TOVPN_DNS_UPSTREAMS`.
 
-- After the first start, the log tells that the variables are not used.
-  Use `tovpn config set`.
-- An invalid value stops the container with exit code 100. An empty variable
-  is ignored.
+- The daemon checks the variables at each start. An invalid value stops the
+  container with exit code 100. An empty variable is ignored.
+- After the first start, the variables do not change the settings, and the
+  log tells you. Use `tovpn config set`.
 - `config reset` sets the built-in default, not the variable value. The
   exception is `server.public_host`: its default is the first value.
 
 ## Usage
 
 ```sh
-tovpn server status                       # exit code 0 only if healthy (HEALTHCHECK)
-tovpn server restart                      # restart OpenVPN, disconnect all sessions
+tovpn server status                        # exit code 0 only if healthy (HEALTHCHECK)
+tovpn server restart                       # restart OpenVPN, disconnect all sessions
 
 tovpn profile add [name] [--expires 3650d] [--note TEXT]
 tovpn profile list
@@ -209,41 +268,36 @@ tovpn session kill <session-id>            # the client connects again
 
 - A profile has its own certificate and tls-crypt-v2 key. Many devices can
   use one profile at the same time.
-- The ID is never used again. The name is optional (default `profile-<ID>`):
+- IDs are never used again. The name is optional (default `profile-<ID>`):
   1 to 64 characters `a-z`, `0-9`, `.`, `_` or `-`, starting with `a-z` or
   `0-9`.
 - `--expires` is 1 to 3650 days and cannot go past the CA expiry (20 years
   from the first start).
-- `export` writes a profile with one protocol. The default is UDP
-  (`server.udp_port`). With `--tcp`, the profile uses TCP
-  (`server.tcp_port`). A profile never has the two protocols. For TCP,
-  export a second file.
-- `-o` without FILE writes `<name>.ovpn`, or `<name>+tcp.ovpn` with `--tcp`.
+- A profile file has one protocol: UDP (`server.udp_port`) by default, TCP
+  (`server.tcp_port`) with `--tcp`. For the two protocols, export two files.
+  `-o` without FILE writes `<name>.ovpn` or `<name>+tcp.ovpn`.
 - `list`, `show` and `export` read the database. All other profile and
   session commands need the daemon.
 
-Export a profile from the host. Use `-T`, so that Docker does not change the
-line ends. The file contains the private key: send it through a safe channel.
+Export from the host with `-T`, so that Docker does not change the line ends.
+The file contains the private key: send it through a safe channel.
 
 ```sh
 docker compose exec -T tiny-ovpn-server tovpn profile export 1 > alice.ovpn
 docker compose exec -T tiny-ovpn-server tovpn profile export 1 --tcp > alice+tcp.ovpn
 ```
 
-Import it with `openvpn --config alice.ovpn` (OpenVPN 2.5 or later) or
-*Import Profile* in OpenVPN Connect.
+Import it with `openvpn --config alice.ovpn` or *Import Profile* in OpenVPN
+Connect.
 
 ## Logs
 
 `docker compose logs -f tiny-ovpn-server`. Lines start with `tovpn`,
 `openvpn` or `dnsmasq[<pid>]`. `log.level` changes only the `tovpn` lines.
 
-When the daemon starts, it writes a banner before the first line. The banner
-shows the logo, the version and the build time of the image. It is 40 columns
-wide and uses box-drawing characters, thus it needs a UTF-8 terminal. On a
-narrow screen, for example a phone, use
-`docker compose logs --no-log-prefix tiny-ovpn-server`. If s6 starts the
-daemon again after a crash, the banner shows again.
+At each start, the daemon writes a banner with the logo, the version and the
+build time. It is 40 columns wide and needs a UTF-8 terminal. On a narrow
+screen, add `--no-log-prefix`.
 
 ## License
 
