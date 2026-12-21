@@ -137,7 +137,10 @@ mod tests {
     #[test]
     fn readme_has_the_same_logo() {
         let readme = include_str!("../README.md");
-        let block = format!("```text\n{}\n```\n", LOGO.join("\n"));
+        let block = format!(
+            "<div align=\"center\"><pre>{}\n</pre></div>\n",
+            LOGO.join("\n")
+        );
         assert!(readme.contains(&block), "README.md logo is not LOGO");
     }
 
