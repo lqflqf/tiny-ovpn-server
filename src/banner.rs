@@ -137,9 +137,16 @@ mod tests {
     #[test]
     fn readme_has_the_same_logo() {
         let readme = include_str!("../README.md");
+        // The README frame has two spaces on each side of the logo.
+        let inner = width(LOGO[0]) + 4;
+        let rule = "─".repeat(inner);
+        let empty = format!("│{}│", " ".repeat(inner));
+        let mut frame = vec![format!("╭{rule}╮"), empty.clone()];
+        frame.extend(LOGO.iter().map(|l| format!("│  {l}  │")));
+        frame.extend([empty, format!("╰{rule}╯")]);
         let block = format!(
-            "<div align=\"center\"><pre>{}\n</pre></div>\n",
-            LOGO.join("\n")
+            "<div align=\"center\">\n<pre>\n{}\n</pre>\n</div>\n",
+            frame.join("\n")
         );
         assert!(readme.contains(&block), "README.md logo is not LOGO");
     }
