@@ -18,6 +18,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The image, the CI and the developers must use the same compiler.
+      - name: Compare the Rust versions
+        run: |
+          image=$(sed -n 's/^ARG RUST_VERSION=//p' Dockerfile)
+          toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+          minimum=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          echo "Dockerfile: $image, rust-toolchain.toml: $toolchain, minimum in Cargo.toml: $minimum"
+          [ -n "$image" ]
+          [ -n "$minimum" ]
+          [ "$image" = "$toolchain" ]
+          [ "$(printf '%s\n' "$minimum" "$image" | sort -V | head -n 1)" = "$minimum" ]
       - name: Install the toolchain from rust-toolchain.toml
         run: rustup toolchain install && rustup show active-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

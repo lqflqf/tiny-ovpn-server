@@ -35,6 +35,11 @@ fn newer_mtime(prev: SystemTime, now: SystemTime) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(candidate)
 }
 
+/// True if `name` is the name of a temp file of [`atomic_write`].
+pub fn is_temp_name(name: &str) -> bool {
+    name.starts_with('.') && name.contains(".tmp.")
+}
+
 fn atomic_write_with(
     path: &Path,
     contents: &[u8],
@@ -140,6 +145,16 @@ pub fn is_tmpfs(path: &Path) -> Result<bool> {
         reason = "the type of f_type is different on each target, and the cast is necessary on some targets"
     )]
     Ok(st.f_type as i64 == TMPFS_MAGIC)
+}
+
+/// Do not write a core dump if this process stops with a panic: the memory can
+/// contain private keys. The child processes do not inherit this.
+pub fn disable_core_dumps() -> std::io::Result<()> {
+    // SAFETY: prctl with PR_SET_DUMPABLE only sets a flag of this process.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Set the process umask.

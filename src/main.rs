@@ -65,6 +65,12 @@ enum ConfigCommand {
 enum ServerCommand {
     /// Restart OpenVPN. All sessions are disconnected.
     Restart,
+    /// Write a copy of the database to a new file. The server continues to run.
+    /// The file contains all private keys.
+    Backup {
+        /// The new file [default: tovpn-backup-<time>.db in the data directory].
+        file: Option<PathBuf>,
+    },
     /// Show the server state. The exit code is 0 only if the server is healthy.
     Status,
 }
@@ -150,6 +156,9 @@ fn parse_name(value: &str) -> Result<String, String> {
 }
 
 fn main() -> ExitCode {
+    if let Err(e) = fsutil::disable_core_dumps() {
+        eprintln!("warning: cannot turn off core dumps: {e}");
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::Serve { notify_fd } => serve(notify_fd, logging::init()),
@@ -229,6 +238,10 @@ async fn server(command: ServerCommand) -> anyhow::Result<ExitCode> {
         ServerCommand::Restart => {
             cli::server_restart(&paths).await?;
             println!("OpenVPN restarts now. All sessions are disconnected.");
+            Ok(ExitCode::SUCCESS)
+        }
+        ServerCommand::Backup { file } => {
+            print!("{}", cli::server_backup(&paths, file, now())?);
             Ok(ExitCode::SUCCESS)
         }
         ServerCommand::Status => {

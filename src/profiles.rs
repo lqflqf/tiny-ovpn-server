@@ -314,7 +314,7 @@ pub fn renew_with_key(
     store_cert(&tx, id, &issued, tc2)?;
     db::profile_set_expiry(&tx, id, issued.not_after)?;
     tx.commit()?;
-    db::checkpoint(conn)?;
+    db::checkpoint(conn);
     Ok((get(conn, id)?, old))
 }
 
@@ -349,7 +349,7 @@ pub fn delete(conn: &Connection, id: i64) -> Result<Profile> {
         );
     }
     db::profile_delete(conn, id)?;
-    db::checkpoint(conn)?;
+    db::checkpoint(conn);
     Ok(p)
 }
 

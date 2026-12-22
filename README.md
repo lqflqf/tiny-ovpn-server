@@ -179,9 +179,38 @@ IPv4 address from `https://ifconfig.me/ip` on the first start.
   `ovpn-backports`. Put `ovpn` in `/etc/modules-load.d/ovpn.conf`.
 
 > [!WARNING]
-> Back up `./data`. `tovpn.db` contains the CA key and all client keys in
-> plain text. Without it, the next start makes a new CA and all old profiles
-> stop working. Keep `tovpn.db`, its backups and the `.ovpn` files private.
+> `./data/tovpn.db` contains the CA key and all client keys in plain text.
+> Without it, the next start makes a new CA and all old profiles stop
+> working. Make backups. Keep the database, its backups and the `.ovpn` files
+> private.
+
+### Back up and restore
+
+Do not copy only `tovpn.db` while the server runs: the newest data is in
+`tovpn.db-wal`, so the copy can be empty. Use this command. The server
+continues to run:
+
+```sh
+docker compose exec tiny-ovpn-server tovpn server backup
+```
+
+The backup is one file, `./data/tovpn-backup-<time>.db`. Move it to a
+different disk. As an alternative, stop the container and copy all of
+`./data`.
+
+To restore a backup:
+
+```sh
+docker compose down
+mv data data.old
+mkdir -m 700 data
+cp tovpn-backup-<time>.db data/tovpn.db
+docker compose up -d
+docker compose exec tiny-ovpn-server tovpn profile list
+```
+
+A backup also has the old state of the profiles. After a restore, do again
+each deactivation, renewal and deletion that you did after the backup.
 
 ### Build from the source
 
@@ -253,6 +282,7 @@ setting. `<KEY>` is the key in upper case with `_` for `.`, for example
 ```sh
 tovpn server status                        # exit code 0 only if healthy (HEALTHCHECK)
 tovpn server restart                       # restart OpenVPN, disconnect all sessions
+tovpn server backup [FILE]                 # copy the database while the server runs
 
 tovpn profile add [name] [--expires 3650d] [--note TEXT]
 tovpn profile list
@@ -277,13 +307,17 @@ tovpn session kill <session-id>            # the client connects again
 - A profile file has one protocol: UDP (`server.udp_port`) by default, TCP
   (`server.tcp_port`) with `--tcp`. For the two protocols, export two files.
   `-o` without FILE writes `<name>.ovpn` or `<name>+tcp.ovpn`.
-- `list`, `show` and `export` read the database. All other profile and
-  session commands need the daemon.
+- `profile list`, `show` and `export`, and `server backup` read the database.
+  All other profile and session commands need the daemon.
 
 Export from the host with `-T`, so that Docker does not change the line ends.
-The file contains the private key: send it through a safe channel.
+The file contains the private key: send it through a safe channel. The shell
+of the host makes the file, so set `umask 077` first. If not, other users of
+the host can possibly read the key. `umask` does not change the mode of a file
+that exists.
 
 ```sh
+umask 077
 docker compose exec -T tiny-ovpn-server tovpn profile export 1 > alice.ovpn
 docker compose exec -T tiny-ovpn-server tovpn profile export 1 --tcp > alice+tcp.ovpn
 ```

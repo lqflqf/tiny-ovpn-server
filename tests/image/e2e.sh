@@ -11,11 +11,17 @@ image=$1
 net=tovpn-e2e
 subnet=172.30.0.0/24
 server_ip=172.30.0.10
+# A network behind the server. It has no route to other networks.
+lan=tovpn-e2e-lan
+lan_subnet=172.30.1.0/24
+web_ip=172.30.1.10
 work=$(mktemp -d)
 step=0
 
-containers=(tovpn-server tovpn-server6 tovpn-bad tovpn-c1 tovpn-c2 tovpn-c3 tovpn-c4 tovpn-c5 tovpn-out)
+containers=(tovpn-server tovpn-server6 tovpn-tun tovpn-restore tovpn-bad tovpn-web
+    tovpn-c1 tovpn-c2 tovpn-c3 tovpn-c4 tovpn-c5 tovpn-c6 tovpn-c7 tovpn-out)
 volume=tovpn-e2e-data
+restore_volume=tovpn-e2e-restore
 
 cleanup() {
     local rc=$?
@@ -29,8 +35,8 @@ cleanup() {
         done
     fi
     docker rm -f "${containers[@]}" >/dev/null 2>&1 || true
-    docker network rm "$net" >/dev/null 2>&1 || true
-    docker volume rm "$volume" >/dev/null 2>&1 || true
+    docker network rm "$net" "$lan" >/dev/null 2>&1 || true
+    docker volume rm "$volume" "$restore_volume" >/dev/null 2>&1 || true
     rm -rf "$work"
     exit "$rc"
 }
@@ -142,7 +148,7 @@ openvpn_pid() {
 export_profile() {
     local server=$1 id=$2
     shift 2
-    local file="$work/profile-$id${1:-}.ovpn"
+    local file="$work/$server-$id${1:-}.ovpn"
     docker exec "$server" tovpn profile export "$id" "$@" >"$file"
     chmod 0644 "$file"
     [[ $(grep -c '^remote ' "$file") -eq 1 ]] || fail "profile $id does not have one remote line"
@@ -151,7 +157,93 @@ export_profile() {
     echo "$file"
 }
 
+# Count the SYN packets that arrive in container NAME and agree with the nft
+# expression MATCH: "ok" has the MSS 1360 (vpn.mtu 1420 minus 60), "bad" has a
+# different MSS.
+count_mss() {
+    docker exec -i "$1" nft -f - <<EOF
+table inet mss
+delete table inet mss
+table inet mss {
+    counter ok { }
+    counter bad { }
+    chain input {
+        type filter hook input priority 0;
+        $2 tcp flags syn tcp option maxseg size 1360 counter name ok
+        $2 tcp flags syn tcp option maxseg size != 1360 counter name bad
+    }
+}
+EOF
+}
+
+# Stop if container NAME did not count SYN packets, or if one has a different
+# MSS. MESSAGE is the text of the failure.
+check_mss() {
+    local counter n
+    for counter in ok bad; do
+        n=$(docker exec "$1" nft list counter inet mss "$counter" |
+            awk '$1 == "packets" { print $2 }')
+        [[ $n =~ ^[0-9]+$ ]] || fail "$1 has no counter $counter"
+        case $counter in
+        ok) ((n > 0)) || fail "$2" ;;
+        bad) ((n == 0)) || fail "$2" ;;
+        esac
+    done
+}
+
+# Send traffic from the clients through SERVER to the web container. The web
+# container has no route to the tunnel subnet, so it can answer only if the
+# server does NAT.
+check_forwarding() {
+    local server=$1 want got c route
+    shift
+    want=$(docker exec tovpn-web sha256sum /big | cut -d' ' -f1)
+    count_mss tovpn-web "tcp dport { 8080, 8081 }"
+    for c in "$@"; do
+        route=$(docker exec "$c" ip route get "$web_ip")
+        [[ $route == *" dev tun0 "* ]] || fail "the route of $c to $web_ip is not the tunnel"
+        count_mss "$c" "iifname tun0 tcp sport { 8080, 8081 }"
+        docker exec "$c" sh -c "timeout 60 nc $web_ip 8080 </dev/null >/tmp/big" ||
+            fail "$c cannot download through $server"
+        got=$(docker exec "$c" sha256sum /tmp/big | cut -d' ' -f1)
+        [[ $got == "$want" ]] || fail "the download of $c through $server is not correct"
+        got=$(docker exec "$c" sh -c "timeout 60 nc $web_ip 8081 </tmp/big" | cut -d' ' -f1)
+        [[ $got == "$want" ]] || fail "the upload of $c through $server is not correct"
+        check_mss "$c" "$server does not clamp the MSS of the packets to $c"
+        echo "$c: download and upload through $server: OK"
+    done
+    check_mss tovpn-web "$server does not clamp the MSS of the packets from the clients"
+}
+
+# Client FROM gets no answer from client TO. The exit code of ping is then 1.
+# All other exit codes are errors of the test.
+no_ping() {
+    local ip rc=0
+    ip=$(tun_ip "$2")
+    [[ $ip == 10.13.20.* ]] || fail "$2 has no tunnel address"
+    docker exec "$1" ping -c 2 -W 2 "$ip" >/dev/null || rc=$?
+    ((rc == 1)) || fail "ping from $1 to $2: exit code $rc, not 1"
+}
+
+# The server reaches the two clients, but they do not reach each other.
+check_isolation() {
+    local server=$1 a=$2 b=$3 c
+    for c in "$a" "$b"; do
+        docker exec "$server" ping -c 1 -W 2 "$(tun_ip "$c")" >/dev/null ||
+            fail "$server cannot reach $c"
+    done
+    no_ping "$a" "$b"
+    no_ping "$b" "$a"
+}
+
 docker network create --subnet "$subnet" "$net" >/dev/null
+docker network create --internal --subnet "$lan_subnet" "$lan" >/dev/null
+# Port 8080 sends a large file. Port 8081 receives a file and sends its hash.
+docker run -d --name tovpn-web --network "$lan" --ip "$web_ip" --cap-add NET_ADMIN \
+    --entrypoint sh "$image" -c '
+        head -c 5000000 /dev/urandom >/big
+        nc -lk -p 8080 -e cat /big &
+        exec nc -lk -p 8081 -e sha256sum' >/dev/null
 
 begin "Start the server. tovpn and dnsmasq are up."
 start_server tovpn-server "$server_ip" -v "$volume:/data"
@@ -160,6 +252,10 @@ svc_up tovpn-server tovpn || fail "the tovpn service is not up"
 svc_up tovpn-server dnsmasq || fail "the dnsmasq service is not up"
 docker exec tovpn-server tovpn server status
 check_dco tovpn-server "at start"
+# If dnsmasq listens only on the tunnel address, it can lose that address when
+# OpenVPN starts again. That occurs only sometimes, so examine the socket.
+dns_sockets=$(docker exec tovpn-server ss -lnuH 'sport = :53')
+[[ $dns_sockets == *" 0.0.0.0:53 "* ]] || fail "dnsmasq does not listen on all addresses"
 
 begin "Set the public host, add profiles and export them."
 docker exec tovpn-server tovpn config set server.public_host "$server_ip"
@@ -203,6 +299,31 @@ for c in tovpn-c1 tovpn-c2; do
     docker exec tovpn-server ping -c 3 -W 2 "$(tun_ip "$c")"
 done
 check_dco tovpn-server "with a UDP and a TCP client"
+
+begin "Traffic goes through the server over UDP and TCP. The clients cannot reach each other."
+docker network connect "$lan" tovpn-server
+check_forwarding tovpn-server tovpn-c1 tovpn-c2
+check_isolation tovpn-server tovpn-c1 tovpn-c2
+
+begin "The same without DCO."
+# The first openvpn on PATH turns off DCO, as on a host without the module.
+printf '#!/bin/sh\nexec /usr/sbin/openvpn "$@" --disable-dco\n' >"$work/openvpn"
+chmod 0755 "$work/openvpn"
+start_server tovpn-tun 172.30.0.12 -v "$work/openvpn:/usr/local/bin/openvpn:ro"
+wait_for 120 healthy tovpn-tun || fail "the server without DCO is not healthy"
+docker network connect "$lan" tovpn-tun
+docker exec tovpn-tun tovpn config set server.public_host 172.30.0.12
+docker exec tovpn-tun tovpn profile add erin
+start_client tovpn-c6 "$(export_profile tovpn-tun 1)"
+start_client tovpn-c7 "$(export_profile tovpn-tun 1 --tcp)"
+for c in tovpn-c6 tovpn-c7; do
+    wait_for 60 has_tun_ip "$c" || fail "$c got no tunnel address"
+done
+state=$(docker exec tovpn-tun tovpn server status | sed -n 's/^dco: *//p')
+[[ $state == "inactive (OpenVPN uses a tun interface)" ]] || fail "wrong DCO state: $state"
+check_forwarding tovpn-tun tovpn-c6 tovpn-c7
+check_isolation tovpn-tun tovpn-c6 tovpn-c7
+docker rm -f tovpn-c6 tovpn-c7 tovpn-tun >/dev/null
 
 begin "server.data_cipher applies to new connections, without a restart or a new export."
 for c in tovpn-c1 tovpn-c2; do
@@ -271,6 +392,17 @@ start_client tovpn-c3 "$dave"
 wait_for 60 has_tun_ip tovpn-c3 || fail "the client of the server with IPv6 off got no address"
 docker exec tovpn-c3 ping -c 3 -W 2 10.13.20.1
 docker rm -f tovpn-c3 tovpn-server6 >/dev/null
+
+begin "Back up the running server. A new server with the backup has the same profiles."
+docker exec tovpn-server tovpn server backup /data/backup.db
+docker cp tovpn-server:/data/backup.db "$work/backup.db" >/dev/null
+docker run --rm -v "$restore_volume:/data" -v "$work/backup.db:/backup.db:ro" \
+    --entrypoint cp "$image" /backup.db /data/tovpn.db
+start_server tovpn-restore 172.30.0.13 -v "$restore_volume:/data"
+wait_for 120 healthy tovpn-restore || fail "the server with the backup is not healthy"
+docker exec tovpn-restore tovpn profile export 1 >"$work/restored.ovpn"
+cmp "$work/restored.ovpn" "$alice" || fail "the profile from the backup is different"
+docker rm -f tovpn-restore >/dev/null
 
 begin "docker stop stops the container in the grace time."
 start=$SECONDS

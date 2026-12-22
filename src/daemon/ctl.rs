@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 
 use tracing::{debug, error, info, warn};
 
-use super::{Daemon, Event};
+use super::{Daemon, Event, dco};
 
 use crate::control::{Incoming, ProfileChangeResult, Request, Response, StatusInfo};
 use crate::db::{self, DbWorker, Profile, Session};
@@ -303,11 +303,11 @@ impl Daemon {
 
     /// Start a control request. Return true if OpenVPN must restart.
     pub(super) fn on_ctl(&mut self, inc: Incoming) -> bool {
-        debug!(request = ?inc.request, "control request");
+        debug!(request = %inc.request, "control request");
         match inc.request {
             Request::ServerRestart => {
                 self.disable_dco = false;
-                self.dco_failures = 0;
+                self.dco_failures = dco::Failures::default();
                 send_reply(inc.reply, Response::ok(json!({"restarting": true})));
                 return true;
             }

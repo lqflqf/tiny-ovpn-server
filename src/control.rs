@@ -62,6 +62,26 @@ pub enum Request {
     },
 }
 
+/// Text for the log: the type of the request, and the ID or the setting key.
+/// It does not contain the name or the note of a profile.
+impl std::fmt::Display for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Request::Status => f.write_str("status"),
+            Request::ServerRestart => f.write_str("server_restart"),
+            Request::SettingChanged(key) => write!(f, "setting_changed {key}"),
+            Request::ProfileAdd { .. } => f.write_str("profile_add"),
+            Request::ProfileRenew { id, .. } => write!(f, "profile_renew {id}"),
+            Request::ProfileDeactivate { id } => write!(f, "profile_deactivate {id}"),
+            Request::ProfileActivate { id } => write!(f, "profile_activate {id}"),
+            Request::ProfileDelete { id } => write!(f, "profile_delete {id}"),
+            Request::SessionList { profile: Some(id) } => write!(f, "session_list {id}"),
+            Request::SessionList { profile: None } => f.write_str("session_list"),
+            Request::SessionKill { id } => write!(f, "session_kill {id}"),
+        }
+    }
+}
+
 /// Data of the response to [`Request::Status`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusInfo {
@@ -255,6 +275,16 @@ mod tests {
                 expires_days: None
             }
         );
+    }
+
+    #[test]
+    fn log_text_has_no_profile_data() {
+        let r = Request::ProfileAdd {
+            name: Some("alice".into()),
+            expires_days: None,
+            note: Some("private".into()),
+        };
+        assert_eq!(r.to_string(), "profile_add");
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use super::tests::pki_db;
 use super::*;
 use crate::control::{ProfileChangeResult, Request};
-use crate::db::Session;
+use crate::db::{CertRow, Session};
 use crate::profiles::{self, tests::add_req};
 
 /// The fake programs: `openvpn` and `nft`.
@@ -194,9 +194,10 @@ impl Harness {
             .unwrap()
     }
 
-    async fn serial(&self) -> String {
+    /// The active certificate of profile 1.
+    async fn cert(&self) -> CertRow {
         self.db
-            .call(|c| Ok(db::certs_active(c, 1)?.remove(0).serial))
+            .call(|c| Ok(db::certs_active(c, 1)?.remove(0)))
             .await
             .unwrap()
     }
@@ -225,11 +226,13 @@ impl FakeMgmt {
         assert_eq!(got, want);
     }
 
-    async fn client(&mut self, header: &str, serial: &str) {
-        let serial = format!(">CLIENT:ENV,tls_serial_hex_0={serial}");
+    async fn client(&mut self, header: &str, cert: &CertRow) {
+        let serial = format!(">CLIENT:ENV,tls_serial_hex_0={}", cert.serial);
+        let digest = format!(">CLIENT:ENV,tls_digest_sha256_0={}", cert.fingerprint);
         self.send(&[
             header,
             &serial,
+            &digest,
             ">CLIENT:ENV,common_name=1",
             ">CLIENT:ENV,untrusted_ip=198.51.100.7",
             ">CLIENT:ENV,END",
@@ -268,15 +271,19 @@ async fn stop_during_start_is_found_at_once() {
 async fn client_events_and_profile_changes() {
     let h = start(true, false).await;
     let mut m = h.accept().await;
-    let serial = h.serial().await;
+    let cert = h.cert().await;
 
-    m.client(">CLIENT:CONNECT,0,1", &serial).await;
+    m.client(">CLIENT:CONNECT,0,1", &cert).await;
     m.expect("client-auth 0 1").await;
     m.expect("data-ciphers AES-128-GCM:AES-256-GCM:CHACHA20-POLY1305")
         .await;
     m.expect("END").await;
 
-    m.client(">CLIENT:CONNECT,1,1", "0a:0b").await;
+    let unknown = CertRow {
+        serial: "0a:0b".into(),
+        ..cert.clone()
+    };
+    m.client(">CLIENT:CONNECT,1,1", &unknown).await;
     m.expect("client-deny 1 1 \"unknown certificate\"").await;
 
     m.send(&[
@@ -310,7 +317,7 @@ async fn client_events_and_profile_changes() {
     m.expect("client-kill 0 HALT").await;
     assert!(h.paths.crl().exists());
 
-    m.client(">CLIENT:REAUTH,0,2", &serial).await;
+    m.client(">CLIENT:REAUTH,0,2", &cert).await;
     m.expect("client-deny 0 2 \"profile is inactive\"").await;
     m.expect("client-kill 0 HALT").await;
 
@@ -354,13 +361,13 @@ async fn client_events_and_profile_changes() {
 async fn busy_db_does_not_stop_the_main_loop() {
     let h = start(true, false).await;
     let mut m = h.accept().await;
-    let serial = h.serial().await;
+    let cert = h.cert().await;
 
     h.db.submit("block the DB thread", |_| {
         std::thread::sleep(AUTH_TIMEOUT + Duration::from_secs(1));
         Ok(())
     });
-    m.client(">CLIENT:CONNECT,0,1", &serial).await;
+    m.client(">CLIENT:CONNECT,0,1", &cert).await;
     m.send(&[">BYTECOUNT_CLI:0,1,2", ">HOLD:Waiting for hold release:0"])
         .await;
     let t = Instant::now();
@@ -418,14 +425,14 @@ async fn lost_management_connection_restarts_openvpn() {
 async fn disconnect_after_connect_closes_the_session() {
     let h = start(true, false).await;
     let mut m = h.accept().await;
-    let serial = h.serial().await;
+    let cert = h.cert().await;
     // Hold the DB thread for more than one second, so that both jobs wait in
     // the queue and the CONNECT job runs in a later second than the events.
     h.db.submit("hold the DB thread", |_| {
         std::thread::sleep(Duration::from_millis(1100));
         Ok(())
     });
-    m.client(">CLIENT:CONNECT,0,1", &serial).await;
+    m.client(">CLIENT:CONNECT,0,1", &cert).await;
     m.send(&[">CLIENT:DISCONNECT,0", ">CLIENT:ENV,END"]).await;
     m.expect("client-auth 0 1").await;
     let counts =
@@ -449,8 +456,8 @@ async fn disconnect_after_connect_closes_the_session() {
 async fn disconnect_with_a_full_db_queue_closes_the_session() {
     let h = start(true, false).await;
     let mut m = h.accept().await;
-    let serial = h.serial().await;
-    m.client(">CLIENT:CONNECT,0,1", &serial).await;
+    let cert = h.cert().await;
+    m.client(">CLIENT:CONNECT,0,1", &cert).await;
     m.expect("client-auth 0 1").await;
 
     let (release, wait) = std::sync::mpsc::channel::<()>();
@@ -486,6 +493,110 @@ async fn disconnect_with_a_full_db_queue_closes_the_session() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(got, 0, "open sessions");
+    h.stop().await;
+}
+
+/// If the DB cannot close a session, the daemon tries again. A DISCONNECT
+/// without byte counts keeps the last sample, also if it is not stored yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_session_close_is_done_again() {
+    let h = start(true, false).await;
+    let mut m = h.accept().await;
+    let cert = h.cert().await;
+    m.client(">CLIENT:CONNECT,0,1", &cert).await;
+    m.expect("client-auth 0 1").await;
+    h.db.call(|c| {
+        Ok(c.execute_batch(
+            "CREATE TRIGGER fail BEFORE UPDATE OF disconnected_at ON sessions
+             BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )?)
+    })
+    .await
+    .unwrap();
+    m.send(&[
+        ">BYTECOUNT_CLI:0,100,200",
+        ">CLIENT:DISCONNECT,0",
+        ">CLIENT:ENV,END",
+    ])
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(h.open_sessions().await.len(), 1);
+    h.db.call(|c| Ok(c.execute_batch("DROP TRIGGER fail")?))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !h.open_sessions().await.is_empty() {
+        assert!(Instant::now() < deadline, "the session is still open");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let s =
+        h.db.call(|c| db::session_by_id(c, 1))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!((s.bytes_in, s.bytes_out), (100, 200));
+    h.stop().await;
+}
+
+/// A stop of OpenVPN stores the byte counts that are not in the DB yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_stores_the_last_byte_counts() {
+    let h = start(true, false).await;
+    let mut m = h.accept().await;
+    let cert = h.cert().await;
+    m.client(">CLIENT:CONNECT,0,1", &cert).await;
+    m.expect("client-auth 0 1").await;
+    // The answer to `hold` shows that the daemon has the byte counts.
+    m.send(&[
+        ">BYTECOUNT_CLI:0,100,200",
+        ">HOLD:Waiting for hold release:0",
+    ])
+    .await;
+    m.expect("data-ciphers AES-128-GCM:AES-256-GCM:CHACHA20-POLY1305")
+        .await;
+    m.expect("END").await;
+    m.expect("hold release").await;
+    // A second session: its close with the final counts fails until the stop.
+    m.client(">CLIENT:CONNECT,1,1", &cert).await;
+    m.expect("client-auth 1 1").await;
+    h.db.call(|c| {
+        Ok(c.execute_batch(
+            "CREATE TABLE fail (n); INSERT INTO fail VALUES (1);
+             CREATE TRIGGER fail BEFORE UPDATE OF disconnected_at ON sessions
+             WHEN NEW.disconnected_at NOT NULL AND EXISTS (SELECT 1 FROM fail)
+             BEGIN SELECT RAISE(ABORT, 'boom'); END",
+        )?)
+    })
+    .await
+    .unwrap();
+    m.send(&[
+        ">CLIENT:DISCONNECT,1",
+        ">CLIENT:ENV,bytes_received=10",
+        ">CLIENT:ENV,bytes_sent=20",
+        ">CLIENT:ENV,END",
+    ])
+    .await;
+    // Shorter than the retry interval.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    h.db.call(|c| Ok(c.execute_batch("DELETE FROM fail")?))
+        .await
+        .unwrap();
+    let r = h.request(Request::ServerRestart).await;
+    assert!(r.ok, "{r:?}");
+    let _m = h.accept().await;
+    let s =
+        h.db.call(|c| db::session_by_id(c, 2))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!((s.bytes_in, s.bytes_out), (10, 20));
+    let s =
+        h.db.call(|c| db::session_by_id(c, 1))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(s.disconnected_at.is_some());
+    assert_eq!((s.bytes_in, s.bytes_out), (100, 200));
     h.stop().await;
 }
 

@@ -30,6 +30,9 @@ pub const SERVER_FORCE_RESTART_DAYS: i64 = 7;
 /// Certificates are valid from a short time in the past, to allow clock skew.
 const BACKDATE: Duration = Duration::hours(1);
 
+/// Prefix of the temporary key files in the runtime directory.
+pub const TEMP_KEY_PREFIX: &str = ".tc2-";
+
 /// A new certificate with its private key.
 pub struct Issued {
     pub cert_pem: String,
@@ -240,7 +243,10 @@ pub async fn genkey_tls_crypt_v2_server(
     openvpn: &str,
     tmp_dir: &Path,
 ) -> Result<Zeroizing<String>> {
-    let out = tmp_dir.join(format!(".tc2-server.{}.key", std::process::id()));
+    let out = tmp_dir.join(format!(
+        "{TEMP_KEY_PREFIX}server.{}.key",
+        std::process::id()
+    ));
     let result = run_genkey(openvpn, &["--genkey", "tls-crypt-v2-server"], &out).await;
     remove_file_logged_async(&out).await;
     result
@@ -255,8 +261,8 @@ pub async fn genkey_tls_crypt_v2_client(
     server_key: &str,
 ) -> Result<Zeroizing<String>> {
     let id = format!("{}.{}", std::process::id(), random_hex(4)?);
-    let srv = tmp_dir.join(format!(".tc2-srv.{id}.key"));
-    let out = tmp_dir.join(format!(".tc2-cli.{id}.key"));
+    let srv = tmp_dir.join(format!("{TEMP_KEY_PREFIX}srv.{id}.key"));
+    let out = tmp_dir.join(format!("{TEMP_KEY_PREFIX}cli.{id}.key"));
     let result = async {
         crate::fsutil::atomic_write(&srv, server_key.as_bytes(), 0o600)?;
         let srv_arg = srv.to_string_lossy().into_owned();
@@ -287,6 +293,7 @@ async fn run_genkey(openvpn: &str, args: &[&str], out: &Path) -> Result<Zeroizin
     let output = tokio::process::Command::new(openvpn)
         .args(args)
         .arg(out)
+        .kill_on_drop(true)
         .output()
         .await
         .with_context(|| format!("cannot run {openvpn}"))?;

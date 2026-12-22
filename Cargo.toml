@@ -36,6 +36,15 @@ zeroize = "1.9.2"
 pem = "4.0.0"
 tempfile = "3.27.0"
 
+# A small program file, because the file is the largest part of the memory use.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+# A panic in one thread or task must not leave a daemon that runs but does not
+# work. The daemon stops, and s6 cleans up and starts it again.
+panic = "abort"
+
 [lints.clippy]
 # Unsafe code and lint suppressions must have a reason.
 undocumented_unsafe_blocks = "deny"
