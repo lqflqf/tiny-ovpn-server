@@ -2,7 +2,7 @@
 # Update the digests of the base images and the versions of the apk packages
 # (NAME=VERSION-rN) in the Dockerfile to the newest in Alpine ALPINE_VERSION.
 # Then open or update a pull request. image-bump.yml runs this script each
-# week.
+# day.
 #
 # Usage: image-bump.sh [--edit-only]
 #   --edit-only  Only change the Dockerfile. Use this after a change of
@@ -125,8 +125,14 @@ git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 git switch -c "$branch"
 git commit -q -am "Update the image dependencies"
-# The branch belongs to this job: replace it with the newest updates.
-git push -q --force origin "$branch"
+# The branch belongs to this job: replace it with the newest updates. If it
+# has the same files already, keep it, so that its checks do not run again.
+if git fetch -q --depth 1 origin "refs/heads/$branch" 2>/dev/null &&
+    git diff --quiet FETCH_HEAD HEAD; then
+    echo "The branch $branch is up to date."
+else
+    git push -q --force origin "$branch"
+fi
 open=$(gh pr list --repo "$repo" --head "$branch" --state open --json number --jq length)
 if ((open > 0)); then
     gh pr edit "$branch" --repo "$repo" --body "$body"

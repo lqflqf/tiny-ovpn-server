@@ -1,11 +1,12 @@
-# Weekly: open or update a pull request if Alpine has newer base images or
-# packages for the Dockerfile. The pull request comes from GITHUB_TOKEN, so
-# approve its workflow runs.
+# Daily: open or update a pull request if Alpine has newer base images or
+# packages for the Dockerfile. Alpine deletes old package versions, and then
+# the image build fails until the pull request is merged. The pull request
+# comes from GITHUB_TOKEN, so approve its workflow runs.
 name: image-bump
 
 on:
   schedule:
-    - cron: "17 6 * * 1"
+    - cron: "17 6 * * *"
   workflow_dispatch:
 
 permissions:

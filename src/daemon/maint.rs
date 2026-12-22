@@ -67,6 +67,8 @@ pub(super) fn run_jobs(conn: &Connection, paths: &Paths, due: Due, now: i64) -> 
     if let Err(e) = renew_server_cert(conn) {
         error!("maintenance: cannot renew the server certificate: {e:#}");
     }
+    // Try again to remove deleted keys, if an earlier checkpoint failed.
+    db::checkpoint(conn);
     match restart_due(conn, due.running_server_not_after, now) {
         Ok(restart) => report.restart = restart,
         Err(e) => error!("maintenance: cannot examine the server certificate: {e:#}"),

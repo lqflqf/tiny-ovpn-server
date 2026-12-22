@@ -8,13 +8,15 @@
 mod auth;
 mod clients;
 mod ctl;
+mod dco;
 mod maint;
 mod startup;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, error, info, trace, warn};
@@ -41,20 +43,30 @@ pub struct Options {
 const MGMT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 /// OpenVPN needs about 2 s to stop (`explicit-exit-notify 1`). SIGKILL after
-/// this time, so that the daemon stops before the s6 `timeout-kill` (10 s).
-const STOP_TIMEOUT: Duration = Duration::from_secs(6);
+/// this time. The daemon must stop before the s6 `timeout-kill` (10 s), so
+/// the sum of the times of a shutdown is smaller: [`DRAIN_TIMEOUT`] with one
+/// [`MGMT_WRITE_TIMEOUT`], this time, [`KILL_TIMEOUT`] and
+/// [`CLOSE_SESSIONS_TIMEOUT`].
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time to write a management command. An OpenVPN that hangs does not
+/// read its socket, and must not stop the main loop.
+const MGMT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Wait this long for the end of OpenVPN after SIGKILL.
+const KILL_TIMEOUT: Duration = Duration::from_secs(1);
 const STABLE_RUN: Duration = Duration::from_secs(60);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(3600);
 const DAY: Duration = Duration::from_secs(crate::SECS_PER_DAY.unsigned_abs());
-const DCO_MAX_FAILURES: u32 = 3;
 /// At a shutdown, wait this long for the control requests that run.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// At an OpenVPN stop, wait this long for the DB to close the sessions.
 const CLOSE_SESSIONS_TIMEOUT: Duration = Duration::from_secs(1);
 const RUN_ID_KEY: &str = "run_id";
-/// Try again the session closes that did not fit in the DB queue at this interval.
+/// Try again the session closes that failed at this interval.
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+/// OpenVPN sends the byte counts of all clients at the same time. Collect
+/// them for this long, then store them in one transaction.
+const COUNTS_WINDOW: Duration = Duration::from_millis(200);
 
 /// External programs that the daemon runs. Tests use other programs.
 #[derive(Debug, Clone)]
@@ -83,6 +95,7 @@ pub async fn run(opts: Options, log: logging::Handle) -> Result<()> {
 pub fn cleanup(paths: &Paths) -> Result<()> {
     orphan::kill_orphan(&paths.pid_file())?;
     remove_key_files(paths);
+    orphan::remove_temp_files(&paths.run_dir);
     Ok(())
 }
 
@@ -93,6 +106,7 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tool
         "starting"
     );
     startup::check_run_dir(&paths)?;
+    orphan::remove_temp_files(&paths.run_dir);
     fsutil::ensure_dir(&paths.crl_dir, 0o755).map_err(|e| fatal(format!("{e:#}")))?;
     fsutil::ensure_dir(&paths.dnsmasq_dir, 0o755).map_err(|e| fatal(format!("{e:#}")))?;
     let seeds =
@@ -200,6 +214,8 @@ enum Event {
         kid: u64,
         check: clients::Check<Decision>,
     },
+    /// The DB could not close a session.
+    CloseFailed(clients::Close),
     /// A control task is done.
     Ctl {
         reply: oneshot::Sender<Response>,
@@ -215,7 +231,7 @@ struct Inputs {
     events_rx: mpsc::Receiver<Event>,
     shutdown: watch::Receiver<bool>,
     maint: tokio::time::Interval,
-    /// Ticks for the session closes that wait for space in the DB queue.
+    /// Ticks for the session closes that failed.
     retry: tokio::time::Interval,
 }
 
@@ -257,7 +273,7 @@ struct Daemon {
     mgmt: Option<mgmt::Connection>,
     child: Option<openvpn::Child>,
     dco: DcoState,
-    dco_failures: u32,
+    dco_failures: dco::Failures,
     disable_dco: bool,
     /// Expiry of the server certificate that the running OpenVPN uses.
     running_server_not_after: Option<i64>,
@@ -267,8 +283,12 @@ struct Daemon {
     crl_failed: bool,
     /// Time of the last deletion of old sessions. `None`: not done yet.
     last_purge: Option<Instant>,
-    /// Session closes that did not fit in the DB queue.
+    /// Session closes that failed, or did not fit in the DB queue.
     pending_closes: Vec<clients::Close>,
+    /// Byte counts (received, sent) by CID that are not in the DB yet.
+    counts: HashMap<u64, (u64, u64)>,
+    /// Time to store `counts`. `None` if there are no counts.
+    counts_due: Option<tokio::time::Instant>,
     /// True while a maintenance task runs.
     maint_running: bool,
     /// Number of control tasks that did not send their result.
@@ -295,13 +315,15 @@ impl Daemon {
             mgmt: None,
             child: None,
             dco: DcoState::default(),
-            dco_failures: 0,
+            dco_failures: dco::Failures::default(),
             disable_dco: false,
             running_server_not_after: None,
             last_crl: Instant::now(),
             crl_failed: false,
             last_purge: None,
             pending_closes: Vec::new(),
+            counts: HashMap::new(),
+            counts_due: None,
             maint_running: false,
             ctl_pending: 0,
             settings_lock: Arc::default(),
@@ -420,15 +442,12 @@ impl Daemon {
         if !openvpn::has_dco_error(&child.final_lines().await) {
             return;
         }
-        self.dco_failures += 1;
-        warn!(
-            failures = self.dco_failures,
-            "OpenVPN stopped with a DCO error"
-        );
-        if self.dco_failures >= DCO_MAX_FAILURES {
+        let failures = self.dco_failures.add(Instant::now());
+        warn!(failures, "OpenVPN stopped with a DCO error");
+        if failures >= dco::MAX_FAILURES {
             self.disable_dco = true;
             warn!(
-                "turning off DCO after {DCO_MAX_FAILURES} failures; run `tovpn server restart` to try again"
+                "turning off DCO after {failures} failures in one hour; run `tovpn server restart` to try again"
             );
         }
     }
@@ -528,6 +547,7 @@ impl Daemon {
             return Exit::ChildExited("not started".into());
         };
         loop {
+            let counts_due = self.counts_due;
             tokio::select! {
                 msg = mgmt_rx.recv() => match msg {
                     Some(m) => self.on_mgmt(m).await,
@@ -564,6 +584,7 @@ impl Daemon {
                 }
                 _ = inputs.maint.tick() => self.start_maintenance(),
                 _ = inputs.retry.tick(), if !self.pending_closes.is_empty() => self.retry_closes(),
+                () = sleep_until(counts_due) => self.store_counts(),
                 () = shutdown_requested(&mut inputs.shutdown) => return Exit::Shutdown,
             }
         }
@@ -574,23 +595,26 @@ impl Daemon {
         if let Some(mut child) = self.child.take()
             && !child.has_exited()
         {
+            let deadline = Instant::now() + STOP_TIMEOUT;
             let mut asked = false;
             if graceful && let Some(m) = self.mgmt.as_mut() {
-                asked = m.send("signal SIGTERM").await.is_ok();
+                let ask = tokio::time::timeout(MGMT_WRITE_TIMEOUT, m.send("signal SIGTERM"));
+                asked = matches!(ask.await, Ok(Ok(())));
             }
             if !asked {
                 child.signal(libc::SIGTERM);
             }
-            if !child.wait_exit(STOP_TIMEOUT).await {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if !child.wait_exit(left).await {
                 warn!("OpenVPN did not stop in time; sending SIGKILL");
                 child.signal(libc::SIGKILL);
-                child.wait_exit(Duration::from_secs(2)).await;
+                child.wait_exit(KILL_TIMEOUT).await;
             }
         }
         self.mgmt = None;
         self.dco = DcoState::default();
         remove_key_files(&self.paths);
-        let close = self.db.call(|c| db::sessions_close_all(c, crate::now()));
+        let close = self.close_all_sessions();
         match tokio::time::timeout(CLOSE_SESSIONS_TIMEOUT, close).await {
             Ok(Ok(0)) => {}
             Ok(Ok(n)) => debug!(closed = n, "closed the sessions of the stopped OpenVPN"),
@@ -601,14 +625,16 @@ impl Daemon {
     }
 
     /// Run `write` on the management connection. Return `None` if there is
-    /// no connection. If the write fails, close the connection: it is not
-    /// usable now. OpenVPN then restarts, and the daemon closes all sessions.
+    /// no connection. If the write fails or does not end in
+    /// [`MGMT_WRITE_TIMEOUT`], close the connection: it is not usable now. OpenVPN then restarts, and the daemon closes all sessions.
     async fn write_mgmt(
         &mut self,
         write: impl AsyncFnOnce(&mut mgmt::Connection) -> Result<()>,
     ) -> Option<Result<()>> {
         let m = self.mgmt.as_mut()?;
-        let result = write(m).await;
+        let result = tokio::time::timeout(MGMT_WRITE_TIMEOUT, write(m))
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("OpenVPN does not read the management commands")));
         if result.is_err() {
             self.mgmt = None;
         }
@@ -630,8 +656,26 @@ impl Daemon {
         }
     }
 
-    async fn on_mgmt(&mut self, msg: Message) {
+    /// Take the collected byte counts.
+    fn take_counts(&mut self) -> Vec<db::ByteCount> {
+        self.counts_due = None;
+        self.counts
+            .drain()
+            .map(|(cid, (bytes_in, bytes_out))| (cid, bytes_in, bytes_out))
+            .collect()
+    }
+
+    /// Store the collected byte counts in one DB job.
+    fn store_counts(&mut self) {
         let run_id = self.run_id;
+        let counts = self.take_counts();
+        // A lost byte count is not important: the next one comes in 60 s.
+        self.db.submit("store the byte counts", move |c| {
+            db::sessions_bytes(c, run_id, &counts)
+        });
+    }
+
+    async fn on_mgmt(&mut self, msg: Message) {
         match msg {
             Message::Client(ev) => match ev.kind {
                 ClientEventKind::Connect => self.on_connect(ev),
@@ -644,10 +688,9 @@ impl Daemon {
                 bytes_in,
                 bytes_out,
             } => {
-                // A lost byte count is not important: the next one comes in 60 s.
-                self.db.submit("store the byte counts", move |c| {
-                    db::session_bytes(c, run_id, cid, bytes_in, bytes_out)
-                });
+                self.counts.insert(cid, (bytes_in, bytes_out));
+                self.counts_due
+                    .get_or_insert_with(|| tokio::time::Instant::now() + COUNTS_WINDOW);
             }
             Message::Hold(_) => self.send_logged("hold release").await,
             Message::Error(e) => warn!("management error: {e}"),
@@ -672,6 +715,7 @@ impl Daemon {
                 kid,
                 check,
             } => self.on_reauth_done(run_id, cid, kid, check).await,
+            Event::CloseFailed(close) => self.on_close_failed(close),
             Event::Ctl { reply, result } => {
                 self.ctl_pending = self.ctl_pending.saturating_sub(1);
                 let response = self.on_ctl_done(result).await;
@@ -680,6 +724,14 @@ impl Daemon {
             Event::Maintenance(report) => return self.on_maintenance_done(report),
         }
         false
+    }
+}
+
+/// Wait until `at`. Without a time, wait forever.
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 

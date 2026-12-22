@@ -226,8 +226,11 @@ fn delete_removes_certs_and_sessions() {
     session_open(&conn, 1, 8, b, "02", None, 10).unwrap();
     profile_delete(&conn, a).unwrap();
     assert!(profile_by_id(&conn, a).unwrap().is_none());
-    assert!(cert_lookup(&conn, "01", "").unwrap().is_none());
-    assert!(cert_lookup(&conn, "02", "").unwrap().is_some());
+    assert!(cert_lookup(&conn, "01", "fp01").unwrap().is_none());
+    assert!(cert_lookup(&conn, "02", "fp02").unwrap().is_some());
+    // The serial and the fingerprint must be of the same certificate.
+    assert!(cert_lookup(&conn, "02", "fp01").unwrap().is_none());
+    assert!(cert_lookup(&conn, "02", "").unwrap().is_none());
     let open = sessions_open(&conn, None, None).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].profile_id, b);
@@ -292,7 +295,7 @@ fn session_lifecycle() {
     let a = add_profile(&conn, "alice");
     session_open(&conn, 1, 7, a, "01", Some("198.51.100.1:5000"), 10).unwrap();
     session_established(&conn, 1, 7, Some("10.13.20.2"), None).unwrap();
-    session_bytes(&conn, 1, 7, 100, 200).unwrap();
+    sessions_bytes(&conn, 1, &[(7, 100, 200), (8, 1, 1)]).unwrap();
     let open = sessions_open(&conn, Some(a), None).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].vpn_ip.as_deref(), Some("10.13.20.2"));
@@ -303,6 +306,12 @@ fn session_lifecycle() {
     assert!(session_close(&conn, 1, 7, 20, Some((300, 400))).unwrap());
     assert!(sessions_open(&conn, None, None).unwrap().is_empty());
     assert!(sessions_open_count(&conn).unwrap().is_empty());
+    assert_eq!(
+        session_by_id(&conn, open[0].id).unwrap().unwrap().bytes_in,
+        300
+    );
+    // A late sample does not change the final byte counts.
+    sessions_bytes(&conn, 1, &[(7, 1, 1)]).unwrap();
     assert_eq!(
         session_by_id(&conn, open[0].id).unwrap().unwrap().bytes_in,
         300
@@ -334,4 +343,23 @@ fn profile_status_is_lowercase_text() {
     conn.execute("UPDATE profiles SET status = 'paused' WHERE id = ?1", [a])
         .unwrap();
     assert!(profile_by_id(&conn, a).is_err());
+}
+
+/// A checkpoint that a reader stops is reported. After the reader ends, the
+/// checkpoint empties the WAL file.
+#[test]
+fn checkpoint_reports_a_busy_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tovpn.db");
+    let conn = open_with(&path, &[], || None).unwrap().conn;
+    let wal = dir.path().join("tovpn.db-wal");
+    let reader = open_existing(&path).unwrap();
+    let tx = reader.unchecked_transaction().unwrap();
+    get_setting(&tx, settings::TCP_PORT).unwrap();
+    add_profile(&conn, "alice");
+    assert!(!checkpoint(&conn));
+    drop(tx);
+    assert!(checkpoint(&conn));
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+    assert!(checkpoint(&open_in_memory().unwrap()));
 }

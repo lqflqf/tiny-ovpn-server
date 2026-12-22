@@ -1,4 +1,5 @@
-//! Stop an OpenVPN process that a previous daemon did not stop.
+//! Stop an OpenVPN process that a previous daemon did not stop, and delete the
+//! temporary files that it did not delete.
 //!
 //! This code is synchronous. The daemon calls it at start-up, or with
 //! `spawn_blocking`.
@@ -59,6 +60,25 @@ fn is_openvpn(pid: libc::pid_t) -> bool {
     comm.trim() == "openvpn" && !zombie
 }
 
+/// Delete the temporary files that a killed daemon did not delete. They can
+/// contain keys. Call this only when no control request runs.
+pub fn remove_temp_files(run_dir: &Path) {
+    let entries = match std::fs::read_dir(run_dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            tracing::warn!("cannot read {}: {e}", run_dir.display());
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(crate::pki::TEMP_KEY_PREFIX) || crate::fsutil::is_temp_name(&name) {
+            crate::fsutil::remove_file_logged(&entry.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +92,27 @@ mod tests {
         assert!(!kill_orphan(&pid_file).unwrap());
         assert!(!pid_file.exists());
         assert!(!kill_orphan(&pid_file).unwrap());
+    }
+
+    #[test]
+    fn temp_files_are_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = ["server.key", "ctl.sock", ".hidden"];
+        let temp = [
+            ".tc2-server.7.key",
+            ".tc2-srv.7.0a1b2c3d.key",
+            "..tc2-srv.7.0a1b2c3d.key.tmp.7.0",
+            ".server.key.tmp.7.3",
+        ];
+        for name in keep.iter().chain(&temp) {
+            std::fs::write(dir.path().join(name), "K").unwrap();
+        }
+        remove_temp_files(dir.path());
+        for name in keep {
+            assert!(dir.path().join(name).exists(), "{name}");
+        }
+        for name in temp {
+            assert!(!dir.path().join(name).exists(), "{name}");
+        }
     }
 }

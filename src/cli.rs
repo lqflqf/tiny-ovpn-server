@@ -9,9 +9,12 @@
 //! `profile list`, `profile show` and `profile export` read the DB directly.
 //! All other profile and session commands send a request to the daemon.
 //!
+//! `server backup` also reads the DB directly.
+//!
 //! Only the daemon makes the DB, so the CLI does not make a new DB.
 
 use std::io;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -185,6 +188,32 @@ pub async fn server_restart(paths: &Paths) -> Result<()> {
         Reply::Done(_) => Ok(()),
         Reply::DaemonDown => Err(anyhow!("the daemon does not run")),
     }
+}
+
+/// Write a backup of the DB to `file`. Without `file`, write it to the data
+/// directory, with the time in the name. Return the output text.
+pub fn server_backup(paths: &Paths, file: Option<PathBuf>, now: i64) -> Result<String> {
+    let file = match file {
+        Some(f) => f,
+        None => paths.data_dir.join(backup_name(now)?),
+    };
+    db::backup(&open_db(paths)?, &file)?;
+    Ok(format!(
+        "Backup written to {}\n\
+         It contains all private keys. Move it to a safe place on a different disk.\n",
+        file.display()
+    ))
+}
+
+fn backup_name(now: i64) -> Result<String> {
+    let t = time::OffsetDateTime::from_unix_timestamp(now)?;
+    Ok(format!(
+        "tovpn-backup-{}-{:02}{:02}{:02}.db",
+        t.date(),
+        t.hour(),
+        t.minute(),
+        t.second()
+    ))
 }
 
 /// Output of `server status`, and the health of the server.

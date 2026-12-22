@@ -13,9 +13,6 @@ use super::{AUTH_TIMEOUT, Daemon, Event};
 use crate::db;
 use crate::mgmt::{self, ClientEvent};
 
-/// A DB job that runs after a check that did not end in time.
-type Cleanup = Box<dyn FnOnce(&Connection) -> Result<()> + Send>;
-
 /// A session close: a DISCONNECT event at time `at`, with the byte counts.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Close {
@@ -23,7 +20,13 @@ pub(super) struct Close {
     cid: u64,
     at: i64,
     bytes: Option<(u64, u64)>,
+    /// Number of times that the DB could not close the session.
+    failures: u32,
 }
+
+/// Try to close a session this number of times. The next OpenVPN start
+/// closes all sessions that are still open.
+const MAX_CLOSE_FAILURES: u32 = 10;
 
 /// Result of a client check.
 pub(super) enum Check<T> {
@@ -53,41 +56,24 @@ impl Daemon {
     /// Put a DB check of a client in the DB queue at once, so that it runs
     /// before the DB jobs of later management events. Wait for the result in
     /// a task, with a time limit, and send it to the main loop as an event.
-    /// After a time limit, run `on_timeout` on the DB thread. It runs after
-    /// the check.
-    fn spawn_check<T, F>(
-        &self,
-        check: F,
-        on_timeout: Option<Cleanup>,
-        event: impl FnOnce(Check<T>) -> Event + Send + 'static,
-    ) where
+    fn spawn_check<T, F>(&self, check: F, event: impl FnOnce(Check<T>) -> Event + Send + 'static)
+    where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T> + Send + 'static,
     {
         let pending = self.db.enqueue(check);
-        let db = self.db.clone();
         let events = self.events.clone();
         tokio::spawn(async move {
-            let mut cleanup = None;
             let result = match pending {
                 Err(e) => Check::Unavailable(format!("database error: {e:#}")),
                 Ok(rx) => match tokio::time::timeout(AUTH_TIMEOUT, db::worker::receive(rx)).await {
                     Ok(Ok(d)) => Check::Done(d),
                     Ok(Err(e)) => Check::Unavailable(format!("database error: {e:#}")),
-                    Err(_) => {
-                        cleanup = on_timeout;
-                        Check::Unavailable("database timeout".into())
-                    }
+                    Err(_) => Check::Unavailable("database timeout".into()),
                 },
             };
-            // Send the result first: the cleanup can wait for the DB.
             if events.send(event(result)).await.is_err() {
                 debug!("the main loop stopped; client check result not used");
-            }
-            if let Some(f) = cleanup
-                && let Err(e) = db.call(f).await
-            {
-                warn!("cannot clean up after a database timeout: {e:#}");
             }
         });
     }
@@ -104,11 +90,6 @@ impl Daemon {
         };
         self.spawn_check(
             move |c| auth::connect_job(c, &job, crate::now()),
-            // The check can open the session after the time limit. Close it
-            // again: the daemon denies the client.
-            Some(Box::new(move |c| {
-                db::session_close(c, run_id, cid, crate::now(), None).map(|_| ())
-            })),
             move |check| Event::Connect {
                 run_id,
                 cid,
@@ -135,7 +116,7 @@ impl Daemon {
         match check {
             Check::Done((Decision::Allow { profile_name, .. }, ciphers)) => {
                 if self.send_client_auth(cid, kid, &ciphers).await {
-                    info!(profile = %profile_name, real, cid, %ciphers, "client connected");
+                    info!(profile = %profile_name, real, cid, %ciphers, "client authorized");
                 }
             }
             Check::Done((Decision::Deny(reason), _)) => {
@@ -147,6 +128,9 @@ impl Daemon {
                 warn!(%reason, "client denied for a short time");
                 self.send_logged(&mgmt::cmd_client_deny(cid, kid, &reason, true))
                     .await;
+                // The check can open the session after the time limit. Close
+                // it again. This DB job runs after the check.
+                self.close_session(cid, None);
             }
         }
     }
@@ -156,7 +140,6 @@ impl Daemon {
         let env = ev.env;
         self.spawn_check(
             move |c| auth_decision(c, &env, crate::now()),
-            None,
             move |check| Event::Reauth {
                 run_id,
                 cid,
@@ -217,38 +200,94 @@ impl Daemon {
             (Some(i), Some(o)) => Some((i, o)),
             _ => None,
         };
+        // Without final byte counts, use the last sample.
+        let sample = self.counts.remove(&ev.cid);
+        self.close_session(ev.cid, bytes.or(sample));
+    }
+
+    /// Close a session of the current OpenVPN run. If this fails, try again.
+    fn close_session(&mut self, cid: u64, bytes: Option<(u64, u64)>) {
         let close = Close {
             run_id: self.run_id,
-            cid: ev.cid,
+            cid,
             at: crate::now(),
             bytes,
+            failures: 0,
         };
         if !self.submit_close(close) {
-            warn!(cid = ev.cid, "the daemon tries again to close the session");
             self.pending_closes.push(close);
         }
     }
 
-    /// Put a session close in the DB queue. Return false if the queue is full.
+    /// Before OpenVPN starts again: store the byte counts and the closes that
+    /// are not in the DB yet, then close all sessions, in one DB job. Return
+    /// the number of sessions that were still open.
+    pub(super) async fn close_all_sessions(&mut self) -> Result<usize> {
+        let run_id = self.run_id;
+        let counts = self.take_counts();
+        let closes = std::mem::take(&mut self.pending_closes);
+        self.db
+            .call(move |c| {
+                if let Err(e) = db::sessions_bytes(c, run_id, &counts) {
+                    warn!("cannot store the last byte counts: {e:#}");
+                }
+                for s in closes.iter().filter(|s| s.run_id == run_id) {
+                    if let Err(e) = db::session_close(c, run_id, s.cid, s.at, s.bytes) {
+                        warn!(cid = s.cid, "cannot close the session: {e:#}");
+                    }
+                }
+                db::sessions_close_all(c, crate::now())
+            })
+            .await
+    }
+
+    /// Put a session close in the DB queue. Return false if the queue is
+    /// full. If the DB cannot close the session, the main loop gets an
+    /// [`Event::CloseFailed`].
     fn submit_close(&self, close: Close) -> bool {
-        self.db.submit("close the session", move |c| {
-            let Close {
-                run_id,
-                cid,
-                at,
-                bytes,
-            } = close;
-            if db::session_close(c, run_id, cid, at, bytes)? {
+        let cid = close.cid;
+        let pending = self.db.enqueue(move |c| {
+            if db::session_close(c, close.run_id, cid, close.at, close.bytes)? {
                 info!(cid, "client disconnected");
             } else {
                 debug!(cid, "disconnect of a client without a session");
             }
             Ok(())
-        })
+        });
+        let rx = match pending {
+            Ok(rx) => rx,
+            Err(e) => {
+                warn!(cid, "cannot close the session: {e:#}");
+                return false;
+            }
+        };
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            if let Err(e) = db::worker::receive(rx).await {
+                warn!(cid, "cannot close the session: {e:#}");
+                if events.send(Event::CloseFailed(close)).await.is_err() {
+                    debug!("the main loop stopped; the session close is not done again");
+                }
+            }
+        });
+        true
     }
 
-    /// Try again the session closes that did not fit in the DB queue, in
-    /// order. Stop at the first close that does not fit.
+    /// Keep a session close that failed for the next retry.
+    pub(super) fn on_close_failed(&mut self, mut close: Close) {
+        close.failures += 1;
+        if close.failures < MAX_CLOSE_FAILURES {
+            self.pending_closes.push(close);
+        } else {
+            warn!(
+                cid = close.cid,
+                "the session stays open in the DB until the next OpenVPN start"
+            );
+        }
+    }
+
+    /// Try again the session closes that failed, in order. Stop at the first
+    /// close that does not fit in the DB queue.
     pub(super) fn retry_closes(&mut self) {
         let mut pending = std::mem::take(&mut self.pending_closes).into_iter();
         while let Some(close) = pending.next() {

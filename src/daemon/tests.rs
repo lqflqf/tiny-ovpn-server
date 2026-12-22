@@ -31,9 +31,13 @@ fn openvpn_hex(h: &str) -> String {
         .join(":")
 }
 
-fn env(serial: &str, cn: &str) -> HashMap<String, String> {
+fn env(cert: &CertRow, cn: &str) -> HashMap<String, String> {
     HashMap::from([
-        ("tls_serial_hex_0".to_string(), openvpn_hex(serial)),
+        ("tls_serial_hex_0".to_string(), openvpn_hex(&cert.serial)),
+        (
+            "tls_digest_sha256_0".to_string(),
+            openvpn_hex(&cert.fingerprint).to_uppercase(),
+        ),
         ("common_name".to_string(), cn.to_string()),
     ])
 }
@@ -43,22 +47,13 @@ fn auth_allows_active_certificate() {
     let (conn, cli) = setup();
     let now = crate::now();
     assert_eq!(
-        auth_decision(&conn, &env(&cli.serial, "1"), now).unwrap(),
+        auth_decision(&conn, &env(&cli, "1"), now).unwrap(),
         Decision::Allow {
             profile_id: 1,
             profile_name: "alice".into(),
             serial: cli.serial.clone()
         }
     );
-    // Lookup by fingerprint only also works.
-    let fp = HashMap::from([(
-        "tls_digest_sha256_0".to_string(),
-        openvpn_hex(&cli.fingerprint).to_uppercase(),
-    )]);
-    assert!(matches!(
-        auth_decision(&conn, &fp, now).unwrap(),
-        Decision::Allow { .. }
-    ));
 }
 
 #[test]
@@ -70,38 +65,42 @@ fn auth_denies_bad_cases() {
         Decision::Allow { .. } => panic!("allowed"),
     };
     assert_eq!(deny(&HashMap::new(), now), "no client certificate");
-    assert_eq!(deny(&env("abcd", "1"), now), "unknown certificate");
+    // The serial and the fingerprint must both be of the certificate.
+    for name in ["tls_serial_hex_0", "tls_digest_sha256_0"] {
+        let mut e = env(&cli, "1");
+        e.insert(name.to_string(), "ab:cd".to_string());
+        assert_eq!(deny(&e, now), "unknown certificate", "{name}");
+        e.remove(name);
+        assert_eq!(deny(&e, now), "unknown certificate", "{name}");
+    }
     assert_eq!(
-        deny(&env(&cli.serial, "2"), now),
+        deny(&env(&cli, "2"), now),
         "common name does not match the profile"
     );
     assert_eq!(
-        deny(&env(&cli.serial, "1"), cli.not_after + 1),
+        deny(&env(&cli, "1"), cli.not_after + 1),
         "certificate has expired"
     );
     profiles::deactivate(&conn, 1).unwrap();
-    assert_eq!(deny(&env(&cli.serial, "1"), now), "profile is inactive");
+    assert_eq!(deny(&env(&cli, "1"), now), "profile is inactive");
     profiles::activate(&conn, 1).unwrap();
     let (_, old) = profiles::renew_with_key(&conn, &test_keys(), 1, 30, "T2").unwrap();
     assert_eq!(old, vec![cli.serial.clone()]);
-    assert_eq!(
-        deny(&env(&cli.serial, "1"), now),
-        "certificate is superseded"
-    );
+    assert_eq!(deny(&env(&cli, "1"), now), "certificate is superseded");
     profiles::deactivate(&conn, 1).unwrap();
     profiles::delete(&conn, 1).unwrap();
-    assert_eq!(deny(&env(&cli.serial, "1"), now), "unknown certificate");
+    assert_eq!(deny(&env(&cli, "1"), now), "unknown certificate");
 }
 
 #[test]
 fn connect_decision_gives_the_cipher_list() {
     let (conn, cli) = setup();
     let now = crate::now();
-    let (d, ciphers) = connect_decision(&conn, &env(&cli.serial, "1"), now).unwrap();
+    let (d, ciphers) = connect_decision(&conn, &env(&cli, "1"), now).unwrap();
     assert!(matches!(d, Decision::Allow { .. }));
     assert_eq!(ciphers, "AES-128-GCM:AES-256-GCM:CHACHA20-POLY1305");
     db::set_setting(&conn, settings::DATA_CIPHER, "chacha20-poly1305").unwrap();
-    let (_, ciphers) = connect_decision(&conn, &env(&cli.serial, "1"), now).unwrap();
+    let (_, ciphers) = connect_decision(&conn, &env(&cli, "1"), now).unwrap();
     assert_eq!(ciphers, "CHACHA20-POLY1305:AES-256-GCM:AES-128-GCM");
     // A stored value that is not valid is an error, not a permanent deny.
     conn.execute(
@@ -109,7 +108,7 @@ fn connect_decision_gives_the_cipher_list() {
         [settings::DATA_CIPHER],
     )
     .unwrap();
-    let err = connect_decision(&conn, &env(&cli.serial, "1"), now).unwrap_err();
+    let err = connect_decision(&conn, &env(&cli, "1"), now).unwrap_err();
     assert!(err.to_string().contains("server.data_cipher"), "{err}");
 }
 
@@ -165,4 +164,14 @@ fn maintenance_jobs_are_independent() {
         running_server_not_after: Some(now + 30 * 86_400),
     };
     assert!(!maint::run_jobs(&conn, &paths, due, now).restart);
+}
+
+/// The longest shutdown is shorter than the time that s6 gives the daemon.
+#[test]
+fn shutdown_ends_before_the_s6_timeout() {
+    let s6 = include_str!("../../docker/rootfs/etc/s6-overlay/s6-rc.d/tovpn/timeout-kill");
+    let s6 = Duration::from_millis(s6.trim().parse().unwrap());
+    let longest =
+        DRAIN_TIMEOUT + MGMT_WRITE_TIMEOUT + STOP_TIMEOUT + KILL_TIMEOUT + CLOSE_SESSIONS_TIMEOUT;
+    assert!(longest < s6, "{longest:?} {s6:?}");
 }

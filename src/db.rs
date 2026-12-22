@@ -1,10 +1,10 @@
-// ohmyrust:allow LARGE_FILE_LOC reason="one module keeps all SQL; the production code is only 3 lines over the limit"
 //! SQLite database: schema and queries.
 //!
 //! The DB contains all private keys in plain text. The DB file is a secret and
 //! is protected with file permissions only.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -12,8 +12,20 @@ use zeroize::Zeroizing;
 
 use crate::settings::{self, SettingDef};
 
+mod backup;
+mod pki;
+mod sessions;
 pub mod worker;
+pub use backup::backup;
+pub use pki::*;
+pub use sessions::*;
 pub use worker::DbWorker;
+
+/// Wait this long for a lock of a different process (daemon or CLI).
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Wait only this long for the readers at a checkpoint: the DB thread also
+/// checks the clients, and the maintenance tries the checkpoint again.
+const CHECKPOINT_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The value of `user_version` after the schema is written. Version 0 is an empty DB.
 const SCHEMA_VERSION: usize = 1;
@@ -128,7 +140,7 @@ pub fn open_with(
     }
     let conn =
         Connection::open(path).with_context(|| format!("cannot open DB {}", path.display()))?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -152,7 +164,7 @@ pub fn open_existing(path: &Path) -> Result<Connection> {
     };
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags).map_err(|_| not_ready())?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.pragma_update(None, "secure_delete", "ON")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     match schema_version(&conn)? {
@@ -359,82 +371,6 @@ pub fn next_counter(conn: &Connection, key: &str) -> Result<i64> {
          ON CONFLICT (key) DO UPDATE SET value = value + 1
          RETURNING value",
         params![key],
-        |r| r.get(0),
-    )?)
-}
-
-// ---------------------------------------------------------------------------
-// PKI
-// ---------------------------------------------------------------------------
-
-/// The `pki` row.
-pub struct PkiRow {
-    pub ca_cert: String,
-    pub ca_key: Zeroizing<String>,
-    pub server_cert: String,
-    pub server_key: Zeroizing<String>,
-    pub server_not_after: i64,
-    pub tls_crypt_v2_server_key: Zeroizing<String>,
-    pub crl_number: i64,
-}
-
-pub fn pki_get(conn: &Connection) -> Result<Option<PkiRow>> {
-    Ok(conn
-        .query_row(
-            "SELECT ca_cert, ca_key, server_cert, server_key, server_not_after,
-                    tls_crypt_v2_server_key, crl_number FROM pki WHERE id = 1",
-            [],
-            |r| {
-                Ok(PkiRow {
-                    ca_cert: r.get(0)?,
-                    ca_key: Zeroizing::new(r.get(1)?),
-                    server_cert: r.get(2)?,
-                    server_key: Zeroizing::new(r.get(3)?),
-                    server_not_after: r.get(4)?,
-                    tls_crypt_v2_server_key: Zeroizing::new(r.get(5)?),
-                    crl_number: r.get(6)?,
-                })
-            },
-        )
-        .optional()?)
-}
-
-/// The `pki` row. Return an error if the PKI is not initialized.
-pub fn pki_require(conn: &Connection) -> Result<PkiRow> {
-    pki_get(conn)?.context("the PKI is not initialized")
-}
-
-pub fn pki_insert(conn: &Connection, row: &PkiRow) -> Result<()> {
-    conn.execute(
-        "INSERT INTO pki (id, ca_cert, ca_key, server_cert, server_key, server_not_after,
-                          tls_crypt_v2_server_key, crl_number)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            row.ca_cert,
-            row.ca_key.as_str(),
-            row.server_cert,
-            row.server_key.as_str(),
-            row.server_not_after,
-            row.tls_crypt_v2_server_key.as_str(),
-            row.crl_number
-        ],
-    )?;
-    Ok(())
-}
-
-pub fn pki_update_server(conn: &Connection, cert: &str, key: &str, not_after: i64) -> Result<()> {
-    conn.execute(
-        "UPDATE pki SET server_cert = ?1, server_key = ?2, server_not_after = ?3 WHERE id = 1",
-        params![cert, key, not_after],
-    )?;
-    checkpoint(conn)
-}
-
-/// Increment the CRL number and return the new value.
-pub fn next_crl_number(conn: &Connection) -> Result<i64> {
-    Ok(conn.query_row(
-        "UPDATE pki SET crl_number = crl_number + 1 WHERE id = 1 RETURNING crl_number",
-        [],
         |r| r.get(0),
     )?)
 }
@@ -671,11 +607,12 @@ fn cert_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CertRow> {
     })
 }
 
-/// Find a certificate by serial or by fingerprint (both in normal form).
+/// Find a certificate by its serial and its fingerprint (both in normal
+/// form). The two must be of the same certificate.
 pub fn cert_lookup(conn: &Connection, serial: &str, fingerprint: &str) -> Result<Option<CertRow>> {
     Ok(conn
         .query_row(
-            &format!("SELECT {CERT_COLS} FROM certs WHERE serial = ?1 OR fingerprint = ?2"),
+            &format!("SELECT {CERT_COLS} FROM certs WHERE serial = ?1 AND fingerprint = ?2"),
             params![serial, fingerprint],
             cert_from_row,
         )
@@ -760,176 +697,38 @@ pub fn certs_for_crl(conn: &Connection, now: i64) -> Result<Vec<CrlCert>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// Move deleted key data out of the WAL file.
-pub fn checkpoint(conn: &Connection) -> Result<()> {
-    // In-memory DBs have no WAL. The pragma then returns an error row, which is harmless.
-    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-    Ok(())
+/// Move deleted key data out of the WAL file. Return false if this was not
+/// possible, for example because a CLI command reads the DB. That is not an
+/// error of the operation that deleted the keys, so only log it. The hourly
+/// maintenance tries again.
+pub fn checkpoint(conn: &Connection) -> bool {
+    match try_checkpoint(conn) {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::warn!(
+                "the DB is in use, so deleted keys can stay in the WAL file; \
+                 the hourly maintenance tries again"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                "cannot remove deleted keys from the WAL file: {e:#}; \
+                 the hourly maintenance tries again"
+            );
+            false
+        }
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Sessions
-// ---------------------------------------------------------------------------
-
-/// A row of the `sessions` table, with the profile name.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Session {
-    pub id: i64,
-    pub run_id: i64,
-    pub mgmt_cid: u64,
-    pub profile_id: i64,
-    pub profile_name: String,
-    pub cert_serial: String,
-    pub real_addr: Option<String>,
-    pub vpn_ip: Option<String>,
-    pub bytes_in: i64,
-    pub bytes_out: i64,
-    pub connected_at: i64,
-    pub disconnected_at: Option<i64>,
-}
-
-const SESSION_SELECT: &str =
-    "SELECT s.id, s.run_id, s.mgmt_cid, s.profile_id, p.name, s.cert_serial,
-        s.real_addr, s.vpn_ip, s.bytes_in, s.bytes_out, s.connected_at, s.disconnected_at
-     FROM sessions s JOIN profiles p ON p.id = s.profile_id";
-
-fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
-    Ok(Session {
-        id: r.get(0)?,
-        run_id: r.get(1)?,
-        mgmt_cid: r.get::<_, i64>(2)?.cast_unsigned(),
-        profile_id: r.get(3)?,
-        profile_name: r.get(4)?,
-        cert_serial: r.get(5)?,
-        real_addr: r.get(6)?,
-        vpn_ip: r.get(7)?,
-        bytes_in: r.get(8)?,
-        bytes_out: r.get(9)?,
-        connected_at: r.get(10)?,
-        disconnected_at: r.get(11)?,
-    })
-}
-
-pub fn session_open(
-    conn: &Connection,
-    run_id: i64,
-    cid: u64,
-    profile_id: i64,
-    cert_serial: &str,
-    real_addr: Option<&str>,
-    now: i64,
-) -> Result<()> {
-    conn.execute(
-        "INSERT INTO sessions (run_id, mgmt_cid, profile_id, cert_serial, real_addr, connected_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT (run_id, mgmt_cid) DO NOTHING",
-        params![run_id, cid as i64, profile_id, cert_serial, real_addr, now],
-    )?;
-    Ok(())
-}
-
-pub fn session_established(
-    conn: &Connection,
-    run_id: i64,
-    cid: u64,
-    vpn_ip: Option<&str>,
-    real_addr: Option<&str>,
-) -> Result<()> {
-    conn.execute(
-        "UPDATE sessions SET vpn_ip = COALESCE(?3, vpn_ip), real_addr = COALESCE(?4, real_addr)
-         WHERE run_id = ?1 AND mgmt_cid = ?2",
-        params![run_id, cid as i64, vpn_ip, real_addr],
-    )?;
-    Ok(())
-}
-
-pub fn session_bytes(
-    conn: &Connection,
-    run_id: i64,
-    cid: u64,
-    bytes_in: u64,
-    bytes_out: u64,
-) -> Result<()> {
-    conn.execute(
-        "UPDATE sessions SET bytes_in = ?3, bytes_out = ?4
-         WHERE run_id = ?1 AND mgmt_cid = ?2 AND disconnected_at IS NULL",
-        params![run_id, cid as i64, bytes_in as i64, bytes_out as i64],
-    )?;
-    Ok(())
-}
-
-/// Close a session. Return false if there is no open session for this CID.
-pub fn session_close(
-    conn: &Connection,
-    run_id: i64,
-    cid: u64,
-    now: i64,
-    bytes: Option<(u64, u64)>,
-) -> Result<bool> {
-    let n = conn.execute(
-        "UPDATE sessions SET disconnected_at = ?3,
-             bytes_in = COALESCE(?4, bytes_in), bytes_out = COALESCE(?5, bytes_out)
-         WHERE run_id = ?1 AND mgmt_cid = ?2 AND disconnected_at IS NULL",
-        params![
-            run_id,
-            cid as i64,
-            now,
-            bytes.map(|b| b.0 as i64),
-            bytes.map(|b| b.1 as i64)
-        ],
-    )?;
-    Ok(n > 0)
-}
-
-/// Close all open sessions (at each OpenVPN start).
-pub fn sessions_close_all(conn: &Connection, now: i64) -> Result<usize> {
-    Ok(conn.execute(
-        "UPDATE sessions SET disconnected_at = ?1 WHERE disconnected_at IS NULL",
-        params![now],
-    )?)
-}
-
-/// Open sessions. Optional filters: profile ID, certificate serial.
-pub fn sessions_open(
-    conn: &Connection,
-    profile_id: Option<i64>,
-    cert_serial: Option<&str>,
-) -> Result<Vec<Session>> {
-    let mut stmt = conn.prepare(&format!(
-        "{SESSION_SELECT} WHERE s.disconnected_at IS NULL
-           AND (?1 IS NULL OR s.profile_id = ?1)
-           AND (?2 IS NULL OR s.cert_serial = ?2)
-         ORDER BY s.id"
-    ))?;
-    let rows = stmt.query_map(params![profile_id, cert_serial], session_from_row)?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-/// Number of open sessions for each profile ID.
-pub fn sessions_open_count(conn: &Connection) -> Result<std::collections::HashMap<i64, i64>> {
-    let mut stmt = conn.prepare(
-        "SELECT profile_id, COUNT(*) FROM sessions WHERE disconnected_at IS NULL GROUP BY profile_id",
-    )?;
-    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-pub fn session_by_id(conn: &Connection, id: i64) -> Result<Option<Session>> {
-    Ok(conn
-        .query_row(
-            &format!("{SESSION_SELECT} WHERE s.id = ?1"),
-            params![id],
-            session_from_row,
-        )
-        .optional()?)
-}
-
-/// Delete closed sessions that ended before `before`.
-pub fn sessions_purge(conn: &Connection, before: i64) -> Result<usize> {
-    Ok(conn.execute(
-        "DELETE FROM sessions WHERE disconnected_at IS NOT NULL AND disconnected_at < ?1",
-        params![before],
-    )?)
+fn try_checkpoint(conn: &Connection) -> Result<bool> {
+    conn.busy_timeout(CHECKPOINT_TIMEOUT)?;
+    // The first column is 1 if a reader or a writer stopped the checkpoint.
+    let busy = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        r.get::<_, i64>(0)
+    });
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(busy? == 0)
 }
 
 #[cfg(test)]
