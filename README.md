@@ -297,6 +297,8 @@ tovpn session list [--profile <id>]
 tovpn session kill <session-id>            # the client connects again
 ```
 
+- The server is healthy if OpenVPN and dnsmasq run, and dnsmasq listens on the
+  tunnel address.
 - A profile has its own certificate and tls-crypt-v2 key. Many devices can
   use one profile at the same time.
 - IDs are never used again. The name is optional (default `profile-<ID>`):

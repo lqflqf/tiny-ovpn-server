@@ -5,6 +5,7 @@
 use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use serde_json::json;
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::oneshot;
@@ -27,9 +28,11 @@ pub(super) struct Ctx {
     pub db: DbWorker,
     pub paths: Paths,
     pub openvpn: String,
+    pub dnsmasq: dnsmasq::Control,
     pub log: logging::Handle,
     /// Only one setting change applies at a time, so that the last value
-    /// in the DB is the value that applies.
+    /// in the DB is the value that applies. The check of the tunnel DNS also
+    /// holds it, so that a reload does not disturb a dnsmasq restart.
     pub settings_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -56,6 +59,8 @@ pub(super) struct Snapshot {
     pub openvpn_running: bool,
     pub dco: DcoState,
     pub running_server_not_after: Option<i64>,
+    /// Tunnel address of the server of the current OpenVPN run.
+    pub server_ip: Option<Ipv4Addr>,
 }
 
 /// Run a request. The main loop handles `status` and `server_restart`.
@@ -197,7 +202,7 @@ async fn setting_changed(ctx: &Ctx, key: &str) -> Result<()> {
         settings::DNS_UPSTREAMS => {
             let upstreams = read(settings::DNS_UPSTREAMS).await?;
             dnsmasq::write_servers(&ctx.paths, &upstreams)?;
-            dnsmasq::reload(&ctx.paths.dnsmasq_service).await?;
+            ctx.dnsmasq.reload().await?;
             info!(%upstreams, "DNS upstream servers changed");
         }
         _ => match settings::find(key).map(|d| d.apply) {
@@ -235,6 +240,10 @@ pub(super) async fn status(ctx: Ctx, snap: Snapshot) -> Result<StatusInfo> {
         })
         .await?;
     let dnsmasq = dnsmasq::state(&ctx.paths.dnsmasq_service).await;
+    let dns_listening = match snap.server_ip {
+        Some(ip) => ctx.dnsmasq.listens_on(ip).await,
+        None => false,
+    };
     let running = snap
         .running_server_not_after
         .filter(|_| snap.openvpn_running);
@@ -243,6 +252,7 @@ pub(super) async fn status(ctx: Ctx, snap: Snapshot) -> Result<StatusInfo> {
         openvpn_running: snap.openvpn_running,
         dco: snap.dco,
         dnsmasq,
+        dns_listening,
         sessions,
         server_cert_not_after: running.unwrap_or(stored_not_after),
         next_server_cert_not_after: running
@@ -250,7 +260,7 @@ pub(super) async fn status(ctx: Ctx, snap: Snapshot) -> Result<StatusInfo> {
             .map(|_| stored_not_after),
         ca_not_after: pki::cert_not_after(&ca_cert)?,
         public_host,
-        healthy: snap.openvpn_running && dnsmasq == dnsmasq::ServiceState::Up,
+        healthy: snap.openvpn_running && dnsmasq == dnsmasq::ServiceState::Up && dns_listening,
     })
 }
 
@@ -296,6 +306,7 @@ impl Daemon {
             db: self.db.clone(),
             paths: self.paths.clone(),
             openvpn: self.tools.openvpn.clone(),
+            dnsmasq: self.dnsmasq_control(),
             log: self.log.clone(),
             settings_lock: Arc::clone(&self.settings_lock),
         }
@@ -317,6 +328,7 @@ impl Daemon {
                         && self.child.as_ref().is_some_and(|c| !c.has_exited()),
                     dco: self.dco.clone(),
                     running_server_not_after: self.running_server_not_after,
+                    server_ip: self.server_ip,
                 };
                 let ctx = self.ctl_ctx();
                 tokio::spawn(async move {

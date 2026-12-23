@@ -14,7 +14,7 @@ pub struct Paths {
     pub run_dir: PathBuf,
     /// Directory for the CRL (0755). OpenVPN reads it as `nobody`.
     pub crl_dir: PathBuf,
-    /// Directory for the dnsmasq `servers` file (0755).
+    /// Directory for the dnsmasq files (0755).
     pub dnsmasq_dir: PathBuf,
     /// s6 service directory of dnsmasq.
     pub dnsmasq_service: PathBuf,
@@ -70,6 +70,9 @@ impl Paths {
     }
     pub fn crl(&self) -> PathBuf {
         self.crl_dir.join("crl.pem")
+    }
+    pub fn dnsmasq_conf(&self) -> PathBuf {
+        self.dnsmasq_dir.join("dnsmasq.conf")
     }
     pub fn dnsmasq_servers(&self) -> PathBuf {
         self.dnsmasq_dir.join("servers")

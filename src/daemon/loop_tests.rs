@@ -16,12 +16,14 @@ use crate::control::{ProfileChangeResult, Request};
 use crate::db::{CertRow, Session};
 use crate::profiles::{self, tests::add_req};
 
-/// The fake programs: `openvpn` and `nft`.
+/// The fake programs: `openvpn`, `nft` and `s6-svc`.
 ///
 /// The fake `openvpn` writes its PID to `fake.pid` and adds a line to
 /// `fake.starts`, in the directory of the config file. If the file
 /// `fake-exit` is in that directory, it stops with exit code 1. If not, it
-/// sleeps. The fake `nft` reads the ruleset and does nothing.
+/// sleeps. The fake `nft` reads the ruleset and does nothing. The fake
+/// `s6-svc` adds its action to `<service>.calls`. Then it copies the socket
+/// tables in `<service>.next`, if they exist, to `proc-net`.
 fn fake_tools() -> Tools {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get_or_init(|| {
@@ -36,6 +38,11 @@ fn fake_tools() -> Tools {
                  exec sleep 600\n",
             ),
             ("nft", "cat > /dev/null\n"),
+            (
+                "s6-svc",
+                "echo \"$1\" >> \"$2.calls\"\n\
+                 [ ! -d \"$2.next\" ] || cp \"$2.next\"/* \"$(dirname \"$2\")/../proc-net/\"\n",
+            ),
         ] {
             let path = dir.join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
@@ -47,6 +54,8 @@ fn fake_tools() -> Tools {
     Tools {
         openvpn: tool("openvpn"),
         nft: tool("nft"),
+        s6_svc: tool("s6-svc"),
+        proc_net: PathBuf::from("/proc/net"),
     }
 }
 
@@ -111,8 +120,13 @@ async fn start(mgmt: bool, exit: bool) -> Harness {
     let (conn, keys) = pki_db();
     profiles::add_with_key(&conn, &keys, &add_req("alice"), "T").unwrap();
     let db = DbWorker::start(conn).unwrap();
-    let (mut daemon, events_rx) =
-        Daemon::new(paths.clone(), db.clone(), logging::init(), fake_tools());
+    let tools = Tools {
+        proc_net: dir.path().join("proc-net"),
+        ..fake_tools()
+    };
+    std::fs::create_dir_all(&tools.proc_net).unwrap();
+    std::fs::create_dir_all(dir.path().join("service")).unwrap();
+    let (mut daemon, events_rx) = Daemon::new(paths.clone(), db.clone(), logging::init(), tools);
     let (ctl, ctl_rx) = mpsc::channel(8);
     let (shutdown, shutdown_rx) = watch::channel(false);
     let task = tokio::spawn(async move {
@@ -183,8 +197,21 @@ impl Harness {
         });
         let mut m = FakeMgmt { lines, writer };
         m.expect("bytecount 60").await;
+        m.expect("state on").await;
         m.expect("hold release").await;
         m
+    }
+
+    /// The actions of the `s6-svc` calls for dnsmasq.
+    fn svc_calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.paths.dnsmasq_service.with_extension("calls"))
+            .map(|s| s.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    async fn dns_listening(&self) -> bool {
+        let r = self.request(Request::Status).await;
+        r.data.unwrap()["dns_listening"].as_bool().unwrap()
     }
 
     async fn open_sessions(&self) -> Vec<Session> {
@@ -597,6 +624,57 @@ async fn restart_stores_the_last_byte_counts() {
             .unwrap();
     assert!(s.disconnected_at.is_some());
     assert_eq!((s.bytes_in, s.bytes_out), (100, 200));
+    h.stop().await;
+}
+
+const CONNECTED: &str = ">STATE:1798016058,CONNECTED,SUCCESS,10.13.20.1,,,0.0.0.0,443";
+
+/// Write socket tables with listeners on 10.13.20.1:53 to `dir`.
+fn write_listeners(dir: &Path) {
+    let ip = u32::from_ne_bytes([10, 13, 20, 1]);
+    std::fs::create_dir_all(dir).unwrap();
+    for (table, state) in [("udp", "07"), ("tcp", "0A")] {
+        let text = format!("header\n 0: {ip:08X}:0035 00000000:0000 {state} 0:0\n");
+        std::fs::write(dir.join(table), text).unwrap();
+    }
+}
+
+/// If dnsmasq does not listen on the tunnel address after an OpenVPN start,
+/// the daemon restarts it one time. If it listens, the daemon does nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dnsmasq_restarts_only_if_it_does_not_listen() {
+    let h = start(true, false).await;
+    let mut m = h.accept().await;
+    write_listeners(&h.paths.dnsmasq_service.with_extension("next"));
+    assert!(!h.dns_listening().await);
+    m.send(&[CONNECTED]).await;
+    // A new CONNECTED cancels a check that runs, so wait for its result.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !h.dns_listening().await {
+        assert!(Instant::now() < deadline, "timeout: dnsmasq restart");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    m.send(&[CONNECTED]).await;
+    // Longer than the wait for the listener. The sockets exist now.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(h.svc_calls(), ["-r"]);
+    assert!(h.dns_listening().await);
+    h.stop().await;
+}
+
+/// The check of one OpenVPN run does not restart dnsmasq in the next run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openvpn_restart_cancels_the_dns_check() {
+    let h = start(true, false).await;
+    let mut m = h.accept().await;
+    m.send(&[CONNECTED, ">HOLD:Waiting for hold release:0"])
+        .await;
+    // The answer shows that the check runs.
+    m.expect("hold release").await;
+    assert!(h.request(Request::ServerRestart).await.ok);
+    let _m = h.accept().await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(h.svc_calls().is_empty(), "{:?}", h.svc_calls());
     h.stop().await;
 }
 

@@ -51,6 +51,8 @@ pub enum Message {
     Info(String),
     Success(String),
     Error(String),
+    /// OpenVPN completed its start: the tunnel has its addresses.
+    Connected,
     /// Other real-time notifications (for example `>LOG`, `>STATE`).
     Other(String),
 }
@@ -98,6 +100,12 @@ impl Parser {
         }
         if let Some(rest) = line.strip_prefix(">HOLD:") {
             return Some(Message::Hold(rest.to_string()));
+        }
+        // `>STATE:TIME,NAME,...`
+        if let Some(rest) = line.strip_prefix(">STATE:")
+            && rest.split(',').nth(1) == Some("CONNECTED")
+        {
+            return Some(Message::Connected);
         }
         if let Some(rest) = line.strip_prefix(">INFO:") {
             return Some(Message::Info(rest.to_string()));
@@ -379,6 +387,22 @@ mod tests {
             }
         );
         assert!(matches!(msgs[3], Message::Other(_)));
+    }
+
+    #[test]
+    fn parses_only_the_connected_state() {
+        let mut p = Parser::default();
+        let msgs = feed_all(
+            &mut p,
+            &[
+                ">STATE:1798016058,ASSIGN_IP,,10.13.20.1,,,,",
+                ">STATE:1798016058,CONNECTED,SUCCESS,10.13.20.1,,,127.0.0.1,443",
+                ">STATE:1798016059,EXITING,CONNECTED,,,,,",
+            ],
+        );
+        assert!(matches!(msgs[0], Message::Other(_)));
+        assert_eq!(msgs[1], Message::Connected);
+        assert!(matches!(msgs[2], Message::Other(_)));
     }
 
     #[test]
