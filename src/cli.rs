@@ -262,6 +262,15 @@ pub fn format_status(info: Option<&StatusInfo>) -> Status {
                 ),
             ));
             lines.push(("dnsmasq", s.dnsmasq.to_string()));
+            lines.push((
+                "tunnel dns",
+                if s.dns_listening {
+                    "listening"
+                } else {
+                    "not listening"
+                }
+                .into(),
+            ));
             lines.push(("sessions", s.sessions.to_string()));
             lines.push((
                 "public host",

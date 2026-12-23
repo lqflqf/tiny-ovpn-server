@@ -398,6 +398,7 @@ fn status_info(openvpn_running: bool, healthy: bool) -> StatusInfo {
             reason: "kernel module ovpn is missing on the host".into(),
         },
         dnsmasq: crate::dnsmasq::ServiceState::Up,
+        dns_listening: healthy,
         sessions: 2,
         server_cert_not_after: 1_798_761_600,
         next_server_cert_not_after: None,
@@ -416,6 +417,7 @@ fn status_output() {
         "openvpn:     running",
         "dco:         inactive (kernel module ovpn is missing on the host)",
         "dnsmasq:     up",
+        "tunnel dns:  listening",
         "sessions:    2",
         "public host: not set",
         "server cert: expires 2027-01-01 00:00 UTC",
@@ -429,6 +431,7 @@ fn status_output() {
     let s = format_status(Some(&status_info(false, false)));
     assert!(!s.healthy);
     assert!(s.text.contains("openvpn:     stopped"), "{}", s.text);
+    assert!(s.text.contains("tunnel dns:  not listening"));
     assert!(s.text.contains("health:      not healthy"));
 
     let next = StatusInfo {

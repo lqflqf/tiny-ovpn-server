@@ -90,6 +90,8 @@ pub struct StatusInfo {
     pub openvpn_running: bool,
     pub dco: DcoState,
     pub dnsmasq: ServiceState,
+    /// True if dnsmasq listens on the tunnel address of the server.
+    pub dns_listening: bool,
     /// Number of open sessions.
     pub sessions: usize,
     /// Expiry of the server certificate that OpenVPN uses. If OpenVPN does

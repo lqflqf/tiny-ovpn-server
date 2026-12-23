@@ -9,10 +9,13 @@ mod auth;
 mod clients;
 mod ctl;
 mod dco;
+mod dns;
 mod maint;
 mod startup;
 
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -73,6 +76,9 @@ const COUNTS_WINDOW: Duration = Duration::from_millis(200);
 struct Tools {
     openvpn: String,
     nft: String,
+    s6_svc: String,
+    /// Directory of the kernel socket tables.
+    proc_net: PathBuf,
 }
 
 impl Default for Tools {
@@ -80,6 +86,8 @@ impl Default for Tools {
         Self {
             openvpn: openvpn::OPENVPN_BIN.to_string(),
             nft: "nft".to_string(),
+            s6_svc: "s6-svc".to_string(),
+            proc_net: PathBuf::from("/proc/net"),
         }
     }
 }
@@ -142,6 +150,7 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tool
             db::get_setting(c, settings::DNS_UPSTREAMS)
         })
         .await?;
+    dnsmasq::write_conf(&paths).context("cannot write the dnsmasq configuration")?;
     dnsmasq::write_servers(&paths, &upstreams).context("cannot write the dnsmasq servers file")?;
     // Tell s6 that the daemon is ready only after the control socket exists.
     let listener = control::listen(&paths.ctl_sock())?;
@@ -277,6 +286,8 @@ struct Daemon {
     disable_dco: bool,
     /// Expiry of the server certificate that the running OpenVPN uses.
     running_server_not_after: Option<i64>,
+    /// Tunnel address of the server of the last OpenVPN start.
+    server_ip: Option<Ipv4Addr>,
     last_crl: Instant,
     /// True if the last CRL write after a profile change failed. The hourly
     /// maintenance then writes the CRL again.
@@ -318,6 +329,7 @@ impl Daemon {
             dco_failures: dco::Failures::default(),
             disable_dco: false,
             running_server_not_after: None,
+            server_ip: None,
             last_crl: Instant::now(),
             crl_failed: false,
             last_purge: None,
@@ -522,9 +534,12 @@ impl Daemon {
             }
         };
         conn.send("bytecount 60").await?;
+        // OpenVPN then tells when the tunnel is ready (`Message::Connected`).
+        conn.send("state on").await?;
         conn.send("hold release").await?;
         self.mgmt = Some(conn);
         self.running_server_not_after = Some(row.server_not_after);
+        self.server_ip = Some(subnet.server_ip());
 
         let (dco_tx, dco_rx) = mpsc::channel(1);
         let disabled = self.disable_dco;
@@ -546,10 +561,14 @@ impl Daemon {
         let Some(mut exited) = self.child.as_ref().map(|c| c.exited.clone()) else {
             return Exit::ChildExited("not started".into());
         };
+        // The end of this function cancels the check, so that it cannot
+        // restart dnsmasq in the next OpenVPN run.
+        let mut dns_check: Option<dns::Check> = None;
         loop {
             let counts_due = self.counts_due;
             tokio::select! {
                 msg = mgmt_rx.recv() => match msg {
+                    Some(Message::Connected) => dns_check = self.dns_check(),
                     Some(m) => self.on_mgmt(m).await,
                     None => {
                         // The socket also closes when OpenVPN stops. Prefer that reason.
@@ -584,6 +603,7 @@ impl Daemon {
                 }
                 _ = inputs.maint.tick() => self.start_maintenance(),
                 _ = inputs.retry.tick(), if !self.pending_closes.is_empty() => self.retry_closes(),
+                () = dns::run(&mut dns_check) => dns_check = None,
                 () = sleep_until(counts_due) => self.store_counts(),
                 () = shutdown_requested(&mut inputs.shutdown) => return Exit::Shutdown,
             }
@@ -694,6 +714,8 @@ impl Daemon {
             }
             Message::Hold(_) => self.send_logged("hold release").await,
             Message::Error(e) => warn!("management error: {e}"),
+            // `supervise` handles it.
+            Message::Connected => {}
             Message::Success(s) => trace!("management: {s}"),
             Message::Info(s) | Message::Other(s) => trace!("management: {s}"),
         }

@@ -139,6 +139,19 @@ connections() {
     grep -c 'Initialization Sequence Completed' <<<"$log" || true
 }
 
+# dnsmasq in container NAME listens on the tunnel address, and not on all
+# addresses.
+check_dns_sockets() {
+    local proto sockets
+    for proto in u t; do
+        sockets=$(docker exec "$1" ss "-ln${proto}H" 'sport = :53')
+        [[ $sockets == *" 10.13.20.1:53 "* ]] ||
+            fail "dnsmasq does not listen on 10.13.20.1:53 (ss -$proto): $sockets"
+        [[ $sockets != *" 0.0.0.0:53 "* && $sockets != *" *:53 "* ]] ||
+            fail "dnsmasq listens on all addresses (ss -$proto): $sockets"
+    done
+}
+
 openvpn_pid() {
     docker exec tovpn-server cat /run/tovpn/openvpn.pid
 }
@@ -252,10 +265,7 @@ svc_up tovpn-server tovpn || fail "the tovpn service is not up"
 svc_up tovpn-server dnsmasq || fail "the dnsmasq service is not up"
 docker exec tovpn-server tovpn server status
 check_dco tovpn-server "at start"
-# If dnsmasq listens only on the tunnel address, it can lose that address when
-# OpenVPN starts again. That occurs only sometimes, so examine the socket.
-dns_sockets=$(docker exec tovpn-server ss -lnuH 'sport = :53')
-[[ $dns_sockets == *" 0.0.0.0:53 "* ]] || fail "dnsmasq does not listen on all addresses"
+check_dns_sockets tovpn-server
 
 begin "Set the public host, add profiles and export them."
 docker exec tovpn-server tovpn config set server.public_host "$server_ip"
@@ -381,6 +391,21 @@ wait_for 90 restarted || fail "OpenVPN did not restart after kill -9 of the daem
 wait_for 120 docker exec tovpn-c1 ping -c 1 -W 2 10.13.20.1 ||
     fail "client 1 did not connect again"
 check_dco tovpn-server "after kill -9 of the daemon"
+
+begin "Restart OpenVPN 20 times. dnsmasq listens on the tunnel address each time."
+# With bind-dynamic, dnsmasq does not see the new address after some starts.
+# The daemon must then restart it.
+for _ in {1..20}; do
+    old_pid=$(openvpn_pid)
+    docker exec tovpn-server tovpn server restart >/dev/null
+    # `server restart` answers before OpenVPN stops, so wait for the new PID.
+    wait_for 60 restarted || fail "the server is not healthy after an OpenVPN restart"
+    check_dns_sockets tovpn-server
+done
+server_log=$(docker logs tovpn-server 2>&1)
+echo "dnsmasq restarts: $(grep -c 'restarting it' <<<"$server_log" || true)"
+wait_for 120 docker exec tovpn-c1 nslookup -type=a github.com 10.13.20.1 ||
+    fail "client 1 cannot resolve a name after the OpenVPN restarts"
 
 begin "IPv6 turned off in the container. The server starts and a client connects."
 start_server tovpn-server6 172.30.0.11 --sysctl net.ipv6.conf.all.disable_ipv6=1
