@@ -75,8 +75,7 @@ pub fn connect_decision(
 
 /// A CONNECT event for the DB thread.
 pub(super) struct Connect {
-    pub run_id: i64,
-    pub cid: u64,
+    pub session: db::SessionKey,
     pub env: HashMap<String, String>,
     pub real: Option<String>,
     /// Time of the CONNECT event. The session starts at this time, also if
@@ -95,8 +94,7 @@ pub(super) fn connect_job(conn: &Connection, c: &Connect, now: i64) -> Result<(D
     {
         db::session_open(
             conn,
-            c.run_id,
-            c.cid,
+            c.session,
             *profile_id,
             serial,
             c.real.as_deref(),

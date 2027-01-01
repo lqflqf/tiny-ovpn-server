@@ -184,7 +184,8 @@ fn profile_db() -> Connection {
     profiles::add_with_key(&c, &keys, &req, "TC2 KEY").unwrap();
     profiles::add_with_key(&c, &keys, &add_req("bob"), "T").unwrap();
     profiles::deactivate(&c, 2).unwrap();
-    db::session_open(&c, 1, 5, 1, "01", None, 0).unwrap();
+    let key = db::SessionKey { run_id: 1, cid: 5 };
+    db::session_open(&c, key, 1, "01", None, 0).unwrap();
     c
 }
 

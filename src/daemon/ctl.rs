@@ -16,10 +16,11 @@ use super::{Daemon, Event, Run, dco};
 use crate::control::{Incoming, ProfileChangeResult, Request, Response, StatusInfo};
 use crate::db::{self, DbWorker, Profile, Session};
 use crate::logging;
+use crate::mgmt::{self, Kill};
 use crate::openvpn::DcoState;
 use crate::paths::Paths;
 use crate::settings::{self, Action, Apply, Upstreams};
-use crate::{dnsmasq, mgmt, pki, profiles};
+use crate::{dnsmasq, pki, profiles};
 
 /// What a control task needs.
 #[derive(Clone)]
@@ -296,13 +297,15 @@ struct Kills {
 }
 
 impl Daemon {
-    /// Send `client-kill` to the sessions of the current OpenVPN run.
-    // ohmyrust:allow RAW_BOOL_PARAM reason="private method; halt adds the HALT keyword of client-kill"
-    async fn kill_sessions(&mut self, sessions: &[Session], halt: bool) -> Kills {
+    /// Disconnect the sessions of the current OpenVPN run with HALT.
+    async fn kill_sessions(&mut self, sessions: &[Session]) -> Kills {
         let mut kills = Kills::default();
         let run_id = self.run_id();
         for s in sessions.iter().filter(|s| Some(s.run_id) == run_id) {
-            match self.send(&mgmt::cmd_client_kill(s.mgmt_cid, halt)).await {
+            match self
+                .send(&mgmt::cmd_client_kill(s.mgmt_cid, Kill::Halt))
+                .await
+            {
                 Ok(()) => kills.sent += 1,
                 Err(e) => {
                     warn!(session = s.id, "cannot disconnect the session: {e:#}");
@@ -318,7 +321,7 @@ impl Daemon {
         if s.disconnected_at.is_some() || Some(s.run_id) != self.run_id() {
             bail!("session {} is not active", s.id);
         }
-        self.send(&mgmt::cmd_client_kill(s.mgmt_cid, false))
+        self.send(&mgmt::cmd_client_kill(s.mgmt_cid, Kill::Reconnect))
             .await
             .with_context(|| format!("cannot disconnect session {}", s.id))?;
         info!(session = s.id, profile = %s.profile_name, "disconnect command sent");
@@ -396,7 +399,7 @@ impl Daemon {
                 // Disconnect the sessions also if the CRL write failed: the
                 // DB change is committed, and the client check uses the DB.
                 let kills = match &sessions {
-                    Ok(s) => self.kill_sessions(s, true).await,
+                    Ok(s) => self.kill_sessions(s).await,
                     Err(e) => {
                         error!("cannot find the sessions to disconnect: {e}");
                         Kills::default()

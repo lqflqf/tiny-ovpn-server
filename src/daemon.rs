@@ -194,17 +194,13 @@ fn remove_key_files(paths: &Paths) {
 enum Event {
     /// The check of a CONNECT is done.
     Connect {
-        run_id: i64,
-        cid: u64,
-        kid: u64,
+        client: clients::ClientKey,
         real: Option<String>,
         check: clients::Check<(Decision, String)>,
     },
     /// The check of a REAUTH is done.
     Reauth {
-        run_id: i64,
-        cid: u64,
-        kid: u64,
+        client: clients::ClientKey,
         check: clients::Check<Decision>,
     },
     /// The DB could not close a session.
@@ -609,8 +605,8 @@ impl Daemon {
     async fn on_mgmt(&mut self, msg: Message) {
         match msg {
             Message::Client(ev) => match ev.kind {
-                ClientEventKind::Connect => self.on_connect(ev),
-                ClientEventKind::Reauth => self.on_reauth(ev),
+                ClientEventKind::Connect { kid } => self.on_connect(kid, ev),
+                ClientEventKind::Reauth { kid } => self.on_reauth(kid, ev),
                 ClientEventKind::Established => self.on_established(&ev),
                 ClientEventKind::Disconnect => self.on_disconnect(&ev),
             },
@@ -620,7 +616,11 @@ impl Daemon {
                 bytes_out,
             } => {
                 if let Some(run) = self.run.as_mut() {
-                    run.add_counts(cid, (bytes_in, bytes_out));
+                    let bytes = db::Bytes {
+                        received: bytes_in,
+                        sent: bytes_out,
+                    };
+                    run.add_counts(cid, bytes);
                 }
             }
             Message::Hold(_) => self.send_logged("hold release").await,
@@ -636,18 +636,11 @@ impl Daemon {
     async fn on_event(&mut self, ev: Event) -> bool {
         match ev {
             Event::Connect {
-                run_id,
-                cid,
-                kid,
+                client,
                 real,
                 check,
-            } => self.on_connect_done(run_id, cid, kid, real, check).await,
-            Event::Reauth {
-                run_id,
-                cid,
-                kid,
-                check,
-            } => self.on_reauth_done(run_id, cid, kid, check).await,
+            } => self.on_connect_done(client, real, check).await,
+            Event::Reauth { client, check } => self.on_reauth_done(client, check).await,
             Event::CloseFailed(close) => self.on_close_failed(close),
             Event::Ctl { reply, result } => {
                 self.ctl_pending = self.ctl_pending.saturating_sub(1);

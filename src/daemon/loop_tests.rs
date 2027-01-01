@@ -379,7 +379,8 @@ async fn shutdown_stops_a_slow_start() {
 async fn requests_during_the_start_are_answered() {
     let h = start(false, false).await;
     wait_until("fake OpenVPN started", || h.starts() == 1).await;
-    h.db.call(|c| db::session_open(c, 99, 1, 1, "01", None, 0))
+    let key = db::SessionKey { run_id: 99, cid: 1 };
+    h.db.call(move |c| db::session_open(c, key, 1, "01", None, 0))
         .await
         .unwrap();
     let t = Instant::now();

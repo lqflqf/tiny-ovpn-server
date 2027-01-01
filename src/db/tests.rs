@@ -13,6 +13,14 @@ fn add_profile(conn: &Connection, name: &str) -> i64 {
     .unwrap()
 }
 
+fn key(run_id: i64, cid: u64) -> SessionKey {
+    SessionKey { run_id, cid }
+}
+
+fn bytes(received: u64, sent: u64) -> Bytes {
+    Bytes { received, sent }
+}
+
 fn add_cert(conn: &Connection, profile_id: i64, serial: &str) {
     cert_insert(
         conn,
@@ -222,8 +230,8 @@ fn delete_removes_certs_and_sessions() {
     let b = add_profile(&conn, "bob");
     add_cert(&conn, a, "01");
     add_cert(&conn, b, "02");
-    session_open(&conn, 1, 7, a, "01", None, 10).unwrap();
-    session_open(&conn, 1, 8, b, "02", None, 10).unwrap();
+    session_open(&conn, key(1, 7), a, "01", None, 10).unwrap();
+    session_open(&conn, key(1, 8), b, "02", None, 10).unwrap();
     profile_delete(&conn, a).unwrap();
     assert!(profile_by_id(&conn, a).unwrap().is_none());
     assert!(cert_lookup(&conn, "01", "fp01").unwrap().is_none());
@@ -293,9 +301,9 @@ fn superseded_cert_loses_keys() {
 fn session_lifecycle() {
     let conn = open_in_memory().unwrap();
     let a = add_profile(&conn, "alice");
-    session_open(&conn, 1, 7, a, "01", Some("198.51.100.1:5000"), 10).unwrap();
-    session_established(&conn, 1, 7, Some("10.13.20.2"), None).unwrap();
-    sessions_bytes(&conn, 1, &[(7, 100, 200), (8, 1, 1)]).unwrap();
+    session_open(&conn, key(1, 7), a, "01", Some("198.51.100.1:5000"), 10).unwrap();
+    session_established(&conn, key(1, 7), Some("10.13.20.2"), None).unwrap();
+    sessions_bytes(&conn, 1, &[(7, bytes(100, 200)), (8, bytes(1, 1))]).unwrap();
     let open = sessions_open(&conn, Some(a), None).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].vpn_ip.as_deref(), Some("10.13.20.2"));
@@ -305,8 +313,8 @@ fn session_lifecycle() {
         assert_eq!(sessions_open_total(&conn, run_id).unwrap(), n);
     }
     // A disconnect for an unknown CID (a denied client) does nothing.
-    assert!(!session_close(&conn, 1, 8, 20, None).unwrap());
-    assert!(session_close(&conn, 1, 7, 20, Some((300, 400))).unwrap());
+    assert!(!session_close(&conn, key(1, 8), 20, None).unwrap());
+    assert!(session_close(&conn, key(1, 7), 20, Some(bytes(300, 400))).unwrap());
     assert!(sessions_open(&conn, None, None).unwrap().is_empty());
     assert!(sessions_open_count(&conn).unwrap().is_empty());
     assert_eq!(sessions_open_total(&conn, Some(1)).unwrap(), 0);
@@ -315,7 +323,7 @@ fn session_lifecycle() {
         300
     );
     // A late sample does not change the final byte counts.
-    sessions_bytes(&conn, 1, &[(7, 1, 1)]).unwrap();
+    sessions_bytes(&conn, 1, &[(7, bytes(1, 1))]).unwrap();
     assert_eq!(
         session_by_id(&conn, open[0].id).unwrap().unwrap().bytes_in,
         300

@@ -14,7 +14,7 @@ use super::{
     COUNTS_WINDOW, Daemon, KILL_TIMEOUT, MGMT_CONNECT_TIMEOUT, MGMT_WRITE_TIMEOUT, RUN_ID_KEY,
     STOP_TIMEOUT,
 };
-use crate::db::{self, DbWorker};
+use crate::db::{self, Bytes, DbWorker};
 use crate::error::fatal;
 use crate::mgmt::{self, Message};
 use crate::openvpn::{self, DcoState};
@@ -34,8 +34,8 @@ pub(super) struct Run {
     pub server_ip: Ipv4Addr,
     /// Expiry of the server certificate that OpenVPN uses.
     pub server_not_after: i64,
-    /// Byte counts (received, sent) by CID that are not in the DB yet.
-    counts: HashMap<u64, (u64, u64)>,
+    /// Byte counts by CID that are not in the DB yet.
+    counts: HashMap<u64, Bytes>,
     /// Time to store `counts`. `None` if there are no counts.
     pub counts_due: Option<tokio::time::Instant>,
 }
@@ -48,24 +48,21 @@ impl Run {
 
     /// Collect the byte counts of a client. They are due a short time after
     /// the first ones.
-    pub fn add_counts(&mut self, cid: u64, bytes: (u64, u64)) {
+    pub fn add_counts(&mut self, cid: u64, bytes: Bytes) {
         self.counts.insert(cid, bytes);
         self.counts_due
             .get_or_insert_with(|| tokio::time::Instant::now() + COUNTS_WINDOW);
     }
 
     /// Take the collected byte counts of one client.
-    pub fn take_client_counts(&mut self, cid: u64) -> Option<(u64, u64)> {
+    pub fn take_client_counts(&mut self, cid: u64) -> Option<Bytes> {
         self.counts.remove(&cid)
     }
 
     /// Take the collected byte counts of all clients.
-    pub fn take_counts(&mut self) -> Vec<db::ByteCount> {
+    pub fn take_counts(&mut self) -> Vec<(u64, Bytes)> {
         self.counts_due = None;
-        self.counts
-            .drain()
-            .map(|(cid, (bytes_in, bytes_out))| (cid, bytes_in, bytes_out))
-            .collect()
+        self.counts.drain().collect()
     }
 
     /// Stop OpenVPN. With `graceful`, ask it through the management
