@@ -1,5 +1,5 @@
-# Checks for each commit: format, lints, tests, shell scripts, workflows and
-# the ohmyrust audit. pr.yml and main.yml call this workflow.
+# Checks for each commit: format, lints, tests, coverage, shell scripts,
+# workflows and the ohmyrust audit. pr.yml and main.yml call this workflow.
 name: ci
 
 on:
@@ -37,7 +37,24 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      # Examine each new version before you change these values. The SHA-256 is
+      # the digest of the release asset.
+      - name: Install cargo-llvm-cov
+        working-directory: ${{ runner.temp }}
+        env:
+          LLVM_COV_VERSION: 0.9.4
+          LLVM_COV_SHA256: d01fe75620737e7319bedcee93cd3a44d312ed0c0702cff6d4ea3e1a1f98b482
+        run: |
+          curl -fsSLo cargo-llvm-cov.tar.gz \
+            "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${LLVM_COV_VERSION}/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$LLVM_COV_SHA256  cargo-llvm-cov.tar.gz" | sha256sum -c -
+          mkdir -p bin
+          tar -xzf cargo-llvm-cov.tar.gz -C bin cargo-llvm-cov
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Install llvm-tools
+        run: rustup component add llvm-tools
+      - name: Run the tests and examine the coverage
+        run: .github/scripts/coverage.sh
 
   shell:
     name: shell
