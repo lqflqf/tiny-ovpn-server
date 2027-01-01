@@ -47,22 +47,12 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
-          # The files that change the image. pr.yml has the same list, and also
-          # the test files.
-          IMAGE_INPUTS: '^(Dockerfile|\.dockerignore|Cargo\.toml|Cargo\.lock|src/|docker/)'
         run: |
           if [ "$EVENT" = workflow_dispatch ] || [ -z "${BEFORE//0/}" ]; then
             echo "image=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # --no-renames: a moved file counts at its old and its new path.
-          files=$(git diff --no-renames --name-only "$BEFORE" "$GITHUB_SHA")
-          printf '%s\n' "$files"
-          if grep -qE "$IMAGE_INPUTS" <<<"$files"; then
-            echo "image=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "image=false" >> "$GITHUB_OUTPUT"
-          fi
+          .github/scripts/image-changed.sh "$BEFORE..$GITHUB_SHA"
 
   version:
     needs: [ci, changes]

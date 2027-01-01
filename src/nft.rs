@@ -16,6 +16,7 @@ pub async fn apply(nft: &str, subnet: Subnet, mtu: Mtu) -> Result<()> {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("cannot run {nft}"))?;
     if let Some(mut stdin) = child.stdin.take() {

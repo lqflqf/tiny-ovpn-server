@@ -3,14 +3,16 @@
 
 use std::os::fd::FromRawFd;
 
-use anyhow::Result;
-use tracing::{info, warn};
+use anyhow::{Context, Result};
+use tokio::net::UnixListener;
+use tracing::{error, info, warn};
 
 use crate::db::{self, DbWorker};
+use crate::dnsmasq::ServiceState;
 use crate::error::fatal;
-use crate::fsutil;
 use crate::paths::Paths;
-use crate::pki;
+use crate::settings::Upstreams;
+use crate::{control, dnsmasq, fsutil, logging, pki, publicip, settings};
 
 /// Stop with a fatal error if the runtime directory is missing or is not a
 /// tmpfs. Then set its mode to 0700.
@@ -35,6 +37,25 @@ pub(super) fn check_run_dir(paths: &Paths) -> Result<()> {
     fsutil::ensure_dir(dir, 0o700).map_err(|e| fatal(format!("{e:#}")))
 }
 
+/// Find the value of `server.public_host` for a new DB: the public IPv4
+/// address from icanhazip.com. This can take some seconds and blocks the
+/// thread.
+pub(super) fn detect_public_host() -> Option<String> {
+    match publicip::detect() {
+        Ok(ip) => {
+            info!(%ip, "public IPv4 address found");
+            Some(ip.to_string())
+        }
+        Err(e) => {
+            warn!(
+                "cannot find the public IPv4 address: {e:#}. \
+                 Set it with `tovpn config set server.public_host HOST`"
+            );
+            None
+        }
+    }
+}
+
 /// Make the CA, the server certificate and the tls-crypt-v2 server key if
 /// the DB has no PKI.
 pub(super) async fn init_pki(db: &DbWorker, paths: &Paths, bin: &str) -> Result<()> {
@@ -57,6 +78,52 @@ pub(super) async fn init_pki(db: &DbWorker, paths: &Paths, bin: &str) -> Result<
     db.call(move |c| db::pki_insert(c, &row))
         .await
         .map_err(|e| fatal(format!("cannot store the PKI: {e:#}")))
+}
+
+/// Make the control socket, then apply the settings that the daemon applies at
+/// once: the log level and the upstream DNS servers.
+///
+/// The sequence is important. If the CLI changes a setting before this reads
+/// it, the new value applies. If the CLI changes it later, the socket exists,
+/// and the daemon gets the request when it accepts the connections. This step
+/// must be short, because the CLI waits.
+pub(super) async fn listen_and_apply(
+    db: &DbWorker,
+    paths: &Paths,
+    log: &logging::Handle,
+    dnsmasq: &dnsmasq::Control,
+) -> Result<UnixListener> {
+    let listener = control::listen(&paths.ctl_sock())?;
+    let (level, upstreams) = db
+        .call(|c| {
+            Ok((
+                db::get_setting(c, settings::LOG_LEVEL)?,
+                db::get_setting(c, settings::DNS_UPSTREAMS)?,
+            ))
+        })
+        .await?;
+    if let Err(e) = log.set_level(&level) {
+        warn!("{e:#}");
+    }
+    // Only a manual change of the DB can make this value invalid. The VPN
+    // continues without DNS, and the user can set a correct value.
+    let upstreams = Upstreams::parse(&upstreams).unwrap_or_else(|reason| {
+        error!(
+            "invalid value of {key} '{upstreams}': {reason}. DNS in the tunnel does not work. \
+             Set a correct value with `tovpn config set {key} IP,IP`",
+            key = settings::DNS_UPSTREAMS
+        );
+        Upstreams::default()
+    });
+    dnsmasq::write_servers(paths, &upstreams).context("cannot write the dnsmasq servers file")?;
+    // If only the daemon starts again, for example after a crash, dnsmasq
+    // continues to run with the old servers.
+    if dnsmasq.state().await == ServiceState::Up
+        && let Err(e) = dnsmasq.reload().await
+    {
+        warn!("cannot tell dnsmasq to read the DNS servers: {e:#}");
+    }
+    Ok(listener)
 }
 
 /// Tell s6 that the daemon is ready.

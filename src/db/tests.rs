@@ -1,4 +1,5 @@
 use super::*;
+use crate::settings;
 
 fn add_profile(conn: &Connection, name: &str) -> i64 {
     profile_insert(
@@ -11,6 +12,14 @@ fn add_profile(conn: &Connection, name: &str) -> i64 {
         },
     )
     .unwrap()
+}
+
+fn key(run_id: i64, cid: u64) -> SessionKey {
+    SessionKey { run_id, cid }
+}
+
+fn bytes(received: u64, sent: u64) -> Bytes {
+    Bytes { received, sent }
 }
 
 fn add_cert(conn: &Connection, profile_id: i64, serial: &str) {
@@ -52,14 +61,14 @@ fn settings_are_seeded_and_validated() {
 fn new_db_gets_the_public_host() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("data").join("tovpn.db");
-    let conn = open_with(&path, &[], || Some("203.0.113.7".into()))
+    let conn = open(&path, &[], || Some("203.0.113.7".into()))
         .unwrap()
         .conn;
     set_setting(&conn, settings::PUBLIC_HOST, "vpn.example.com").unwrap();
     drop(conn);
 
     // An existing DB does not ask again and keeps the found default.
-    let conn = open_with(&path, &[], || panic!("detect called for an existing DB"))
+    let conn = open(&path, &[], || panic!("detect called for an existing DB"))
         .unwrap()
         .conn;
     assert_eq!(
@@ -86,7 +95,7 @@ fn new_db_gets_the_public_host() {
 fn public_host_is_found_before_the_schema_is_written() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tovpn.db");
-    let conn = open_with(&path, &[], || {
+    let conn = open(&path, &[], || {
         // Another connection sees no schema yet, so a stop here leaves version 0.
         let other = Connection::open(&path).unwrap();
         assert_eq!(schema_version(&other).unwrap(), 0);
@@ -108,7 +117,7 @@ fn seeds_apply_only_to_a_new_db() {
         (settings::PUBLIC_HOST, "vpn.example.com".to_string()),
         (settings::UDP_PORT, "51820".to_string()),
     ];
-    let opened = open_with(&path, &seeds, || panic!("detect called with a seeded host")).unwrap();
+    let opened = open(&path, &seeds, || panic!("detect called with a seeded host")).unwrap();
     assert!(opened.created);
     let conn = opened.conn;
     assert_eq!(get_setting(&conn, settings::UDP_PORT).unwrap(), "51820");
@@ -121,7 +130,7 @@ fn seeds_apply_only_to_a_new_db() {
     drop(conn);
 
     let seeds = [(settings::UDP_PORT, "4000".to_string())];
-    let opened = open_with(&path, &seeds, || None).unwrap();
+    let opened = open(&path, &seeds, || None).unwrap();
     assert!(!opened.created);
     assert_eq!(
         get_setting(&opened.conn, settings::UDP_PORT).unwrap(),
@@ -158,7 +167,7 @@ fn unknown_schema_version_is_rejected() {
     conn.pragma_update(None, "user_version", 99).unwrap();
     drop(conn);
 
-    let err = open_with(&path, &[], || None).unwrap_err().to_string();
+    let err = open(&path, &[], || None).unwrap_err().to_string();
     assert!(err.contains("not supported"), "{err}");
     let err = open_existing(&path).unwrap_err().to_string();
     assert!(err.contains("not supported"), "{err}");
@@ -178,7 +187,7 @@ fn open_existing_does_not_make_the_db() {
     assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
 
     let made = dir.path().join("tovpn.db");
-    drop(open_with(&made, &[], || None).unwrap());
+    drop(open(&made, &[], || None).unwrap());
     let conn = open_existing(&made).unwrap();
     assert_eq!(get_setting(&conn, settings::TCP_PORT).unwrap(), "443");
 }
@@ -186,7 +195,7 @@ fn open_existing_does_not_make_the_db() {
 #[test]
 fn new_db_without_public_host() {
     let dir = tempfile::tempdir().unwrap();
-    let conn = open_with(&dir.path().join("tovpn.db"), &[], || None)
+    let conn = open(&dir.path().join("tovpn.db"), &[], || None)
         .unwrap()
         .conn;
     assert_eq!(get_setting(&conn, settings::PUBLIC_HOST).unwrap(), "");
@@ -222,8 +231,8 @@ fn delete_removes_certs_and_sessions() {
     let b = add_profile(&conn, "bob");
     add_cert(&conn, a, "01");
     add_cert(&conn, b, "02");
-    session_open(&conn, 1, 7, a, "01", None, 10).unwrap();
-    session_open(&conn, 1, 8, b, "02", None, 10).unwrap();
+    session_open(&conn, key(1, 7), a, "01", None, 10).unwrap();
+    session_open(&conn, key(1, 8), b, "02", None, 10).unwrap();
     profile_delete(&conn, a).unwrap();
     assert!(profile_by_id(&conn, a).unwrap().is_none());
     assert!(cert_lookup(&conn, "01", "fp01").unwrap().is_none());
@@ -293,25 +302,29 @@ fn superseded_cert_loses_keys() {
 fn session_lifecycle() {
     let conn = open_in_memory().unwrap();
     let a = add_profile(&conn, "alice");
-    session_open(&conn, 1, 7, a, "01", Some("198.51.100.1:5000"), 10).unwrap();
-    session_established(&conn, 1, 7, Some("10.13.20.2"), None).unwrap();
-    sessions_bytes(&conn, 1, &[(7, 100, 200), (8, 1, 1)]).unwrap();
+    session_open(&conn, key(1, 7), a, "01", Some("198.51.100.1:5000"), 10).unwrap();
+    session_established(&conn, key(1, 7), Some("10.13.20.2"), None).unwrap();
+    sessions_bytes(&conn, 1, &[(7, bytes(100, 200)), (8, bytes(1, 1))]).unwrap();
     let open = sessions_open(&conn, Some(a), None).unwrap();
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].vpn_ip.as_deref(), Some("10.13.20.2"));
     assert_eq!(open[0].profile_name, "alice");
     assert_eq!(sessions_open_count(&conn).unwrap().get(&a), Some(&1));
+    for (run_id, n) in [(Some(1), 1), (Some(2), 0), (None, 0)] {
+        assert_eq!(sessions_open_total(&conn, run_id).unwrap(), n);
+    }
     // A disconnect for an unknown CID (a denied client) does nothing.
-    assert!(!session_close(&conn, 1, 8, 20, None).unwrap());
-    assert!(session_close(&conn, 1, 7, 20, Some((300, 400))).unwrap());
+    assert!(!session_close(&conn, key(1, 8), 20, None).unwrap());
+    assert!(session_close(&conn, key(1, 7), 20, Some(bytes(300, 400))).unwrap());
     assert!(sessions_open(&conn, None, None).unwrap().is_empty());
     assert!(sessions_open_count(&conn).unwrap().is_empty());
+    assert_eq!(sessions_open_total(&conn, Some(1)).unwrap(), 0);
     assert_eq!(
         session_by_id(&conn, open[0].id).unwrap().unwrap().bytes_in,
         300
     );
     // A late sample does not change the final byte counts.
-    sessions_bytes(&conn, 1, &[(7, 1, 1)]).unwrap();
+    sessions_bytes(&conn, 1, &[(7, bytes(1, 1))]).unwrap();
     assert_eq!(
         session_by_id(&conn, open[0].id).unwrap().unwrap().bytes_in,
         300
@@ -351,7 +364,7 @@ fn profile_status_is_lowercase_text() {
 fn checkpoint_reports_a_busy_db() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tovpn.db");
-    let conn = open_with(&path, &[], || None).unwrap().conn;
+    let conn = open(&path, &[], || None).unwrap().conn;
     let wal = dir.path().join("tovpn.db-wal");
     let reader = open_existing(&path).unwrap();
     let tx = reader.unchecked_transaction().unwrap();

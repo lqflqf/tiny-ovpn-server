@@ -7,8 +7,8 @@ use std::net::Ipv4Addr;
 use zeroize::Zeroizing;
 
 use crate::paths::Paths;
-use crate::settings::{Mtu, Subnet};
-use crate::{DATA_CIPHERS, LISTEN_PORT, MAX_CLIENTS, SERVER_CN, TUN_DEV};
+use crate::settings::{CIPHERS, Mtu, Subnet};
+use crate::{LISTEN_PORT, MAX_CLIENTS, SERVER_CN, TUN_DEV};
 
 /// Name of the nftables table.
 pub const NFT_TABLE: &str = "tovpn";
@@ -53,7 +53,7 @@ pub fn server_conf(paths: &Paths, disable_dco: bool, subnet: Subnet, mtu: Mtu) -
         "tls-crypt-v2 {} allow-noncookie",
         p(paths.tls_crypt_v2_server_key())
     ));
-    line(format!("data-ciphers {DATA_CIPHERS}"));
+    line(format!("data-ciphers {}", CIPHERS.join(":")));
     line(format!("management {} unix", p(paths.mgmt_sock())));
     line("management-hold".into());
     line("management-client-auth".into());
@@ -334,14 +334,11 @@ mod tests {
         assert!(rules.contains("maxseg size set 1360"));
     }
 
-    /// Run with `TOVPN_TEST_NFT=1` in a private network namespace:
+    /// Run in a private network namespace:
     /// `unshare -n cargo test -- --ignored nft_syntax`.
     #[test]
     #[ignore = "needs nft and CAP_NET_ADMIN"]
     fn nft_syntax_is_accepted_by_nft() {
-        if std::env::var_os("TOVPN_TEST_NFT").is_none() {
-            return;
-        }
         use std::io::Write;
         let mut child = std::process::Command::new("nft")
             .args(["-c", "-f", "-"])

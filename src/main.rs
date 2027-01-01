@@ -164,7 +164,7 @@ fn main() -> ExitCode {
         Command::Serve { notify_fd } => serve(notify_fd, logging::init()),
         Command::Cleanup => {
             logging::init();
-            match daemon::cleanup(&Paths::from_env()) {
+            match daemon::cleanup(&Paths::production()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     tracing::error!("{e:#}");
@@ -196,7 +196,7 @@ fn client(cmd: impl Future<Output = anyhow::Result<ExitCode>>) -> ExitCode {
 }
 
 async fn config(command: ConfigCommand) -> anyhow::Result<ExitCode> {
-    let paths = Paths::from_env();
+    let paths = Paths::production();
     let conn = cli::open_db(&paths)?;
     let (key, value) = match command {
         ConfigCommand::List => {
@@ -233,7 +233,7 @@ async fn config(command: ConfigCommand) -> anyhow::Result<ExitCode> {
 }
 
 async fn server(command: ServerCommand) -> anyhow::Result<ExitCode> {
-    let paths = Paths::from_env();
+    let paths = Paths::production();
     match command {
         ServerCommand::Restart => {
             cli::server_restart(&paths).await?;
@@ -257,7 +257,7 @@ async fn server(command: ServerCommand) -> anyhow::Result<ExitCode> {
 }
 
 async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
-    let paths = Paths::from_env();
+    let paths = Paths::production();
     let text = match command {
         ProfileCommand::Add {
             name,
@@ -282,13 +282,7 @@ async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
                     out.flush()?;
                     return Ok(ExitCode::SUCCESS);
                 }
-                Some(path) => {
-                    let path =
-                        path.unwrap_or_else(|| PathBuf::from(export_file_name(&p.name, protocol)));
-                    fsutil::set_umask(0o077);
-                    fsutil::atomic_write(&path, conf.as_bytes(), 0o600)?;
-                    format!("Profile {id} ({}) written to {}\n", p.name, path.display())
-                }
+                Some(path) => cli::write_export(&p, &conf, protocol, path)?,
             }
         }
         ProfileCommand::Renew { id, expires } => {
@@ -311,18 +305,8 @@ async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Default file name of `profile export -o`. A TCP profile gets its own
-/// name, so that it does not replace the UDP profile. Profile names cannot
-/// contain `+`, so the TCP name cannot be the name of a different profile.
-fn export_file_name(name: &str, protocol: Protocol) -> String {
-    match protocol {
-        Protocol::Udp => format!("{name}.ovpn"),
-        Protocol::Tcp => format!("{name}+tcp.ovpn"),
-    }
-}
-
 async fn session(command: SessionCommand) -> anyhow::Result<ExitCode> {
-    let paths = Paths::from_env();
+    let paths = Paths::production();
     let text = match command {
         SessionCommand::List { profile } => cli::session_list(&paths, profile).await?,
         SessionCommand::Kill { id } => cli::session_kill(&paths, id).await?,
@@ -336,8 +320,9 @@ fn now() -> i64 {
 }
 
 fn serve(notify_fd: Option<i32>, log: logging::Handle) -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+    // One thread is sufficient: the daemon mostly waits, and the DB has its own
+    // thread. Slow work on this thread stops all tasks, so use `spawn_blocking`.
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
@@ -501,8 +486,6 @@ mod tests {
             export(&["profile", "export", "7", "--tcp", "-o", "a.ovpn"]),
             (Some(Some(PathBuf::from("a.ovpn"))), true)
         );
-        assert_eq!(export_file_name("alice", Protocol::Udp), "alice.ovpn");
-        assert_eq!(export_file_name("alice", Protocol::Tcp), "alice+tcp.ovpn");
     }
 
     #[test]

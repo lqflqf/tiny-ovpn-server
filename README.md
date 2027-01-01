@@ -62,9 +62,9 @@ The values are almost the same with DCO and with tun:
 
 - I selected Rust, not Go, for `tovpn` to keep the memory use low. Rust does
   not need a garbage collector or a large runtime.
-- `tovpn` is the daemon and the CLI. The daemon has 4 threads and less than
-  1 MB of heap and stack. The remaining RSS is the program file. A CLI
-  command starts, does its work and stops.
+- `tovpn` is the daemon and the CLI. When idle, the daemon has 2 threads
+  and less than 1 MB of heap and stack. The remaining RSS is the program
+  file. A CLI command starts, does its work and stops.
 - SQLite runs in the `tovpn` process. There is no database server, no web
   server and no script interpreter.
 - One OpenVPN process serves UDP and TCP. Each client adds approximately
@@ -166,7 +166,8 @@ docker run -d --name tiny-ovpn-server --restart unless-stopped \
 ```
 
 `TOVPN_SERVER_PUBLIC_HOST` is optional. Without it, the daemon gets the public
-IPv4 address from `https://ifconfig.me/ip` on the first start.
+IPv4 address from `https://ipv4.icanhazip.com` on the first start. It does not
+use a proxy for this. If the host needs a proxy, set the variable.
 
 ### Requirements
 
@@ -197,6 +198,11 @@ docker compose exec tiny-ovpn-server tovpn server backup
 The backup is one file, `./data/tovpn-backup-<time>.db`. Move it to a
 different disk. As an alternative, stop the container and copy all of
 `./data`.
+
+If you stop a backup before it is complete, its temporary file
+`.tovpn-backup-<id>.tmp` can stay. It contains private keys. The next backup to
+the same directory deletes it. In `./data`, the next start of the server also
+deletes it.
 
 To restore a backup:
 
@@ -238,7 +244,7 @@ tovpn config reset <key>          # set the default again
 
 | Key | Default | Use | Applies |
 |---|---|---|---|
-| `server.public_host` | IPv4 from ifconfig.me | Host name or IPv4 address in exported profiles | Next export |
+| `server.public_host` | IPv4 from icanhazip.com | Host name or IPv4 address in exported profiles | Next export |
 | `server.udp_port` | `443` | Host UDP port in exported profiles | Next export |
 | `server.tcp_port` | `443` | Host TCP port in exported profiles | Next export |
 | `server.data_cipher` | `AES-128-GCM` | Preferred cipher: `AES-128-GCM`, `AES-256-GCM` or `CHACHA20-POLY1305` | New connections |
@@ -262,7 +268,8 @@ tovpn config reset <key>          # set the default again
   change needs no new export.
 - If the daemon does not run, `config set` saves the value for the next
   start.
-- `TOVPN_DATA_DIR` (default `/data`) is the directory of `tovpn.db`.
+- The database is always `/data/tovpn.db` in the container. To keep it in a
+  different location on the host, change the volume that you mount at `/data`.
 
 ### First values from the environment
 
@@ -272,6 +279,8 @@ setting. `<KEY>` is the key in upper case with `_` for `.`, for example
 
 - The daemon checks the variables at each start. An invalid value stops the
   container with exit code 100. An empty variable is ignored.
+- If a `TOVPN_` variable is unknown, the daemon ignores it and the log shows a
+  warning. Examine the name for typing errors.
 - After the first start, the variables do not change the settings, and the
   log tells you. Use `tovpn config set`.
 - `config reset` sets the built-in default, not the variable value. The

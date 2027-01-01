@@ -7,13 +7,14 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::db::Profile;
 use crate::dnsmasq::ServiceState;
@@ -93,7 +94,7 @@ pub struct StatusInfo {
     /// True if dnsmasq listens on the tunnel address of the server.
     pub dns_listening: bool,
     /// Number of open sessions.
-    pub sessions: usize,
+    pub sessions: i64,
     /// Expiry of the server certificate that OpenVPN uses. If OpenVPN does
     /// not run, the expiry of the certificate in the DB.
     pub server_cert_not_after: i64,
@@ -154,6 +155,34 @@ pub struct Incoming {
     pub reply: oneshot::Sender<Response>,
 }
 
+/// The number of requests whose response is not on the socket yet.
+#[derive(Debug, Clone, Default)]
+pub struct OpenReplies(Arc<watch::Sender<usize>>);
+
+impl OpenReplies {
+    /// Count a request until the guard is dropped.
+    fn open(&self) -> ReplyGuard {
+        self.0.send_modify(|n| *n += 1);
+        ReplyGuard(self.clone())
+    }
+
+    /// Wait until all responses are written. The tasks that write them stop
+    /// with the runtime, so the daemon must wait before it stops.
+    pub async fn wait_written(&self) {
+        if self.0.subscribe().wait_for(|n| *n == 0).await.is_err() {
+            tracing::debug!("the reply counter is closed");
+        }
+    }
+}
+
+struct ReplyGuard(OpenReplies);
+
+impl Drop for ReplyGuard {
+    fn drop(&mut self) {
+        self.0.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
 /// Bind the control socket. A stale socket file is deleted first.
 pub fn listen(path: &Path) -> Result<UnixListener> {
     crate::fsutil::remove_if_exists(path)?;
@@ -165,18 +194,24 @@ pub fn listen(path: &Path) -> Result<UnixListener> {
 }
 
 /// Accept connections and send each request to `tx`.
-pub fn serve(listener: UnixListener, tx: mpsc::Sender<Incoming>) {
-    serve_with(listener, tx, READ_TIMEOUT);
+pub fn serve(listener: UnixListener, tx: mpsc::Sender<Incoming>) -> OpenReplies {
+    serve_with(listener, tx, READ_TIMEOUT)
 }
 
-fn serve_with(listener: UnixListener, tx: mpsc::Sender<Incoming>, read_timeout: Duration) {
+fn serve_with(
+    listener: UnixListener,
+    tx: mpsc::Sender<Incoming>,
+    read_timeout: Duration,
+) -> OpenReplies {
+    let replies = OpenReplies::default();
+    let open = replies.clone();
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
-                    let tx = tx.clone();
+                    let (tx, open) = (tx.clone(), open.clone());
                     tokio::spawn(async move {
-                        if let Err(e) = handle(stream, tx, read_timeout).await {
+                        if let Err(e) = handle(stream, tx, &open, read_timeout).await {
                             tracing::debug!("control connection error: {e:#}");
                         }
                     });
@@ -188,11 +223,13 @@ fn serve_with(listener: UnixListener, tx: mpsc::Sender<Incoming>, read_timeout: 
             }
         }
     });
+    replies
 }
 
 async fn handle(
     stream: UnixStream,
     tx: mpsc::Sender<Incoming>,
+    replies: &OpenReplies,
     read_timeout: Duration,
 ) -> Result<()> {
     let (read, mut write) = stream.into_split();
@@ -201,6 +238,7 @@ async fn handle(
     tokio::time::timeout(read_timeout, reader.read_line(&mut line))
         .await
         .context("the client did not send a request in time")??;
+    let _open = replies.open();
     let response = match serde_json::from_str::<Request>(line.trim()) {
         Ok(request) => {
             let (reply, rx) = oneshot::channel();

@@ -13,11 +13,11 @@ use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::mpsc;
 
-/// Kind of a `>CLIENT:` notification.
+/// Kind of a `>CLIENT:` notification. CONNECT and REAUTH have a key ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientEventKind {
-    Connect,
-    Reauth,
+    Connect { kid: u64 },
+    Reauth { kid: u64 },
     Established,
     Disconnect,
 }
@@ -27,8 +27,6 @@ pub enum ClientEventKind {
 pub struct ClientEvent {
     pub kind: ClientEventKind,
     pub cid: u64,
-    /// Key ID. Only CONNECT and REAUTH have it.
-    pub kid: Option<u64>,
     pub env: HashMap<String, String>,
 }
 
@@ -121,35 +119,35 @@ impl Parser {
 }
 
 fn parse_client_header(rest: &str) -> Option<ClientEvent> {
-    let (kind, cid, kid) = parse_client_fields(rest)?;
+    let (kind, cid) = parse_client_fields(rest)?;
     Some(ClientEvent {
         kind,
         cid,
-        kid,
         env: HashMap::new(),
     })
 }
 
 /// Parse `KIND,CID[,KID]` of a `>CLIENT:` line. CONNECT and REAUTH have a KID.
-fn parse_client_fields(rest: &str) -> Option<(ClientEventKind, u64, Option<u64>)> {
+fn parse_client_fields(rest: &str) -> Option<(ClientEventKind, u64)> {
     // Work on bytes and trim only ASCII whitespace: the management interface
     // sends ASCII.
     let mut parts = rest.as_bytes().split(|b| *b == b',');
-    let kind = match parts.next()? {
-        b"CONNECT" => ClientEventKind::Connect,
-        b"REAUTH" => ClientEventKind::Reauth,
+    let name = parts.next()?;
+    let mut number = || -> Option<u64> {
+        std::str::from_utf8(parts.next()?.trim_ascii())
+            .ok()?
+            .parse()
+            .ok()
+    };
+    let cid = number()?;
+    let kind = match name {
+        b"CONNECT" => ClientEventKind::Connect { kid: number()? },
+        b"REAUTH" => ClientEventKind::Reauth { kid: number()? },
         b"ESTABLISHED" => ClientEventKind::Established,
         b"DISCONNECT" => ClientEventKind::Disconnect,
         _ => return None,
     };
-    let number =
-        |part: &[u8]| -> Option<u64> { std::str::from_utf8(part.trim_ascii()).ok()?.parse().ok() };
-    let cid = number(parts.next()?)?;
-    let kid = match kind {
-        ClientEventKind::Connect | ClientEventKind::Reauth => Some(number(parts.next()?)?),
-        _ => None,
-    };
-    Some((kind, cid, kid))
+    Some((kind, cid))
 }
 
 /// Quote a string for a management command.
@@ -203,23 +201,38 @@ pub fn cmd_client_auth_ciphers(cid: u64, kid: u64, data_ciphers: &str) -> Result
     ))
 }
 
-/// Command: deny a client. With `temporary`, clients 2.6 and later try again.
-// ohmyrust:allow RAW_BOOL_PARAM reason="the bool adds the TEMP keyword of client-deny, and the doc comment names it"
-pub fn cmd_client_deny(cid: u64, kid: u64, reason: &str, temporary: bool) -> String {
-    if temporary {
-        format!("client-deny {cid} {kid} {} \"TEMP\"", quote(reason))
-    } else {
-        format!("client-deny {cid} {kid} {}", quote(reason))
-    }
+/// How long a denied client stays denied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deny {
+    /// The client stops.
+    Permanent,
+    /// Clients 2.6 and later try again.
+    Temporary,
 }
 
-/// Command: disconnect a client. With `halt`, the client does not reconnect.
-// ohmyrust:allow RAW_BOOL_PARAM reason="the bool adds the HALT keyword of client-kill, and the doc comment names it"
-pub fn cmd_client_kill(cid: u64, halt: bool) -> String {
-    if halt {
-        format!("client-kill {cid} HALT")
-    } else {
-        format!("client-kill {cid}")
+/// Command: deny a client.
+pub fn cmd_client_deny(cid: u64, kid: u64, reason: &str, deny: Deny) -> String {
+    let suffix = match deny {
+        Deny::Permanent => "",
+        Deny::Temporary => " \"TEMP\"",
+    };
+    format!("client-deny {cid} {kid} {}{suffix}", quote(reason))
+}
+
+/// What a disconnected client does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kill {
+    /// The client stops.
+    Halt,
+    /// The client connects again.
+    Reconnect,
+}
+
+/// Command: disconnect a client.
+pub fn cmd_client_kill(cid: u64, kill: Kill) -> String {
+    match kill {
+        Kill::Halt => format!("client-kill {cid} HALT"),
+        Kill::Reconnect => format!("client-kill {cid}"),
     }
 }
 
@@ -349,8 +362,7 @@ mod tests {
         let Message::Client(ev) = &msgs[1] else {
             panic!("not a client event")
         };
-        assert_eq!(ev.kind, ClientEventKind::Connect);
-        assert_eq!((ev.cid, ev.kid), (3, Some(1)));
+        assert_eq!((ev.kind, ev.cid), (ClientEventKind::Connect { kid: 1 }, 3));
         assert_eq!(ev.env("tls_serial_hex_0"), Some("0a:1b"));
         assert_eq!(ev.env("untrusted_ip"), Some("198.51.100.7"));
         assert!(matches!(msgs[2], Message::Success(_)));
@@ -374,10 +386,7 @@ mod tests {
         let Message::Client(ev) = &msgs[1] else {
             panic!("not a client event")
         };
-        assert_eq!(
-            (ev.kind, ev.cid, ev.kid),
-            (ClientEventKind::Disconnect, 9, None)
-        );
+        assert_eq!((ev.kind, ev.cid), (ClientEventKind::Disconnect, 9));
         assert_eq!(
             msgs[2],
             Message::ByteCount {
@@ -410,20 +419,14 @@ mod tests {
         use ClientEventKind::*;
         assert_eq!(
             parse_client_fields("CONNECT,5,1"),
-            Some((Connect, 5, Some(1)))
+            Some((Connect { kid: 1 }, 5))
         );
         assert_eq!(
             parse_client_fields("REAUTH, 7 , 2"),
-            Some((Reauth, 7, Some(2)))
+            Some((Reauth { kid: 2 }, 7))
         );
-        assert_eq!(
-            parse_client_fields("ESTABLISHED,8"),
-            Some((Established, 8, None))
-        );
-        assert_eq!(
-            parse_client_fields("DISCONNECT,9"),
-            Some((Disconnect, 9, None))
-        );
+        assert_eq!(parse_client_fields("ESTABLISHED,8"), Some((Established, 8)));
+        assert_eq!(parse_client_fields("DISCONNECT,9"), Some((Disconnect, 9)));
         assert_eq!(parse_client_fields("CONNECT,5"), None);
         assert_eq!(parse_client_fields("CONNECT,x,1"), None);
         assert_eq!(parse_client_fields("ADDRESS,1,2"), None);
@@ -441,15 +444,15 @@ mod tests {
     fn commands_are_formatted() {
         assert_eq!(cmd_client_auth(1, 2), "client-auth-nt 1 2");
         assert_eq!(
-            cmd_client_deny(1, 2, "database timeout", true),
+            cmd_client_deny(1, 2, "database timeout", Deny::Temporary),
             "client-deny 1 2 \"database timeout\" \"TEMP\""
         );
         assert_eq!(
-            cmd_client_deny(1, 2, "a\"b", false),
+            cmd_client_deny(1, 2, "a\"b", Deny::Permanent),
             "client-deny 1 2 \"a\\\"b\""
         );
-        assert_eq!(cmd_client_kill(4, true), "client-kill 4 HALT");
-        assert_eq!(cmd_client_kill(4, false), "client-kill 4");
+        assert_eq!(cmd_client_kill(4, Kill::Halt), "client-kill 4 HALT");
+        assert_eq!(cmd_client_kill(4, Kill::Reconnect), "client-kill 4");
     }
 
     #[test]
@@ -516,10 +519,9 @@ mod tests {
     }
 
     /// No panic for all inputs up to 3 bytes, and for each kind followed by
-    /// short field text. A result has a KID only for CONNECT and REAUTH.
+    /// short field text.
     #[test]
     fn client_fields_all_short_inputs() {
-        use ClientEventKind::*;
         each_str(&all_bytes(), 3, |s| {
             assert_eq!(parse_client_fields(s), None)
         });
@@ -527,10 +529,7 @@ mod tests {
         for kind in ["CONNECT", "REAUTH", "ESTABLISHED", "DISCONNECT", "CONNEC"] {
             each_str(b"09, -+x\xc3\xa9", 5, |rest| {
                 match parse_client_fields(&format!("{kind}{rest}")) {
-                    Some((k, _, kid)) => {
-                        some += 1;
-                        assert_eq!(kid.is_some(), matches!(k, Connect | Reauth));
-                    }
+                    Some(_) => some += 1,
                     None => none += 1,
                 }
             });

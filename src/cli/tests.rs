@@ -1,5 +1,11 @@
+use super::format::format_bytes;
+use super::profile::{DaysError, days_from_str, export_file_name, format_change};
+use super::session::format_sessions;
 use super::*;
-use crate::control::Response;
+use crate::control::{ProfileChangeResult, Response, StatusInfo};
+use crate::db::Session;
+use crate::render::Protocol;
+use crate::{profiles, settings};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -171,6 +177,8 @@ async fn daemon_answers() {
         .unwrap_err();
     assert!(err.to_string().contains("s6-svc -h failed"));
     server_restart(&paths).await.unwrap();
+    let err = session_list(&paths, None).await.unwrap_err();
+    assert!(err.to_string().contains("invalid response"), "{err}");
 }
 
 /// A DB with a PKI and two profiles: 1 (`alice`, active) and 2 (`bob`, inactive).
@@ -184,7 +192,8 @@ fn profile_db() -> Connection {
     profiles::add_with_key(&c, &keys, &req, "TC2 KEY").unwrap();
     profiles::add_with_key(&c, &keys, &add_req("bob"), "T").unwrap();
     profiles::deactivate(&c, 2).unwrap();
-    db::session_open(&c, 1, 5, 1, "01", None, 0).unwrap();
+    let key = db::SessionKey { run_id: 1, cid: 5 };
+    db::session_open(&c, key, 1, "01", None, 0).unwrap();
     c
 }
 
@@ -273,7 +282,7 @@ fn profile_list_and_show() {
 
 #[test]
 fn export() {
-    use render::Protocol::{Tcp, Udp};
+    use Protocol::{Tcp, Udp};
     let c = profile_db();
     let err = profile_export(&c, 1, Udp).unwrap_err().to_string();
     assert!(err.contains("server.public_host is not set"), "{err}");
@@ -306,13 +315,33 @@ fn export() {
 }
 
 #[test]
+fn export_file() {
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(export_file_name("alice", Protocol::Udp), "alice.ovpn");
+    assert_eq!(export_file_name("alice", Protocol::Tcp), "alice+tcp.ovpn");
+    let c = profile_db();
+    let p = profiles::get(&c, 1).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.ovpn");
+    let text = write_export(&p, "CONF", Protocol::Udp, Some(path.clone())).unwrap();
+    assert_eq!(
+        text,
+        format!("Profile 1 (alice) written to {}\n", path.display())
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "CONF");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
 fn change_output() {
+    let result = |v| serde_json::from_value::<ProfileChangeResult>(v).unwrap();
     let p = json!({
         "id": 7, "name": "alice", "status": "active",
         "created_at": 0, "expires_at": 2_082_758_400, "deactivated_at": null, "note": null,
     });
-    let data = json!({"profile": p, "disconnected": 2});
-    let text = format_change(ProfileChange::Renew { expires_days: None }, data.clone()).unwrap();
+    let data = result(json!({"profile": p, "disconnected": 2}));
+    let text = format_change(ProfileChange::Renew { expires_days: None }, &data);
     assert!(
         text.starts_with(
             "Profile 7 (alice) renewed. It expires on 2036-01-01. \
@@ -321,22 +350,21 @@ fn change_output() {
         "{text}"
     );
     assert!(!text.contains("Warning"), "{text}");
-    let data = json!({"profile": p, "disconnected": 1});
-    let text = format_change(ProfileChange::Deactivate, data.clone()).unwrap();
+    let data = result(json!({"profile": p, "disconnected": 1}));
+    let text = format_change(ProfileChange::Deactivate, &data);
     assert!(
         text.contains("deactivated. The daemon sent a disconnect command to 1 session."),
         "{text}"
     );
     assert!(text.contains("tovpn profile activate 7"), "{text}");
-    let text = format_change(ProfileChange::Delete, data).unwrap();
+    let text = format_change(ProfileChange::Delete, &data);
     assert_eq!(text, "Profile 7 (alice) deleted.\n");
-    let data = json!({"profile": p, "disconnected": 0, "not_disconnected": 3});
-    let text = format_change(ProfileChange::Deactivate, data).unwrap();
+    let data = result(json!({"profile": p, "disconnected": 0, "not_disconnected": 3}));
+    let text = format_change(ProfileChange::Deactivate, &data);
     assert!(
         text.contains("Warning: the daemon cannot send a disconnect command to 3 sessions."),
         "{text}"
     );
-    assert!(format_change(ProfileChange::Activate, json!({})).is_err());
 }
 
 #[test]

@@ -3,6 +3,21 @@
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
+/// The OpenVPN run and the client ID of a session. OpenVPN uses the client IDs
+/// again in each run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionKey {
+    pub run_id: i64,
+    pub cid: u64,
+}
+
+/// Number of bytes that the server received from a client and sent to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bytes {
+    pub received: u64,
+    pub sent: u64,
+}
+
 /// A row of the `sessions` table, with the profile name.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Session {
@@ -44,8 +59,7 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
 
 pub fn session_open(
     conn: &Connection,
-    run_id: i64,
-    cid: u64,
+    key: SessionKey,
     profile_id: i64,
     cert_serial: &str,
     real_addr: Option<&str>,
@@ -55,44 +69,47 @@ pub fn session_open(
         "INSERT INTO sessions (run_id, mgmt_cid, profile_id, cert_serial, real_addr, connected_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT (run_id, mgmt_cid) DO NOTHING",
-        params![run_id, cid as i64, profile_id, cert_serial, real_addr, now],
+        params![
+            key.run_id,
+            key.cid as i64,
+            profile_id,
+            cert_serial,
+            real_addr,
+            now
+        ],
     )?;
     Ok(())
 }
 
 pub fn session_established(
     conn: &Connection,
-    run_id: i64,
-    cid: u64,
+    key: SessionKey,
     vpn_ip: Option<&str>,
     real_addr: Option<&str>,
 ) -> Result<()> {
     conn.execute(
         "UPDATE sessions SET vpn_ip = COALESCE(?3, vpn_ip), real_addr = COALESCE(?4, real_addr)
          WHERE run_id = ?1 AND mgmt_cid = ?2",
-        params![run_id, cid as i64, vpn_ip, real_addr],
+        params![key.run_id, key.cid as i64, vpn_ip, real_addr],
     )?;
     Ok(())
 }
 
-/// Byte counts of one session: the CID, the received bytes and the sent bytes.
-pub type ByteCount = (u64, u64, u64);
-
-/// Store the byte counts of open sessions in one transaction, so that the
+/// Store the byte counts of open sessions, with their CIDs, in one transaction, so that the
 /// counts of all clients need only one disk sync.
-pub fn sessions_bytes(conn: &Connection, run_id: i64, counts: &[ByteCount]) -> Result<()> {
+pub fn sessions_bytes(conn: &Connection, run_id: i64, counts: &[(u64, Bytes)]) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     {
         let mut stmt = tx.prepare(
             "UPDATE sessions SET bytes_in = ?3, bytes_out = ?4
              WHERE run_id = ?1 AND mgmt_cid = ?2 AND disconnected_at IS NULL",
         )?;
-        for &(cid, bytes_in, bytes_out) in counts {
+        for &(cid, bytes) in counts {
             stmt.execute(params![
                 run_id,
                 cid as i64,
-                bytes_in as i64,
-                bytes_out as i64
+                bytes.received as i64,
+                bytes.sent as i64
             ])?;
         }
     }
@@ -103,21 +120,20 @@ pub fn sessions_bytes(conn: &Connection, run_id: i64, counts: &[ByteCount]) -> R
 /// Close a session. Return false if there is no open session for this CID.
 pub fn session_close(
     conn: &Connection,
-    run_id: i64,
-    cid: u64,
+    key: SessionKey,
     now: i64,
-    bytes: Option<(u64, u64)>,
+    bytes: Option<Bytes>,
 ) -> Result<bool> {
     let n = conn.execute(
         "UPDATE sessions SET disconnected_at = ?3,
              bytes_in = COALESCE(?4, bytes_in), bytes_out = COALESCE(?5, bytes_out)
          WHERE run_id = ?1 AND mgmt_cid = ?2 AND disconnected_at IS NULL",
         params![
-            run_id,
-            cid as i64,
+            key.run_id,
+            key.cid as i64,
             now,
-            bytes.map(|b| b.0 as i64),
-            bytes.map(|b| b.1 as i64)
+            bytes.map(|b| b.received as i64),
+            bytes.map(|b| b.sent as i64)
         ],
     )?;
     Ok(n > 0)
@@ -145,6 +161,15 @@ pub fn sessions_open(
     ))?;
     let rows = stmt.query_map(params![profile_id, cert_serial], session_from_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Number of open sessions of an OpenVPN run. Without a run, there are none.
+pub fn sessions_open_total(conn: &Connection, run_id: Option<i64>) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE disconnected_at IS NULL AND run_id = ?1",
+        params![run_id],
+        |r| r.get(0),
+    )?)
 }
 
 /// Number of open sessions for each profile ID.

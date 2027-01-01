@@ -69,16 +69,13 @@ pub fn connect_decision(
     env: &HashMap<String, String>,
     now: i64,
 ) -> Result<(Decision, String)> {
-    let preferred = db::get_setting(conn, settings::DATA_CIPHER)?;
-    let ciphers = settings::data_ciphers(&preferred)
-        .with_context(|| format!("invalid value of {}", settings::DATA_CIPHER))?;
+    let ciphers = db::get_parsed(conn, settings::DATA_CIPHER, settings::data_ciphers)?;
     Ok((auth_decision(conn, env, now)?, ciphers))
 }
 
 /// A CONNECT event for the DB thread.
 pub(super) struct Connect {
-    pub run_id: i64,
-    pub cid: u64,
+    pub session: db::SessionKey,
     pub env: HashMap<String, String>,
     pub real: Option<String>,
     /// Time of the CONNECT event. The session starts at this time, also if
@@ -97,8 +94,7 @@ pub(super) fn connect_job(conn: &Connection, c: &Connect, now: i64) -> Result<(D
     {
         db::session_open(
             conn,
-            c.run_id,
-            c.cid,
+            c.session,
             *profile_id,
             serial,
             c.real.as_deref(),

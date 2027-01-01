@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// Default data directory.
-pub const DEFAULT_DATA_DIR: &str = "/data";
+/// Data directory in the container. The image user mounts a volume there.
+const DATA_DIR: &str = "/data";
 
 /// All paths that the daemon and the CLI use.
 #[derive(Debug, Clone)]
@@ -21,16 +21,12 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// Paths for production. Only `TOVPN_DATA_DIR` can change the data directory.
-    pub fn from_env() -> Self {
-        let data_dir = std::env::var_os("TOVPN_DATA_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR));
-        Self::with_roots(data_dir, Path::new("/run"))
+    /// Paths for production.
+    pub fn production() -> Self {
+        Self::with_roots(DATA_DIR, Path::new("/run"))
     }
 
-    /// Paths with a different `/run` root. Tests use this.
+    /// Paths with a different data directory and `/run` root. Tests use this.
     pub fn with_roots(data_dir: impl Into<PathBuf>, run_root: &Path) -> Self {
         Self {
             data_dir: data_dir.into(),

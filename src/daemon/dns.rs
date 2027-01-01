@@ -4,23 +4,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use super::Daemon;
-use crate::dnsmasq;
 
-/// A check that runs ([`dnsmasq::Control::ensure_listening`]). A drop cancels it.
+/// A check that runs ([`crate::dnsmasq::Control::ensure_listening`]). A drop cancels it.
 pub(super) type Check = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 impl Daemon {
-    pub(super) fn dnsmasq_control(&self) -> dnsmasq::Control {
-        dnsmasq::Control {
-            s6_svc: self.tools.s6_svc.clone(),
-            service: self.paths.dnsmasq_service.clone(),
-            proc_net: self.tools.proc_net.clone(),
-        }
-    }
-
     pub(super) fn dns_check(&self) -> Option<Check> {
-        let ip = self.server_ip?;
-        let dnsmasq = self.dnsmasq_control();
+        let ip = self.run.as_ref()?.server_ip;
+        let dnsmasq = self.tools.dnsmasq(&self.paths);
         let lock = Arc::clone(&self.settings_lock);
         Some(Box::pin(async move {
             let _applying = lock.lock().await;

@@ -1,7 +1,7 @@
 //! dnsmasq control through s6.
 
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -9,9 +9,10 @@ use tokio::process::Command;
 use tracing::{debug, error, info, warn};
 
 use crate::paths::Paths;
+use crate::settings::Upstreams;
 
 const DNS_PORT: u16 = 53;
-/// Maximum time of an `s6-svc` command.
+/// Maximum time of an `s6-svc` or `s6-svstat` command.
 const SVC_TIMEOUT: Duration = Duration::from_secs(2);
 /// After the start of the tunnel, dnsmasq listens in much less than this time.
 const SETTLE_TIME: Duration = Duration::from_secs(1);
@@ -28,9 +29,8 @@ pub fn write_conf(paths: &Paths) -> Result<()> {
 }
 
 /// Write the `servers` file (0644, not secret).
-pub fn write_servers(paths: &Paths, upstreams: &str) -> Result<()> {
-    let ips = crate::settings::parse_upstreams(upstreams);
-    let text = crate::render::dnsmasq_servers(&ips);
+pub fn write_servers(paths: &Paths, upstreams: &Upstreams) -> Result<()> {
+    let text = crate::render::dnsmasq_servers(upstreams.addrs());
     crate::fsutil::atomic_write(&paths.dnsmasq_servers(), text.as_bytes(), 0o644)
 }
 
@@ -39,6 +39,8 @@ pub fn write_servers(paths: &Paths, upstreams: &str) -> Result<()> {
 pub struct Control {
     /// The `s6-svc` program.
     pub s6_svc: String,
+    /// The `s6-svstat` program.
+    pub s6_svstat: String,
     /// The s6 service directory.
     pub service: PathBuf,
     /// The directory with the socket tables `udp` and `tcp`.
@@ -68,6 +70,27 @@ impl Control {
             );
         }
         Ok(())
+    }
+
+    /// The state of the service from `s6-svstat`. If there is no answer in
+    /// [`SVC_TIMEOUT`], the state is not known.
+    pub async fn state(&self) -> ServiceState {
+        let output = Command::new(&self.s6_svstat)
+            .args(["-o", "up"])
+            .arg(&self.service)
+            .kill_on_drop(true)
+            .output();
+        match tokio::time::timeout(SVC_TIMEOUT, output).await {
+            Ok(Ok(out)) => parse_state(out.status.success(), &out.stdout),
+            Ok(Err(e)) => {
+                debug!("cannot run s6-svstat: {e}");
+                ServiceState::Unknown
+            }
+            Err(_) => {
+                warn!("s6-svstat: timeout");
+                ServiceState::Unknown
+            }
+        }
     }
 
     /// True if a process listens on port 53 of `ip`, on UDP and on TCP.
@@ -155,19 +178,6 @@ impl std::fmt::Display for ServiceState {
             ServiceState::Down => "down",
             ServiceState::Unknown => "unknown",
         })
-    }
-}
-
-/// dnsmasq state from `s6-svstat`.
-pub async fn state(service: &Path) -> ServiceState {
-    match Command::new("s6-svstat")
-        .args(["-o", "up"])
-        .arg(service)
-        .output()
-        .await
-    {
-        Ok(out) => parse_state(out.status.success(), &out.stdout),
-        Err(_) => ServiceState::Unknown,
     }
 }
 

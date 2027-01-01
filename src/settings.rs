@@ -3,7 +3,13 @@
 //! All configuration is in the SQLite `settings` table. This module defines
 //! the keys, their default values and their validators.
 
+use std::ffi::OsString;
 use std::net::Ipv4Addr;
+
+use tracing::level_filters::LevelFilter;
+
+/// Prefix of the environment variables of the daemon.
+const ENV_PREFIX: &str = "TOVPN_";
 
 /// Type of a setting value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,15 +34,31 @@ impl ValueType {
 /// When a changed value applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Apply {
-    /// The daemon applies the value at once. `done` tells the user that the
-    /// value applies now.
-    Now { done: &'static str },
+    /// The daemon applies the value at once.
+    Now(Action),
     /// At the next OpenVPN start.
     NextStart,
     /// To new connections.
     NewConnections,
     /// At the next profile export.
     NextExport,
+}
+
+/// What the daemon does to apply a value at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    SetLogLevel,
+    ReloadDnsmasq,
+}
+
+impl Action {
+    /// Tell the user that the value applies now.
+    pub fn done(self) -> &'static str {
+        match self {
+            Action::SetLogLevel => "The daemon uses the new log level now.",
+            Action::ReloadDnsmasq => "dnsmasq uses the new DNS servers now.",
+        }
+    }
 }
 
 /// Definition of one setting.
@@ -100,9 +122,7 @@ pub const SETTINGS: &[SettingDef] = &[
         default: "1.1.1.1,1.0.0.1",
         value_type: ValueType::List,
         description: "IPv4 addresses of the upstream DNS servers that dnsmasq uses.",
-        apply: Apply::Now {
-            done: "dnsmasq uses the new DNS servers now.",
-        },
+        apply: Apply::Now(Action::ReloadDnsmasq),
         check: check_upstreams,
     },
     SettingDef {
@@ -126,19 +146,14 @@ pub const SETTINGS: &[SettingDef] = &[
         default: "info",
         value_type: ValueType::String,
         description: "Log level of the daemon: error, warn, info, debug or trace.",
-        apply: Apply::Now {
-            done: "The daemon uses the new log level now.",
-        },
+        apply: Apply::Now(Action::SetLogLevel),
         check: check_log_level,
     },
 ];
 
-/// Data ciphers that the server accepts, in the order of the fallback.
-/// `DATA_CIPHERS` in `lib.rs` has the same order.
+/// Data channel ciphers that the server accepts, in the order of the fallback.
+/// For each new client, the daemon sends the order from `server.data_cipher`.
 pub const CIPHERS: &[&str] = &["AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305"];
-
-/// Log levels that `log.level` accepts.
-pub const LOG_LEVELS: &[&str] = &["error", "warn", "info", "debug", "trace"];
 
 /// Maximum number of upstream DNS servers.
 const MAX_UPSTREAMS: usize = 8;
@@ -182,25 +197,7 @@ fn check_port(value: &str) -> Result<String, String> {
 }
 
 fn check_upstreams(value: &str) -> Result<String, String> {
-    let items: Vec<&str> = value
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if items.is_empty() {
-        return Err("give at least one IPv4 address".into());
-    }
-    if items.len() > MAX_UPSTREAMS {
-        return Err(format!("give at most {MAX_UPSTREAMS} addresses"));
-    }
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let ip: Ipv4Addr = item
-            .parse()
-            .map_err(|_| format!("'{item}' is not an IPv4 address"))?;
-        out.push(ip.to_string());
-    }
-    Ok(out.join(","))
+    Upstreams::parse(value).map(|u| u.to_string())
 }
 
 fn check_cipher(value: &str) -> Result<String, String> {
@@ -225,10 +222,62 @@ fn check_mtu(value: &str) -> Result<String, String> {
 
 fn check_log_level(value: &str) -> Result<String, String> {
     let v = value.to_ascii_lowercase();
-    if LOG_LEVELS.contains(&v.as_str()) {
-        Ok(v)
-    } else {
-        Err("use error, warn, info, debug or trace".into())
+    match parse_log_level(&v) {
+        Some(_) => Ok(v),
+        None => Err("use error, warn, info, debug or trace".into()),
+    }
+}
+
+/// Parse a `log.level` value in normal form.
+pub fn parse_log_level(value: &str) -> Option<LevelFilter> {
+    match value {
+        "error" => Some(LevelFilter::ERROR),
+        "warn" => Some(LevelFilter::WARN),
+        "info" => Some(LevelFilter::INFO),
+        "debug" => Some(LevelFilter::DEBUG),
+        "trace" => Some(LevelFilter::TRACE),
+        _ => None,
+    }
+}
+
+/// The upstream DNS servers (`dns.upstreams`). The default has no servers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Upstreams(Vec<Ipv4Addr>);
+
+impl Upstreams {
+    /// Parse a list of 1 to [`MAX_UPSTREAMS`] IPv4 addresses with `,` between
+    /// them. The error is the reason why the list is not valid.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let addrs = value
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse()
+                    .map_err(|_| format!("'{s}' is not an IPv4 address"))
+            })
+            .collect::<Result<Vec<Ipv4Addr>, String>>()?;
+        if addrs.is_empty() {
+            return Err("give at least one IPv4 address".into());
+        }
+        if addrs.len() > MAX_UPSTREAMS {
+            return Err(format!("give at most {MAX_UPSTREAMS} addresses"));
+        }
+        Ok(Self(addrs))
+    }
+
+    pub fn addrs(&self) -> &[Ipv4Addr] {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Upstreams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, ip) in self.0.iter().enumerate() {
+            let separator = if i == 0 { "" } else { "," };
+            write!(f, "{separator}{ip}")?;
+        }
+        Ok(())
     }
 }
 
@@ -322,7 +371,21 @@ pub fn data_ciphers(preferred: &str) -> Option<String> {
 /// setting: `TOVPN_`, then the key in uppercase with `_` for `.`. For
 /// example, `server.udp_port` gives `TOVPN_SERVER_UDP_PORT`.
 pub fn env_name(key: &str) -> String {
-    format!("TOVPN_{}", key.to_ascii_uppercase().replace('.', "_"))
+    format!("{ENV_PREFIX}{}", key.to_ascii_uppercase().replace('.', "_"))
+}
+
+/// The variable names with the prefix `TOVPN_` that the daemon does not read,
+/// in alphabetical order. They are usually typing errors.
+pub fn unknown_env_names(names: impl IntoIterator<Item = OsString>) -> Vec<String> {
+    let mut out: Vec<String> = names
+        .into_iter()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| {
+            name.starts_with(ENV_PREFIX) && !SETTINGS.iter().any(|def| env_name(def.key) == *name)
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// The first values of the settings from the environment ([`env_name`]).
@@ -347,14 +410,6 @@ pub fn seeds_from(
         out.push((def.key, value));
     }
     Ok(out)
-}
-
-/// Parse the `dns.upstreams` value.
-pub fn parse_upstreams(value: &str) -> Vec<Ipv4Addr> {
-    value
-        .split(',')
-        .filter_map(|s| s.trim().parse().ok())
-        .collect()
 }
 
 fn is_hostname(s: &str) -> bool {
@@ -427,7 +482,6 @@ mod tests {
                 ("TOVPN_LOG_LEVEL", "DEBUG"),
                 ("TOVPN_SERVER_PUBLIC_HOST", "VPN.example.com"),
                 ("TOVPN_SERVER_TCP_PORT", " "),
-                ("TOVPN_DATA_DIR", "/x"),
             ]))
             .unwrap(),
             vec![
@@ -440,6 +494,26 @@ mod tests {
             err.to_string(),
             "invalid value for TOVPN_SERVER_UDP_PORT: use a port from 1 to 65535"
         );
+    }
+
+    #[test]
+    fn unknown_environment_names() {
+        let unknown = |names: &[&str]| unknown_env_names(names.iter().map(OsString::from));
+        let known: Vec<String> = SETTINGS.iter().map(|d| env_name(d.key)).collect();
+        let known: Vec<&str> = known.iter().map(String::as_str).collect();
+        assert!(unknown(&known).is_empty());
+        assert!(unknown(&["PATH", "MY_TOVPN_X", "TOVPN"]).is_empty());
+        assert_eq!(
+            unknown(&["TOVPN_UDP_PORT", "TOVPN_LOG_LEVEL", "TOVPN_PUBLIC_HOST"]),
+            ["TOVPN_PUBLIC_HOST", "TOVPN_UDP_PORT"]
+        );
+    }
+
+    #[test]
+    fn unknown_environment_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let name = OsString::from_vec(b"TOVPN_\xff".to_vec());
+        assert_eq!(unknown_env_names([name]), ["TOVPN_\u{fffd}"]);
     }
 
     #[test]
@@ -501,6 +575,8 @@ mod tests {
         assert!(validate(DNS_UPSTREAMS, "").is_err());
         assert!(validate(DNS_UPSTREAMS, "2001:4860:4860::8888").is_err());
         assert!(validate(DNS_UPSTREAMS, "1.1.1.1,example.com").is_err());
+        assert!(validate(DNS_UPSTREAMS, &["1.1.1.1"; 8].join(",")).is_ok());
+        assert!(validate(DNS_UPSTREAMS, &["1.1.1.1"; 9].join(",")).is_err());
     }
 
     #[test]
@@ -531,11 +607,6 @@ mod tests {
             "CHACHA20-POLY1305:AES-256-GCM:AES-128-GCM"
         );
         assert_eq!(data_ciphers("BF-CBC"), None);
-    }
-
-    #[test]
-    fn server_accepts_the_same_ciphers() {
-        assert_eq!(crate::DATA_CIPHERS, CIPHERS.join(":"));
     }
 
     #[test]
@@ -588,16 +659,5 @@ mod tests {
             validate("server.max_clients", "10"),
             Err(SettingError::UnknownKey("server.max_clients".into()))
         );
-    }
-
-    #[test]
-    fn only_settings_that_the_daemon_applies_apply_now() {
-        // daemon/ctl.rs::setting_changed applies these keys at once.
-        let now: Vec<&str> = SETTINGS
-            .iter()
-            .filter(|d| matches!(d.apply, Apply::Now { .. }))
-            .map(|d| d.key)
-            .collect();
-        assert_eq!(now, [DNS_UPSTREAMS, LOG_LEVEL]);
     }
 }
