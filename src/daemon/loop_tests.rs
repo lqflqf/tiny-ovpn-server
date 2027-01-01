@@ -110,9 +110,9 @@ fn alive(pid: libc::pid_t) -> bool {
     })
 }
 
-async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+async fn wait_until(what: &str, mut f: impl AsyncFnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !f() {
+    while !f().await {
         assert!(Instant::now() < deadline, "timeout: {what}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -251,6 +251,20 @@ impl Harness {
             .unwrap()
     }
 
+    /// Number of sessions in the DB, and number of open sessions.
+    async fn session_counts(&self) -> (i64, i64) {
+        self.db
+            .call(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE disconnected_at IS NULL) FROM sessions",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+    }
+
     /// The active certificate of profile 1.
     async fn cert(&self) -> CertRow {
         self.db
@@ -364,7 +378,10 @@ async fn start_deletes_the_old_interface() {
 async fn shutdown_stops_a_slow_start() {
     let h = start(false, false).await;
     let run_dir = h.paths.run_dir.clone();
-    wait_until("fake OpenVPN started", || fake_pid(&run_dir).is_some()).await;
+    wait_until("fake OpenVPN started", async || {
+        fake_pid(&run_dir).is_some()
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let pid = fake_pid(&run_dir).unwrap();
     assert!(alive(pid));
@@ -378,7 +395,7 @@ async fn shutdown_stops_a_slow_start() {
 #[tokio::test]
 async fn requests_during_the_start_are_answered() {
     let h = start(false, false).await;
-    wait_until("fake OpenVPN started", || h.starts() == 1).await;
+    wait_until("fake OpenVPN started", async || h.starts() == 1).await;
     let key = db::SessionKey { run_id: 99, cid: 1 };
     h.db.call(move |c| db::session_open(c, key, 1, "01", None, 0))
         .await
@@ -397,7 +414,7 @@ async fn requests_during_the_start_are_answered() {
     // A restart request does not wait for the management socket.
     let first = fake_pid(&h.paths.run_dir).unwrap();
     assert!(h.request(Request::ServerRestart).await.ok);
-    wait_until("second start", || h.starts() == 2).await;
+    wait_until("second start", async || h.starts() == 2).await;
     assert!(!alive(first));
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     h.stop().await;
@@ -456,7 +473,7 @@ async fn fatal_start_error_sends_the_responses() {
 async fn stop_during_start_is_found_at_once() {
     let h = start(false, true).await;
     let t = Instant::now();
-    wait_until("second start", || h.starts() >= 2).await;
+    wait_until("second start", async || h.starts() >= 2).await;
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     h.stop().await;
 }
@@ -487,14 +504,12 @@ async fn client_events_and_profile_changes() {
         ">BYTECOUNT_CLI:0,100,200",
     ])
     .await;
-    let mut sessions = Vec::new();
-    for _ in 0..100 {
-        sessions = h.open_sessions().await;
-        if sessions.first().is_some_and(|s| s.bytes_out == 200) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until("byte counts stored", async || {
+        let sessions = h.open_sessions().await;
+        sessions.first().is_some_and(|s| s.bytes_out == 200)
+    })
+    .await;
+    let sessions = h.open_sessions().await;
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].vpn_ip.as_deref(), Some("10.13.20.2"));
     assert_eq!(sessions[0].real_addr.as_deref(), Some("198.51.100.7"));
@@ -522,13 +537,10 @@ async fn client_events_and_profile_changes() {
         ">CLIENT:ENV,END",
     ])
     .await;
-    for _ in 0..100 {
-        if h.open_sessions().await.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(h.open_sessions().await.is_empty());
+    wait_until("session closed", async || {
+        h.open_sessions().await.is_empty()
+    })
+    .await;
     let r = h.request(Request::SessionKill { id: session_id }).await;
     assert_eq!(
         r.error.as_deref(),
@@ -574,24 +586,11 @@ async fn busy_db_does_not_stop_the_main_loop() {
     m.expect("client-deny 0 1 \"database timeout\" \"TEMP\"")
         .await;
 
-    let counts = || {
-        h.db.call(|c| {
-            Ok(c.query_row(
-                "SELECT COUNT(*), COUNT(*) FILTER (WHERE disconnected_at IS NULL) FROM sessions",
-                [],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
-            )?)
-        })
-    };
-    let mut got = (0, 0);
-    for _ in 0..200 {
-        got = counts().await.unwrap();
-        if got == (1, 0) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(got, (1, 0), "(sessions, open sessions)");
+    // (sessions, open sessions)
+    wait_until("the late session is closed", async || {
+        h.session_counts().await == (1, 0)
+    })
+    .await;
     h.stop().await;
 }
 
@@ -602,12 +601,15 @@ async fn lost_management_connection_restarts_openvpn() {
     let h = start(true, false).await;
     let m = h.accept().await;
     let run_dir = h.paths.run_dir.clone();
-    wait_until("fake OpenVPN started", || fake_pid(&run_dir).is_some()).await;
+    wait_until("fake OpenVPN started", async || {
+        fake_pid(&run_dir).is_some()
+    })
+    .await;
     let first = fake_pid(&run_dir).unwrap();
     drop(m);
     let mut m = h.accept().await;
     assert!(!alive(first));
-    wait_until("second start", || h.starts() == 2).await;
+    wait_until("second start", async || h.starts() == 2).await;
     m.send(&[">INFO:OpenVPN Management Interface Version 5"])
         .await;
     h.stop().await;
@@ -669,24 +671,10 @@ async fn disconnect_with_a_full_db_queue_closes_the_session() {
     release.send(()).unwrap();
     db::worker::receive(blocked).await.unwrap();
 
-    let open = || {
-        h.db.call(|c| {
-            Ok(c.query_row(
-                "SELECT COUNT(*) FROM sessions WHERE disconnected_at IS NULL",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?)
-        })
-    };
-    let mut got = -1;
-    for _ in 0..150 {
-        got = open().await.unwrap();
-        if got == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(got, 0, "open sessions");
+    wait_until("session closed", async || {
+        h.open_sessions().await.is_empty()
+    })
+    .await;
     h.stop().await;
 }
 
@@ -718,11 +706,10 @@ async fn failed_session_close_is_done_again() {
     h.db.call(|c| Ok(c.execute_batch("DROP TRIGGER fail")?))
         .await
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !h.open_sessions().await.is_empty() {
-        assert!(Instant::now() < deadline, "the session is still open");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until("session closed", async || {
+        h.open_sessions().await.is_empty()
+    })
+    .await;
     let s =
         h.db.call(|c| db::session_by_id(c, 1))
             .await
@@ -816,11 +803,7 @@ async fn dnsmasq_restarts_only_if_it_does_not_listen() {
     assert!(!h.dns_listening().await);
     m.send(&[CONNECTED]).await;
     // A new CONNECTED cancels a check that runs, so wait for its result.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !h.dns_listening().await {
-        assert!(Instant::now() < deadline, "timeout: dnsmasq restart");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    wait_until("dnsmasq restart", async || h.dns_listening().await).await;
     m.send(&[CONNECTED]).await;
     // Longer than the wait for the listener. The sockets exist now.
     tokio::time::sleep(Duration::from_millis(1500)).await;
