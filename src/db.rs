@@ -105,7 +105,7 @@ pub struct Opened {
 ///
 /// If the DB is new, store the values in `seeds` (key and value in normal
 /// form, see [`settings::seeds_from`]). If `seeds` has no
-/// `server.public_host`, set it to the public IPv4 address from ifconfig.me.
+/// `server.public_host`, set it to the public IPv4 address from icanhazip.com.
 /// This can take some seconds and blocks the thread.
 ///
 /// The caller must set the umask to 077 before it calls this function.

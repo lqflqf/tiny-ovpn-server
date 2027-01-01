@@ -166,7 +166,7 @@ docker run -d --name tiny-ovpn-server --restart unless-stopped \
 ```
 
 `TOVPN_SERVER_PUBLIC_HOST` is optional. Without it, the daemon gets the public
-IPv4 address from `https://ifconfig.me/ip` on the first start.
+IPv4 address from `https://ipv4.icanhazip.com` on the first start.
 
 ### Requirements
 
@@ -238,7 +238,7 @@ tovpn config reset <key>          # set the default again
 
 | Key | Default | Use | Applies |
 |---|---|---|---|
-| `server.public_host` | IPv4 from ifconfig.me | Host name or IPv4 address in exported profiles | Next export |
+| `server.public_host` | IPv4 from icanhazip.com | Host name or IPv4 address in exported profiles | Next export |
 | `server.udp_port` | `443` | Host UDP port in exported profiles | Next export |
 | `server.tcp_port` | `443` | Host TCP port in exported profiles | Next export |
 | `server.data_cipher` | `AES-128-GCM` | Preferred cipher: `AES-128-GCM`, `AES-256-GCM` or `CHACHA20-POLY1305` | New connections |

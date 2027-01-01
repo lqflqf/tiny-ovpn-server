@@ -2,7 +2,7 @@
 name = "tiny-ovpn-server"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 description = "Small OpenVPN Community server with a CLI"
 license = "MIT"
 publish = false
@@ -19,7 +19,6 @@ hex = "0.4.3"
 libc = "0.2.191"
 rcgen = { version = "0.14.11", features = ["pem", "x509-parser"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.3"
@@ -28,7 +27,6 @@ time = "0.3.55"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "process", "signal", "time", "io-util", "sync", "fs"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "registry"] }
-ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 x509-parser = "0.18.1"
 zeroize = "1.9.2"
 
@@ -38,6 +36,7 @@ tempfile = "3.27.0"
 
 # A small program file, because the file is the largest part of the memory use.
 [profile.release]
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"

@@ -7,8 +7,8 @@
 ARG ALPINE_VERSION=3.25
 ARG ALPINE_DIGEST=sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # The same Rust version as rust-toolchain.toml.
-ARG RUST_VERSION=1.100.1
-ARG RUST_DIGEST=sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32
+ARG RUST_VERSION=1.101.0
+ARG RUST_DIGEST=sha256:8d4d01b8a90fa378730b35ca7a07c6dae02c95a3b4ca5e4905807206f26ae997
 # The upstream version of the openvpn package. The release tag and the image
 # label use it.
 ARG OPENVPN_VERSION=2.7.10
