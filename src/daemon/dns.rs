@@ -13,6 +13,7 @@ impl Daemon {
     pub(super) fn dnsmasq_control(&self) -> dnsmasq::Control {
         dnsmasq::Control {
             s6_svc: self.tools.s6_svc.clone(),
+            s6_svstat: self.tools.s6_svstat.clone(),
             service: self.paths.dnsmasq_service.clone(),
             proc_net: self.tools.proc_net.clone(),
         }

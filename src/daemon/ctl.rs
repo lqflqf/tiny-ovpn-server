@@ -244,7 +244,7 @@ pub(super) async fn status(ctx: Ctx, snap: Snapshot) -> Result<StatusInfo> {
             ))
         })
         .await?;
-    let dnsmasq = dnsmasq::state(&ctx.paths.dnsmasq_service).await;
+    let dnsmasq = ctx.dnsmasq.state().await;
     let dns_listening = match snap.server_ip {
         Some(ip) => ctx.dnsmasq.listens_on(ip).await,
         None => false,

@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -193,15 +193,14 @@ impl Default for DcoState {
 
 /// Find the DCO state: wait until the interface exists, then read its type.
 // ohmyrust:allow RAW_BOOL_PARAM reason="the bool is the disable-dco state of the daemon, with the same name"
-pub async fn detect_dco(dev: &str, recent: RecentLines, disabled: bool) -> DcoState {
-    let sys = Path::new("/sys/class/net").join(dev);
+pub async fn detect_dco(links: &Links, dev: &str, recent: RecentLines, disabled: bool) -> DcoState {
     for _ in 0..150 {
-        if sys.exists() {
+        if links.exists(dev) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let kind = link_kind(dev).await;
+    let kind = links.kind(dev).await;
     let recent = recent.snapshot();
     if kind.as_deref() == Some("ovpn") {
         return DcoState {
@@ -224,37 +223,54 @@ pub async fn detect_dco(dev: &str, recent: RecentLines, disabled: bool) -> DcoSt
     }
 }
 
-async fn link_kind(dev: &str) -> Option<String> {
-    let out = Command::new("ip")
-        .args(["-d", "-j", "link", "show", "dev", dev])
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let kind = v.get(0)?.get("linkinfo")?.get("info_kind")?.as_str()?;
-    Some(kind.to_string())
+/// The network interfaces of the container.
+#[derive(Debug, Clone)]
+pub struct Links {
+    /// The `ip` program.
+    pub ip: String,
+    /// The directory that has an entry for each interface.
+    pub sys_net: PathBuf,
 }
 
-/// Delete a network interface if it exists.
-pub async fn delete_iface(dev: &str) -> Result<()> {
-    if !Path::new("/sys/class/net").join(dev).exists() {
-        return Ok(());
+impl Links {
+    fn exists(&self, dev: &str) -> bool {
+        self.sys_net.join(dev).exists()
     }
-    let out = Command::new("ip")
-        .args(["link", "delete", dev])
-        .output()
-        .await
-        .context("cannot run ip")?;
-    if !out.status.success() {
-        bail!(
-            "cannot delete interface {dev}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+
+    async fn kind(&self, dev: &str) -> Option<String> {
+        let out = Command::new(&self.ip)
+            .args(["-d", "-j", "link", "show", "dev", dev])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        let kind = v.get(0)?.get("linkinfo")?.get("info_kind")?.as_str()?;
+        Some(kind.to_string())
     }
-    Ok(())
+
+    /// Delete a network interface if it exists.
+    pub async fn delete(&self, dev: &str) -> Result<()> {
+        if !self.exists(dev) {
+            return Ok(());
+        }
+        let out = Command::new(&self.ip)
+            .args(["link", "delete", dev])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .with_context(|| format!("cannot run {}", self.ip))?;
+        if !out.status.success() {
+            bail!(
+                "cannot delete interface {dev}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

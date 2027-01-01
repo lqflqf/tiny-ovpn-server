@@ -12,10 +12,10 @@ mod dco;
 mod dns;
 mod maint;
 mod startup;
+mod tools;
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, error, info, trace, warn};
 
 pub use auth::{Decision, auth_decision, connect_decision};
+use tools::Tools;
 
 use crate::control::{self, Incoming, Response};
 use crate::db::{self, DbWorker};
@@ -73,27 +74,6 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// OpenVPN sends the byte counts of all clients at the same time. Collect
 /// them for this long, then store them in one transaction.
 const COUNTS_WINDOW: Duration = Duration::from_millis(200);
-
-/// External programs that the daemon runs. Tests use other programs.
-#[derive(Debug, Clone)]
-struct Tools {
-    openvpn: String,
-    nft: String,
-    s6_svc: String,
-    /// Directory of the kernel socket tables.
-    proc_net: PathBuf,
-}
-
-impl Default for Tools {
-    fn default() -> Self {
-        Self {
-            openvpn: openvpn::OPENVPN_BIN.to_string(),
-            nft: "nft".to_string(),
-            s6_svc: "s6-svc".to_string(),
-            proc_net: PathBuf::from("/proc/net"),
-        }
-    }
-}
 
 /// Run the daemon until SIGTERM or SIGINT.
 pub async fn run(opts: Options, log: logging::Handle) -> Result<()> {
@@ -521,7 +501,7 @@ impl Daemon {
         let conf = render::server_conf(p, self.disable_dco, subnet, mtu);
         fsutil::atomic_write(&p.server_conf(), conf.as_bytes(), 0o600)?;
 
-        openvpn::delete_iface(crate::TUN_DEV).await?;
+        self.tools.links.delete(crate::TUN_DEV).await?;
         nft::apply(&self.tools.nft, subnet, mtu)
             .await
             .map_err(|e| fatal(format!("cannot load the nftables rules: {e:#}")))?;
@@ -565,15 +545,7 @@ impl Daemon {
         self.running_server_not_after = Some(row.server_not_after);
         self.server_ip = Some(subnet.server_ip());
 
-        let (dco_tx, dco_rx) = mpsc::channel(1);
-        let disabled = self.disable_dco;
-        tokio::spawn(async move {
-            let state = openvpn::detect_dco(crate::TUN_DEV, recent, disabled).await;
-            if dco_tx.send(state).await.is_err() {
-                debug!("the DCO result has no receiver, because OpenVPN restarted");
-            }
-        });
-        Ok((rx, dco_rx))
+        Ok((rx, dco::detect(&self.tools, recent, self.disable_dco)))
     }
 
     async fn supervise(

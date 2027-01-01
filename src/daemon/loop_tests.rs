@@ -17,15 +17,18 @@ use crate::control::{ProfileChangeResult, Request};
 use crate::db::{CertRow, Session};
 use crate::profiles::{self, tests::add_req};
 
-/// The fake programs: `openvpn`, `nft` and `s6-svc`.
+/// The fake programs. Each test has links to them in its own directory `bin`.
+/// Thus the daemon tests cannot use the real programs or network interfaces.
 ///
 /// The fake `openvpn` writes its PID to `fake.pid` and adds a line to
 /// `fake.starts`, in the directory of the config file. If the file
 /// `fake-exit` is in that directory, it stops with exit code 1. If not, it
 /// sleeps. The fake `nft` reads the ruleset and does nothing. The fake
 /// `s6-svc` adds its action to `<service>.calls`. Then it copies the socket
-/// tables in `<service>.next`, if they exist, to `proc-net`.
-fn fake_tools() -> Tools {
+/// tables in `<service>.next`, if they exist, to `proc-net`. The fake
+/// `s6-svstat` shows that the service is up. The fake `ip` adds its arguments
+/// to `bin/ip.calls`.
+fn fake_tools(test_dir: &Path) -> Tools {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap().keep();
@@ -44,6 +47,8 @@ fn fake_tools() -> Tools {
                 "echo \"$1\" >> \"$2.calls\"\n\
                  [ ! -d \"$2.next\" ] || cp \"$2.next\"/* \"$(dirname \"$2\")/../proc-net/\"\n",
             ),
+            ("s6-svstat", "echo true\n"),
+            ("ip", "echo \"$*\" >> \"$0.calls\"\n"),
         ] {
             let path = dir.join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
@@ -51,12 +56,23 @@ fn fake_tools() -> Tools {
         }
         dir
     });
-    let tool = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let bin = test_dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tool = |name: &str| {
+        let link = bin.join(name);
+        std::os::unix::fs::symlink(dir.join(name), &link).unwrap();
+        link.to_string_lossy().into_owned()
+    };
     Tools {
         openvpn: tool("openvpn"),
         nft: tool("nft"),
         s6_svc: tool("s6-svc"),
-        proc_net: PathBuf::from("/proc/net"),
+        s6_svstat: tool("s6-svstat"),
+        links: openvpn::Links {
+            ip: tool("ip"),
+            sys_net: test_dir.join("sys-net"),
+        },
+        proc_net: test_dir.join("proc-net"),
     }
 }
 
@@ -119,10 +135,7 @@ fn daemon(exit: bool) -> (tempfile::TempDir, Daemon, mpsc::Receiver<Event>) {
     let (conn, keys) = pki_db();
     profiles::add_with_key(&conn, &keys, &add_req("alice"), "T").unwrap();
     let db = DbWorker::start(conn).unwrap();
-    let tools = Tools {
-        proc_net: dir.path().join("proc-net"),
-        ..fake_tools()
-    };
+    let tools = fake_tools(dir.path());
     std::fs::create_dir_all(&tools.proc_net).unwrap();
     std::fs::create_dir_all(dir.path().join("service")).unwrap();
     let (daemon, events_rx) = Daemon::new(paths, db, logging::init(), tools);
@@ -275,6 +288,17 @@ impl FakeMgmt {
         ])
         .await;
     }
+}
+
+/// An interface of an earlier OpenVPN is deleted before OpenVPN starts, with
+/// the `ip` program of [`Tools`].
+#[tokio::test]
+async fn start_deletes_the_old_interface() {
+    let (dir, mut daemon, _events) = daemon(true);
+    std::fs::create_dir_all(daemon.tools.links.sys_net.join(crate::TUN_DEV)).unwrap();
+    assert!(daemon.start_openvpn().await.is_err());
+    let calls = std::fs::read_to_string(dir.path().join("bin/ip.calls")).unwrap();
+    assert_eq!(calls, "link delete ovpn0\n");
 }
 
 /// A shutdown request stops the start-up. The management socket does not
@@ -756,7 +780,8 @@ async fn maintenance_restart_applies_only_to_the_examined_run() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::with_roots(dir.path().join("data"), dir.path());
     let db = DbWorker::start(conn).unwrap();
-    let (mut daemon, _events) = Daemon::new(paths, db, logging::init(), fake_tools());
+    let tools = fake_tools(dir.path());
+    let (mut daemon, _events) = Daemon::new(paths, db, logging::init(), tools);
     daemon.running_server_not_after = Some(2_000);
     let report = |checked| maint::Report {
         restart: true,

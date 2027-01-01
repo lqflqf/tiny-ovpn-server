@@ -1,7 +1,7 @@
 //! dnsmasq control through s6.
 
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -39,6 +39,8 @@ pub fn write_servers(paths: &Paths, upstreams: &str) -> Result<()> {
 pub struct Control {
     /// The `s6-svc` program.
     pub s6_svc: String,
+    /// The `s6-svstat` program.
+    pub s6_svstat: String,
     /// The s6 service directory.
     pub service: PathBuf,
     /// The directory with the socket tables `udp` and `tcp`.
@@ -68,6 +70,19 @@ impl Control {
             );
         }
         Ok(())
+    }
+
+    /// The state of the service from `s6-svstat`.
+    pub async fn state(&self) -> ServiceState {
+        match Command::new(&self.s6_svstat)
+            .args(["-o", "up"])
+            .arg(&self.service)
+            .output()
+            .await
+        {
+            Ok(out) => parse_state(out.status.success(), &out.stdout),
+            Err(_) => ServiceState::Unknown,
+        }
     }
 
     /// True if a process listens on port 53 of `ip`, on UDP and on TCP.
@@ -155,19 +170,6 @@ impl std::fmt::Display for ServiceState {
             ServiceState::Down => "down",
             ServiceState::Unknown => "unknown",
         })
-    }
-}
-
-/// dnsmasq state from `s6-svstat`.
-pub async fn state(service: &Path) -> ServiceState {
-    match Command::new("s6-svstat")
-        .args(["-o", "up"])
-        .arg(service)
-        .output()
-        .await
-    {
-        Ok(out) => parse_state(out.status.success(), &out.stdout),
-        Err(_) => ServiceState::Unknown,
     }
 }
 
