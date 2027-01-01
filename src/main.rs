@@ -282,13 +282,7 @@ async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
                     out.flush()?;
                     return Ok(ExitCode::SUCCESS);
                 }
-                Some(path) => {
-                    let path =
-                        path.unwrap_or_else(|| PathBuf::from(export_file_name(&p.name, protocol)));
-                    fsutil::set_umask(0o077);
-                    fsutil::atomic_write(&path, conf.as_bytes(), 0o600)?;
-                    format!("Profile {id} ({}) written to {}\n", p.name, path.display())
-                }
+                Some(path) => cli::write_export(&p, &conf, protocol, path)?,
             }
         }
         ProfileCommand::Renew { id, expires } => {
@@ -309,16 +303,6 @@ async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
     };
     print!("{text}");
     Ok(ExitCode::SUCCESS)
-}
-
-/// Default file name of `profile export -o`. A TCP profile gets its own
-/// name, so that it does not replace the UDP profile. Profile names cannot
-/// contain `+`, so the TCP name cannot be the name of a different profile.
-fn export_file_name(name: &str, protocol: Protocol) -> String {
-    match protocol {
-        Protocol::Udp => format!("{name}.ovpn"),
-        Protocol::Tcp => format!("{name}+tcp.ovpn"),
-    }
 }
 
 async fn session(command: SessionCommand) -> anyhow::Result<ExitCode> {
@@ -502,8 +486,6 @@ mod tests {
             export(&["profile", "export", "7", "--tcp", "-o", "a.ovpn"]),
             (Some(Some(PathBuf::from("a.ovpn"))), true)
         );
-        assert_eq!(export_file_name("alice", Protocol::Udp), "alice.ovpn");
-        assert_eq!(export_file_name("alice", Protocol::Tcp), "alice+tcp.ovpn");
     }
 
     #[test]
