@@ -248,7 +248,7 @@ mod tests {
     fn backup_of_an_open_db() {
         let dir = tempfile::tempdir().unwrap();
         let live = dir.path().join("tovpn.db");
-        let conn = db::open_with(&live, &[], || None).unwrap().conn;
+        let conn = db::open(&live, &[], || None).unwrap().conn;
         let dest = dir.path().join("copy.db");
 
         // Without a CA, there is nothing to back up.
@@ -275,7 +275,7 @@ mod tests {
         assert!(backup(&conn, &dest).is_err());
         assert!(work_files(dir.path()).is_empty());
 
-        let restored = db::open_with(&dest, &[], || None).unwrap();
+        let restored = db::open(&dest, &[], || None).unwrap();
         assert!(!restored.created);
         let pki = db::pki_require(&restored.conn).unwrap();
         assert_eq!(pki.ca_key.as_str(), "KEY");

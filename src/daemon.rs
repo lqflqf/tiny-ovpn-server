@@ -111,9 +111,11 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tool
     let seeds =
         settings::seeds_from(|name| std::env::var(name).ok()).map_err(|e| fatal(format!("{e}")))?;
     let seed_names: Vec<String> = seeds.iter().map(|(k, _)| settings::env_name(k)).collect();
-    // A new DB asks ifconfig.me for the public address, so do not block the runtime.
+    // For a new DB, this asks a server for the public address, so do not block
+    // the runtime.
     let db_path = paths.db();
-    let opened = tokio::task::spawn_blocking(move || db::open(&db_path, &seeds))
+    let open = move || db::open(&db_path, &seeds, startup::detect_public_host);
+    let opened = tokio::task::spawn_blocking(open)
         .await
         .map_err(anyhow::Error::from)
         .and_then(|r| r)

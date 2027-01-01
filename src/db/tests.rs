@@ -1,4 +1,5 @@
 use super::*;
+use crate::settings;
 
 fn add_profile(conn: &Connection, name: &str) -> i64 {
     profile_insert(
@@ -60,14 +61,14 @@ fn settings_are_seeded_and_validated() {
 fn new_db_gets_the_public_host() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("data").join("tovpn.db");
-    let conn = open_with(&path, &[], || Some("203.0.113.7".into()))
+    let conn = open(&path, &[], || Some("203.0.113.7".into()))
         .unwrap()
         .conn;
     set_setting(&conn, settings::PUBLIC_HOST, "vpn.example.com").unwrap();
     drop(conn);
 
     // An existing DB does not ask again and keeps the found default.
-    let conn = open_with(&path, &[], || panic!("detect called for an existing DB"))
+    let conn = open(&path, &[], || panic!("detect called for an existing DB"))
         .unwrap()
         .conn;
     assert_eq!(
@@ -94,7 +95,7 @@ fn new_db_gets_the_public_host() {
 fn public_host_is_found_before_the_schema_is_written() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tovpn.db");
-    let conn = open_with(&path, &[], || {
+    let conn = open(&path, &[], || {
         // Another connection sees no schema yet, so a stop here leaves version 0.
         let other = Connection::open(&path).unwrap();
         assert_eq!(schema_version(&other).unwrap(), 0);
@@ -116,7 +117,7 @@ fn seeds_apply_only_to_a_new_db() {
         (settings::PUBLIC_HOST, "vpn.example.com".to_string()),
         (settings::UDP_PORT, "51820".to_string()),
     ];
-    let opened = open_with(&path, &seeds, || panic!("detect called with a seeded host")).unwrap();
+    let opened = open(&path, &seeds, || panic!("detect called with a seeded host")).unwrap();
     assert!(opened.created);
     let conn = opened.conn;
     assert_eq!(get_setting(&conn, settings::UDP_PORT).unwrap(), "51820");
@@ -129,7 +130,7 @@ fn seeds_apply_only_to_a_new_db() {
     drop(conn);
 
     let seeds = [(settings::UDP_PORT, "4000".to_string())];
-    let opened = open_with(&path, &seeds, || None).unwrap();
+    let opened = open(&path, &seeds, || None).unwrap();
     assert!(!opened.created);
     assert_eq!(
         get_setting(&opened.conn, settings::UDP_PORT).unwrap(),
@@ -166,7 +167,7 @@ fn unknown_schema_version_is_rejected() {
     conn.pragma_update(None, "user_version", 99).unwrap();
     drop(conn);
 
-    let err = open_with(&path, &[], || None).unwrap_err().to_string();
+    let err = open(&path, &[], || None).unwrap_err().to_string();
     assert!(err.contains("not supported"), "{err}");
     let err = open_existing(&path).unwrap_err().to_string();
     assert!(err.contains("not supported"), "{err}");
@@ -186,7 +187,7 @@ fn open_existing_does_not_make_the_db() {
     assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
 
     let made = dir.path().join("tovpn.db");
-    drop(open_with(&made, &[], || None).unwrap());
+    drop(open(&made, &[], || None).unwrap());
     let conn = open_existing(&made).unwrap();
     assert_eq!(get_setting(&conn, settings::TCP_PORT).unwrap(), "443");
 }
@@ -194,7 +195,7 @@ fn open_existing_does_not_make_the_db() {
 #[test]
 fn new_db_without_public_host() {
     let dir = tempfile::tempdir().unwrap();
-    let conn = open_with(&dir.path().join("tovpn.db"), &[], || None)
+    let conn = open(&dir.path().join("tovpn.db"), &[], || None)
         .unwrap()
         .conn;
     assert_eq!(get_setting(&conn, settings::PUBLIC_HOST).unwrap(), "");
@@ -363,7 +364,7 @@ fn profile_status_is_lowercase_text() {
 fn checkpoint_reports_a_busy_db() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tovpn.db");
-    let conn = open_with(&path, &[], || None).unwrap().conn;
+    let conn = open(&path, &[], || None).unwrap().conn;
     let wal = dir.path().join("tovpn.db-wal");
     let reader = open_existing(&path).unwrap();
     let tx = reader.unchecked_transaction().unwrap();

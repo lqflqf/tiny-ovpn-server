@@ -11,7 +11,7 @@ use crate::db::{self, DbWorker};
 use crate::error::fatal;
 use crate::paths::Paths;
 use crate::settings::Upstreams;
-use crate::{control, dnsmasq, fsutil, logging, pki, settings};
+use crate::{control, dnsmasq, fsutil, logging, pki, publicip, settings};
 
 /// Stop with a fatal error if the runtime directory is missing or is not a
 /// tmpfs. Then set its mode to 0700.
@@ -34,6 +34,25 @@ pub(super) fn check_run_dir(paths: &Paths) -> Result<()> {
         Err(e) => return Err(fatal(format!("{e:#}"))),
     }
     fsutil::ensure_dir(dir, 0o700).map_err(|e| fatal(format!("{e:#}")))
+}
+
+/// Find the value of `server.public_host` for a new DB: the public IPv4
+/// address from icanhazip.com. This can take some seconds and blocks the
+/// thread.
+pub(super) fn detect_public_host() -> Option<String> {
+    match publicip::detect() {
+        Ok(ip) => {
+            info!(%ip, "public IPv4 address found");
+            Some(ip.to_string())
+        }
+        Err(e) => {
+            warn!(
+                "cannot find the public IPv4 address: {e:#}. \
+                 Set it with `tovpn config set server.public_host HOST`"
+            );
+            None
+        }
+    }
 }
 
 /// Make the CA, the server certificate and the tls-crypt-v2 server key if
