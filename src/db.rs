@@ -293,6 +293,18 @@ pub fn get_setting(conn: &Connection, key: &str) -> Result<String> {
     Ok(setting_values(conn, key)?.0)
 }
 
+/// Get a setting value and parse it. A value that is not valid is an error.
+/// The daemon and the CLI examine each value before they store it, so only a
+/// manual change of the DB can cause this error.
+pub fn get_parsed<T>(
+    conn: &Connection,
+    key: &str,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> Result<T> {
+    let value = get_setting(conn, key)?;
+    parse(&value).with_context(|| format!("invalid value of {key}: '{value}'"))
+}
+
 /// Check and store a setting value. Return the stored (normal form) value.
 ///
 /// A DB from an earlier version can have no row for a new setting. Then

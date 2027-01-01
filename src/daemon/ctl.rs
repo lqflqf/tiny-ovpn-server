@@ -18,7 +18,7 @@ use crate::db::{self, DbWorker, Profile, Session};
 use crate::logging;
 use crate::openvpn::DcoState;
 use crate::paths::Paths;
-use crate::settings::{self, Apply};
+use crate::settings::{self, Action, Apply, Upstreams};
 use crate::{dnsmasq, mgmt, pki, profiles};
 
 /// What a control task needs.
@@ -209,15 +209,23 @@ fn after_crl_change(
 
 async fn setting_changed(ctx: &Ctx, key: &str) -> Result<()> {
     let _applying = ctx.settings_lock.lock().await;
-    let read = |key: &'static str| ctx.db.call(move |conn| db::get_setting(conn, key));
-    match key {
-        settings::LOG_LEVEL => {
-            let level = read(settings::LOG_LEVEL).await?;
+    let def = settings::find(key).with_context(|| format!("unknown setting '{key}'"))?;
+    match def.apply {
+        Apply::Now(Action::SetLogLevel) => {
+            let level = ctx
+                .db
+                .call(|conn| db::get_setting(conn, settings::LOG_LEVEL))
+                .await?;
             ctx.log.set_level(&level)?;
             info!(%level, "log level changed");
         }
-        settings::DNS_UPSTREAMS => {
-            let upstreams = read(settings::DNS_UPSTREAMS).await?;
+        Apply::Now(Action::ReloadDnsmasq) => {
+            let upstreams = ctx
+                .db
+                .call(|conn| {
+                    db::get_parsed(conn, settings::DNS_UPSTREAMS, |v| Upstreams::parse(v).ok())
+                })
+                .await?;
             // The write waits for the disk, so do not block the runtime.
             let paths = ctx.paths.clone();
             let upstreams = tokio::task::spawn_blocking(move || {
@@ -227,22 +235,18 @@ async fn setting_changed(ctx: &Ctx, key: &str) -> Result<()> {
             ctx.dnsmasq.reload().await?;
             info!(%upstreams, "DNS upstream servers changed");
         }
-        _ => match settings::find(key).map(|d| d.apply) {
-            Some(Apply::NewConnections) => {
-                info!(key, "setting changed; it applies to new connections");
-            }
-            Some(Apply::NextStart) => {
-                info!(key, "setting changed; it applies at the next OpenVPN start");
-            }
-            Some(Apply::NextExport) => {
-                debug!(
-                    key,
-                    "setting changed; it applies at the next profile export"
-                );
-            }
-            Some(Apply::Now { .. }) => bail!("the daemon cannot apply the setting '{key}'"),
-            None => bail!("unknown setting '{key}'"),
-        },
+        Apply::NewConnections => {
+            info!(key, "setting changed; it applies to new connections");
+        }
+        Apply::NextStart => {
+            info!(key, "setting changed; it applies at the next OpenVPN start");
+        }
+        Apply::NextExport => {
+            debug!(
+                key,
+                "setting changed; it applies at the next profile export"
+            );
+        }
     }
     Ok(())
 }

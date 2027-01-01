@@ -24,21 +24,11 @@ pub struct Handle(reload::Handle<LevelFilter, Registry>);
 impl Handle {
     /// Set the level from a `log.level` value.
     pub fn set_level(&self, level: &str) -> Result<()> {
-        let filter = parse_level(level).ok_or_else(|| anyhow!("unknown log level '{level}'"))?;
+        let filter = crate::settings::parse_log_level(level)
+            .ok_or_else(|| anyhow!("unknown log level '{level}'"))?;
         self.0
             .modify(|f| *f = filter)
             .map_err(|e| anyhow!("cannot change the log level: {e}"))
-    }
-}
-
-fn parse_level(level: &str) -> Option<LevelFilter> {
-    match level {
-        "error" => Some(LevelFilter::ERROR),
-        "warn" => Some(LevelFilter::WARN),
-        "info" => Some(LevelFilter::INFO),
-        "debug" => Some(LevelFilter::DEBUG),
-        "trace" => Some(LevelFilter::TRACE),
-        _ => None,
     }
 }
 
@@ -73,17 +63,4 @@ pub fn init() -> Handle {
         .with(fmt)
         .try_init();
     Handle(handle)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn levels_parse() {
-        for l in crate::settings::LOG_LEVELS {
-            assert!(parse_level(l).is_some());
-        }
-        assert!(parse_level("verbose").is_none());
-    }
 }

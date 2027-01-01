@@ -9,6 +9,7 @@ use tokio::process::Command;
 use tracing::{debug, error, info, warn};
 
 use crate::paths::Paths;
+use crate::settings::Upstreams;
 
 const DNS_PORT: u16 = 53;
 /// Maximum time of an `s6-svc` or `s6-svstat` command.
@@ -28,9 +29,8 @@ pub fn write_conf(paths: &Paths) -> Result<()> {
 }
 
 /// Write the `servers` file (0644, not secret).
-pub fn write_servers(paths: &Paths, upstreams: &str) -> Result<()> {
-    let ips = crate::settings::parse_upstreams(upstreams);
-    let text = crate::render::dnsmasq_servers(&ips);
+pub fn write_servers(paths: &Paths, upstreams: &Upstreams) -> Result<()> {
+    let text = crate::render::dnsmasq_servers(upstreams.addrs());
     crate::fsutil::atomic_write(&paths.dnsmasq_servers(), text.as_bytes(), 0o644)
 }
 

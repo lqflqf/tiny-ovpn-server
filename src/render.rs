@@ -7,8 +7,8 @@ use std::net::Ipv4Addr;
 use zeroize::Zeroizing;
 
 use crate::paths::Paths;
-use crate::settings::{Mtu, Subnet};
-use crate::{DATA_CIPHERS, LISTEN_PORT, MAX_CLIENTS, SERVER_CN, TUN_DEV};
+use crate::settings::{CIPHERS, Mtu, Subnet};
+use crate::{LISTEN_PORT, MAX_CLIENTS, SERVER_CN, TUN_DEV};
 
 /// Name of the nftables table.
 pub const NFT_TABLE: &str = "tovpn";
@@ -53,7 +53,7 @@ pub fn server_conf(paths: &Paths, disable_dco: bool, subnet: Subnet, mtu: Mtu) -
         "tls-crypt-v2 {} allow-noncookie",
         p(paths.tls_crypt_v2_server_key())
     ));
-    line(format!("data-ciphers {DATA_CIPHERS}"));
+    line(format!("data-ciphers {}", CIPHERS.join(":")));
     line(format!("management {} unix", p(paths.mgmt_sock())));
     line("management-hold".into());
     line("management-client-auth".into());

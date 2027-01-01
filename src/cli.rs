@@ -105,7 +105,7 @@ pub fn change_notes(key: &str, value: &str) -> Vec<String> {
         ));
     }
     match def.apply {
-        Apply::Now { .. } => {}
+        Apply::Now(_) => {}
         Apply::NextExport => notes
             .push("Note: export the profiles again. Exported profiles do not change.".to_string()),
         Apply::NextStart => notes.push(
@@ -173,12 +173,12 @@ fn daemon_down(err: &anyhow::Error) -> bool {
 /// Tell the daemon that a setting changed. Return a message for the user.
 pub async fn notify_change(paths: &Paths, key: &str) -> Result<Option<&'static str>> {
     let reply = send(paths, &Request::SettingChanged(key.to_string())).await?;
-    let Some(Apply::Now { done }) = settings::find(key).map(|d| d.apply) else {
+    let Some(Apply::Now(action)) = settings::find(key).map(|d| d.apply) else {
         return Ok(None);
     };
     Ok(Some(match reply {
         Reply::DaemonDown => "The daemon does not run. The value applies at the next start.",
-        Reply::Done(_) => done,
+        Reply::Done(_) => action.done(),
     }))
 }
 
@@ -494,9 +494,7 @@ pub fn profile_export(
         Protocol::Udp => settings::UDP_PORT,
         Protocol::Tcp => settings::TCP_PORT,
     };
-    let port: u16 = db::get_setting(conn, port_key)?
-        .parse()
-        .with_context(|| format!("invalid value of {port_key}"))?;
+    let port: u16 = db::get_parsed(conn, port_key, |v| v.parse().ok())?;
     let keys = db::cert_active_keys(conn, id)?
         .with_context(|| format!("profile {id} has no active certificate"))?;
     let pki = db::pki_require(conn)?;

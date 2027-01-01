@@ -5,11 +5,12 @@ use std::os::fd::FromRawFd;
 
 use anyhow::{Context, Result};
 use tokio::net::UnixListener;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::db::{self, DbWorker};
 use crate::error::fatal;
 use crate::paths::Paths;
+use crate::settings::Upstreams;
 use crate::{control, dnsmasq, fsutil, logging, pki, settings};
 
 /// Stop with a fatal error if the runtime directory is missing or is not a
@@ -83,6 +84,16 @@ pub(super) async fn listen_and_apply(
     if let Err(e) = log.set_level(&level) {
         warn!("{e:#}");
     }
+    // Only a manual change of the DB can make this value invalid. The VPN
+    // continues without DNS, and the user can set a correct value.
+    let upstreams = Upstreams::parse(&upstreams).unwrap_or_else(|reason| {
+        error!(
+            "invalid value of {key} '{upstreams}': {reason}. DNS in the tunnel does not work. \
+             Set a correct value with `tovpn config set {key} IP,IP`",
+            key = settings::DNS_UPSTREAMS
+        );
+        Upstreams::default()
+    });
     dnsmasq::write_servers(paths, &upstreams).context("cannot write the dnsmasq servers file")?;
     Ok(listener)
 }

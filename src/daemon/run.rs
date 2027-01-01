@@ -129,18 +129,13 @@ impl Launch {
         let (row, subnet, mtu) = self
             .db
             .call(|c| {
-                let row = db::pki_require(c)?;
                 Ok((
-                    row,
-                    db::get_setting(c, settings::VPN_SUBNET)?,
-                    db::get_setting(c, settings::VPN_MTU)?,
+                    db::pki_require(c)?,
+                    db::get_parsed(c, settings::VPN_SUBNET, Subnet::parse)?,
+                    db::get_parsed(c, settings::VPN_MTU, Mtu::parse)?,
                 ))
             })
             .await?;
-        let subnet = Subnet::parse(&subnet)
-            .with_context(|| format!("invalid value of {}: {subnet}", settings::VPN_SUBNET))?;
-        let mtu = Mtu::parse(&mtu)
-            .with_context(|| format!("invalid value of {}: {mtu}", settings::VPN_MTU))?;
         let conf = render::server_conf(p, self.disable_dco, subnet, mtu);
         for (path, text) in [
             (p.ca_cert(), row.ca_cert.as_str()),

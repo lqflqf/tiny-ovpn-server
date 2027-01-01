@@ -318,6 +318,35 @@ async fn setting_change_during_the_daemon_start_applies() {
     assert_eq!(servers, "server=9.9.9.9\n");
 }
 
+/// An invalid DNS server in the DB does not stop the daemon, and the daemon
+/// does not use a part of the list.
+#[tokio::test]
+async fn invalid_dns_servers_do_not_stop_the_daemon() {
+    let (_dir, daemon, _events) = daemon(true);
+    std::fs::create_dir_all(&daemon.paths.dnsmasq_dir).unwrap();
+    daemon
+        .db
+        .call(|c| {
+            Ok(c.execute(
+                "UPDATE settings SET value = '1.1.1.1,x' WHERE key = ?1",
+                [settings::DNS_UPSTREAMS],
+            )?)
+        })
+        .await
+        .unwrap();
+    let paths = &daemon.paths;
+    startup::listen_and_apply(&daemon.db, paths, &daemon.log)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(paths.dnsmasq_servers()).unwrap(),
+        ""
+    );
+    let request = Request::SettingChanged(settings::DNS_UPSTREAMS.into());
+    let err = ctl::run(daemon.ctl_ctx(), request).await.err().unwrap();
+    assert!(err.to_string().contains("dns.upstreams"), "{err}");
+}
+
 /// An interface of an earlier OpenVPN is deleted before OpenVPN starts, with
 /// the `ip` program of [`Tools`].
 #[tokio::test]
