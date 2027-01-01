@@ -139,7 +139,7 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tool
     .await?;
     dnsmasq::write_conf(&paths).context("cannot write the dnsmasq configuration")?;
     // Tell s6 that the daemon is ready only after the control socket exists.
-    let listener = startup::listen_and_apply(&db, &paths, &log).await?;
+    let listener = startup::listen_and_apply(&db, &paths, &log, &tools.dnsmasq(&paths)).await?;
     startup::notify_ready(opts.notify_fd);
 
     let (ctl_tx, ctl_rx) = mpsc::channel(32);

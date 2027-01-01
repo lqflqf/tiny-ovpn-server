@@ -20,6 +20,8 @@ use crate::fsutil;
 const WORK_PREFIX: &str = ".tovpn-backup-";
 const WORK_SUFFIX: &str = ".tmp";
 const WORK_ID_BYTES: usize = 8;
+/// Try to make a work file this number of times.
+const CREATE_TRIES: u32 = 5;
 
 /// Write a copy of the DB to the new file `dest` (mode 0600).
 ///
@@ -66,6 +68,18 @@ struct WorkFile {
 
 impl WorkFile {
     fn create(dir: &Path) -> Result<Self> {
+        for _ in 0..CREATE_TRIES {
+            let work = Self::try_create(dir)?;
+            // The clean-up of a different backup can find and delete the file
+            // before it has the lock. With the lock, it cannot.
+            if work.file.metadata()?.nlink() > 0 {
+                return Ok(work);
+            }
+        }
+        bail!("other backups deleted the temporary file. Try again")
+    }
+
+    fn try_create(dir: &Path) -> Result<Self> {
         let id = crate::pki::random_hex(WORK_ID_BYTES)?;
         let path = dir.join(format!("{WORK_PREFIX}{id}{WORK_SUFFIX}"));
         let file = OpenOptions::new()
@@ -79,12 +93,7 @@ impl WorkFile {
         if let Err(e) = file.lock() {
             tracing::debug!("cannot lock {}: {e}", path.display());
         }
-        let work = Self { path, file };
-        // A different backup can find the file before it has the lock.
-        if work.file.metadata()?.nlink() == 0 {
-            bail!("a different backup deleted the temporary file. Try again");
-        }
-        Ok(work)
+        Ok(Self { path, file })
     }
 }
 
@@ -218,6 +227,24 @@ mod tests {
         let path = running.path.clone();
         drop(running);
         assert!(!path.exists());
+    }
+
+    /// Backups at the same time do not delete the work files of each other.
+    #[test]
+    fn clean_up_during_other_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..200 {
+                        let work = WorkFile::create(dir.path()).unwrap();
+                        clean_up(dir.path());
+                        assert!(work.path.exists());
+                    }
+                });
+            }
+        });
+        assert!(work_files(dir.path()).is_empty());
     }
 
     /// The two methods to publish do not replace a file, and they leave no

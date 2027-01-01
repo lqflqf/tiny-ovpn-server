@@ -27,8 +27,8 @@ use crate::profiles::{self, tests::add_req};
 /// - `nft` reads the ruleset. If `bin/nft.fail` exists, it fails after 0.5 s.
 /// - `s6-svc` adds its action to `<service>.calls`. Then it copies the socket
 ///   tables in `<service>.next`, if they exist, to `proc-net`.
-/// - `s6-svstat` shows that the service is up. If `<service>.hang` exists, it
-///   sleeps.
+/// - `s6-svstat` shows the text in `<service>.up`, or `true` without this file.
+///   If `<service>.hang` exists, it sleeps.
 /// - `ip` adds its arguments to `bin/ip.calls`.
 fn fake_tools(test_dir: &Path) -> Tools {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -54,7 +54,8 @@ fn fake_tools(test_dir: &Path) -> Tools {
             ),
             (
                 "s6-svstat",
-                "[ -e \"$3.hang\" ] && exec sleep 600\necho true\n",
+                "[ -e \"$3.hang\" ] && exec sleep 600\n\
+                 cat \"$3.up\" 2>/dev/null || echo true\n",
             ),
             ("ip", "echo \"$*\" >> \"$0.calls\"\n"),
         ] {
@@ -327,9 +328,35 @@ async fn setting_change_during_the_daemon_start_applies() {
         db::set_setting(c, settings::DNS_UPSTREAMS, "9.9.9.9")?;
         Ok(())
     });
-    let _listener = startup::listen_and_apply(&db, &paths, &log).await.unwrap();
+    let dnsmasq = daemon.tools.dnsmasq(&paths);
+    let _listener = startup::listen_and_apply(&db, &paths, &log, &dnsmasq)
+        .await
+        .unwrap();
     let servers = std::fs::read_to_string(paths.dnsmasq_servers()).unwrap();
     assert_eq!(servers, "server=9.9.9.9\n");
+}
+
+/// If only the daemon starts again, it tells the running dnsmasq to read the
+/// DNS servers. At the first start, dnsmasq does not run yet.
+#[tokio::test]
+async fn daemon_start_reloads_a_running_dnsmasq() {
+    let (_dir, daemon, _events) = daemon(true);
+    let paths = &daemon.paths;
+    std::fs::create_dir_all(&paths.dnsmasq_dir).unwrap();
+    let dnsmasq = daemon.tools.dnsmasq(paths);
+    let calls = paths.dnsmasq_service.with_extension("calls");
+    let up = paths.dnsmasq_service.with_extension("up");
+    std::fs::write(&up, "false").unwrap();
+    let start = async || {
+        startup::listen_and_apply(&daemon.db, paths, &daemon.log, &dnsmasq)
+            .await
+            .unwrap()
+    };
+    start().await;
+    assert!(!calls.exists());
+    std::fs::write(&up, "true").unwrap();
+    start().await;
+    assert_eq!(std::fs::read_to_string(&calls).unwrap(), "-h\n");
 }
 
 /// An invalid DNS server in the DB does not stop the daemon, and the daemon
@@ -349,7 +376,8 @@ async fn invalid_dns_servers_do_not_stop_the_daemon() {
         .await
         .unwrap();
     let paths = &daemon.paths;
-    startup::listen_and_apply(&daemon.db, paths, &daemon.log)
+    let dnsmasq = daemon.tools.dnsmasq(paths);
+    startup::listen_and_apply(&daemon.db, paths, &daemon.log, &dnsmasq)
         .await
         .unwrap();
     assert_eq!(

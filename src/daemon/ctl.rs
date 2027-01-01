@@ -333,7 +333,7 @@ impl Daemon {
             db: self.db.clone(),
             paths: self.paths.clone(),
             openvpn: self.tools.openvpn.clone(),
-            dnsmasq: self.dnsmasq_control(),
+            dnsmasq: self.tools.dnsmasq(&self.paths),
             log: self.log.clone(),
             settings_lock: Arc::clone(&self.settings_lock),
             run_id: self.run_id(),

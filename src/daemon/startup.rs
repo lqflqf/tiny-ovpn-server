@@ -8,6 +8,7 @@ use tokio::net::UnixListener;
 use tracing::{error, info, warn};
 
 use crate::db::{self, DbWorker};
+use crate::dnsmasq::ServiceState;
 use crate::error::fatal;
 use crate::paths::Paths;
 use crate::settings::Upstreams;
@@ -90,6 +91,7 @@ pub(super) async fn listen_and_apply(
     db: &DbWorker,
     paths: &Paths,
     log: &logging::Handle,
+    dnsmasq: &dnsmasq::Control,
 ) -> Result<UnixListener> {
     let listener = control::listen(&paths.ctl_sock())?;
     let (level, upstreams) = db
@@ -114,6 +116,13 @@ pub(super) async fn listen_and_apply(
         Upstreams::default()
     });
     dnsmasq::write_servers(paths, &upstreams).context("cannot write the dnsmasq servers file")?;
+    // If only the daemon starts again, for example after a crash, dnsmasq
+    // continues to run with the old servers.
+    if dnsmasq.state().await == ServiceState::Up
+        && let Err(e) = dnsmasq.reload().await
+    {
+        warn!("cannot tell dnsmasq to read the DNS servers: {e:#}");
+    }
     Ok(listener)
 }
 

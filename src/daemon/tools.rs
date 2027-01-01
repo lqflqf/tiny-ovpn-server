@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use crate::openvpn;
+use crate::paths::Paths;
+use crate::{dnsmasq, openvpn};
 
 /// External programs that the daemon runs. Tests use other programs.
 #[derive(Debug, Clone)]
@@ -28,6 +29,18 @@ impl Default for Tools {
                 sys_net: PathBuf::from("/sys/class/net"),
             },
             proc_net: PathBuf::from("/proc/net"),
+        }
+    }
+}
+
+impl Tools {
+    /// Control of the dnsmasq service with these programs.
+    pub fn dnsmasq(&self, paths: &Paths) -> dnsmasq::Control {
+        dnsmasq::Control {
+            s6_svc: self.s6_svc.clone(),
+            s6_svstat: self.s6_svstat.clone(),
+            service: paths.dnsmasq_service.clone(),
+            proc_net: self.proc_net.clone(),
         }
     }
 }
