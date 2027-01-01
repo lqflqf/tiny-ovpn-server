@@ -875,6 +875,31 @@ fn shutdown_in_backoff_sends_the_response() {
     assert!(response.contains("\"ok\":true"), "{response:?}");
 }
 
+/// If the CRL write after a profile change fails, the next maintenance writes
+/// the CRL again.
+#[tokio::test]
+async fn failed_crl_write_is_done_again() {
+    let (_dir, mut daemon, mut events) = daemon(true);
+    std::fs::remove_dir(&daemon.paths.crl_dir).unwrap();
+    let mut maintenance = async |daemon: &mut Daemon| {
+        daemon.start_maintenance();
+        let Some(Event::Maintenance(report)) = events.recv().await else {
+            panic!("no maintenance result");
+        };
+        daemon.on_maintenance_done(report);
+        report.crl_written
+    };
+    assert!(!maintenance(&mut daemon).await, "the CRL is not due");
+
+    let change = ctl::run(daemon.ctl_ctx(), Request::ProfileDeactivate { id: 1 }).await;
+    let response = daemon.on_ctl_done(change).await;
+    assert!(response.error.unwrap().contains("cannot write the CRL"));
+    std::fs::create_dir(&daemon.paths.crl_dir).unwrap();
+    assert!(maintenance(&mut daemon).await);
+    assert!(daemon.paths.crl().exists());
+    assert!(!maintenance(&mut daemon).await, "the CRL is written");
+}
+
 /// A maintenance result for an earlier OpenVPN run does not restart OpenVPN.
 #[tokio::test]
 async fn maintenance_restart_applies_only_to_the_examined_run() {

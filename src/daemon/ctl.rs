@@ -7,7 +7,6 @@ use rusqlite::Connection;
 use serde_json::json;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::sync::oneshot;
 
 use tracing::{debug, error, info, warn};
@@ -322,7 +321,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn ctl_ctx(&self) -> Ctx {
+    pub(super) fn ctl_ctx(&self) -> Ctx {
         Ctx {
             db: self.db.clone(),
             paths: self.paths.clone(),
@@ -386,10 +385,9 @@ impl Daemon {
             }) => {
                 if let Err(e) = &crl {
                     error!("cannot write the CRL: {e}; the daemon tries again in one hour");
-                    self.crl_failed = true;
+                    self.crl.failed();
                 } else {
-                    self.last_crl = Instant::now();
-                    self.crl_failed = false;
+                    self.crl.written();
                 }
                 // Disconnect the sessions also if the CRL write failed: the
                 // DB change is committed, and the client check uses the DB.

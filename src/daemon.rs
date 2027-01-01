@@ -282,10 +282,7 @@ struct Daemon {
     run: Option<Run>,
     dco_failures: dco::Failures,
     disable_dco: bool,
-    last_crl: Instant,
-    /// True if the last CRL write after a profile change failed. The hourly
-    /// maintenance then writes the CRL again.
-    crl_failed: bool,
+    crl: maint::CrlState,
     /// Time of the last deletion of old sessions. `None`: not done yet.
     last_purge: Option<Instant>,
     /// Session closes that failed, or did not fit in the DB queue.
@@ -315,8 +312,7 @@ impl Daemon {
             run: None,
             dco_failures: dco::Failures::default(),
             disable_dco: false,
-            last_crl: Instant::now(),
-            crl_failed: false,
+            crl: maint::CrlState::new(),
             last_purge: None,
             pending_closes: Vec::new(),
             maint_running: false,

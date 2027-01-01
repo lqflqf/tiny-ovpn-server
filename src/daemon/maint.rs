@@ -15,6 +15,38 @@ use crate::{db, pki, profiles};
 /// Delete closed sessions after this time.
 const SESSION_HISTORY_SECS: i64 = 30 * crate::SECS_PER_DAY;
 
+/// Shows if the daemon must sign and write the CRL again.
+#[derive(Debug)]
+pub(super) struct CrlState {
+    /// Time of the last write.
+    last_write: Instant,
+    /// The last write after a profile change failed.
+    failed: bool,
+}
+
+impl CrlState {
+    /// The daemon writes the CRL when it starts.
+    pub(super) fn new() -> Self {
+        Self {
+            last_write: Instant::now(),
+            failed: false,
+        }
+    }
+
+    pub(super) fn written(&mut self) {
+        *self = Self::new();
+    }
+
+    pub(super) fn failed(&mut self) {
+        self.failed = true;
+    }
+
+    /// True after a failed write, and one day after the last write.
+    fn due(&self) -> bool {
+        self.failed || self.last_write.elapsed() >= DAY
+    }
+}
+
 /// The jobs that are due.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Due {
@@ -116,7 +148,7 @@ impl Daemon {
         }
         self.maint_running = true;
         let due = Due {
-            crl: self.crl_failed || self.last_crl.elapsed() >= DAY,
+            crl: self.crl.due(),
             purge: self.last_purge.is_none_or(|t| t.elapsed() >= DAY),
             running_server_not_after: self.running_server_not_after(),
         };
@@ -139,8 +171,7 @@ impl Daemon {
     pub(super) fn on_maintenance_done(&mut self, report: Report) -> bool {
         self.maint_running = false;
         if report.crl_written {
-            self.last_crl = Instant::now();
-            self.crl_failed = false;
+            self.crl.written();
         }
         if report.purged {
             self.last_purge = Some(Instant::now());
