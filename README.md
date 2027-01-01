@@ -49,16 +49,20 @@ this rule, and I recommend the same rule for the host.
 
 ### The image
 
-Measured memory use of `2.7.10-r4` on `linux/amd64`. The process values are
-RSS. The container value is from `docker stats` and includes some page cache.
-The values are almost the same with DCO and with tun:
+Measured memory use of `2.7.10-r13` on `linux/amd64`. The process values are
+RSS. They are almost the same with DCO and with tun:
 
 | Process | Idle | 10 clients |
 |---|---|---|
-| `tovpn` | 6.5 MB | 6.5 MB |
-| `openvpn` | 6.7 MB | 9.2 MB |
+| `tovpn` | 3.5 MB | 3.5 MB |
+| `openvpn` | 6.8 MB | 9.4 MB |
 | `dnsmasq` | 1.2 MB | 1.2 MB |
-| All of the container | 5 to 12 MiB | 8 to 14 MiB |
+| All of the container | 5 to 19 MiB | 7 to 21 MiB |
+
+The container value is from `docker stats` and includes page cache. It is low
+if the files of the image are already in the page cache of the host, and high
+if the container reads them from the disk. The kernel can get this cache back
+when it needs memory.
 
 - I selected Rust, not Go, for `tovpn` to keep the memory use low. Rust does
   not need a garbage collector or a large runtime.
@@ -69,8 +73,8 @@ The values are almost the same with DCO and with tun:
   server and no script interpreter.
 - One OpenVPN process serves UDP and TCP. Each client adds approximately
   0.25 MB.
-- Alpine Linux and s6-overlay: approximately 13 MB compressed and 45 MB on
-  the disk.
+- Alpine Linux and s6-overlay: the image is approximately 10 MB compressed
+  and 35 MB on the disk.
 
 ### The host
 
