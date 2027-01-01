@@ -164,7 +164,7 @@ fn main() -> ExitCode {
         Command::Serve { notify_fd } => serve(notify_fd, logging::init()),
         Command::Cleanup => {
             logging::init();
-            match daemon::cleanup(&Paths::from_env()) {
+            match daemon::cleanup(&Paths::production()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     tracing::error!("{e:#}");
@@ -196,7 +196,7 @@ fn client(cmd: impl Future<Output = anyhow::Result<ExitCode>>) -> ExitCode {
 }
 
 async fn config(command: ConfigCommand) -> anyhow::Result<ExitCode> {
-    let paths = Paths::from_env();
+    let paths = Paths::production();
     let conn = cli::open_db(&paths)?;
     let (key, value) = match command {
         ConfigCommand::List => {
@@ -233,7 +233,7 @@ async fn config(command: ConfigCommand) -> anyhow::Result<ExitCode> {
 }
 
 async fn server(command: ServerCommand) -> anyhow::Result<ExitCode> {
-    let paths = Paths::from_env();
+    let paths = Paths::production();
     match command {
         ServerCommand::Restart => {
             cli::server_restart(&paths).await?;
@@ -257,7 +257,7 @@ async fn server(command: ServerCommand) -> anyhow::Result<ExitCode> {
 }
 
 async fn profile(command: ProfileCommand) -> anyhow::Result<ExitCode> {
-    let paths = Paths::from_env();
+    let paths = Paths::production();
     let text = match command {
         ProfileCommand::Add {
             name,
@@ -322,7 +322,7 @@ fn export_file_name(name: &str, protocol: Protocol) -> String {
 }
 
 async fn session(command: SessionCommand) -> anyhow::Result<ExitCode> {
-    let paths = Paths::from_env();
+    let paths = Paths::production();
     let text = match command {
         SessionCommand::List { profile } => cli::session_list(&paths, profile).await?,
         SessionCommand::Kill { id } => cli::session_kill(&paths, id).await?,

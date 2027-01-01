@@ -62,7 +62,6 @@ COPY --from=tovpn /build/target/release/tovpn /usr/bin/tovpn
 COPY docker/rootfs/ /
 ENV S6_KEEP_ENV=1 \
     S6_BEHAVIOUR_IF_STAGE2_FAILS=2 \
-    S6_KILL_GRACETIME=10000 \
     S6_VERBOSITY=1
 LABEL org.opencontainers.image.source="https://github.com/lqflqf/tiny-ovpn-server" \
       org.opencontainers.image.description="Small OpenVPN Community server with a CLI" \

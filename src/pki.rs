@@ -386,14 +386,12 @@ mod tests {
         assert_eq!(normalize_hex(&x.raw_serial_as_string()), cli.serial);
     }
 
-    /// Run with `TOVPN_TEST_OPENVPN=/path/to/openvpn`.
+    /// This uses `openvpn` from `PATH`. To use a different program file, set
+    /// `TOVPN_TEST_OPENVPN=/path/to/openvpn`.
     #[tokio::test]
     #[ignore = "needs the openvpn binary"]
     async fn tls_crypt_v2_keys_with_openvpn() {
-        let Some(bin) = std::env::var_os("TOVPN_TEST_OPENVPN") else {
-            return;
-        };
-        let bin = bin.to_string_lossy().into_owned();
+        let bin = std::env::var("TOVPN_TEST_OPENVPN").unwrap_or_else(|_| "openvpn".into());
         let dir = tempfile::tempdir().unwrap();
         let srv = genkey_tls_crypt_v2_server(&bin, dir.path()).await.unwrap();
         assert!(srv.starts_with("-----BEGIN OpenVPN tls-crypt-v2 server key-----"));

@@ -334,14 +334,11 @@ mod tests {
         assert!(rules.contains("maxseg size set 1360"));
     }
 
-    /// Run with `TOVPN_TEST_NFT=1` in a private network namespace:
+    /// Run in a private network namespace:
     /// `unshare -n cargo test -- --ignored nft_syntax`.
     #[test]
     #[ignore = "needs nft and CAP_NET_ADMIN"]
     fn nft_syntax_is_accepted_by_nft() {
-        if std::env::var_os("TOVPN_TEST_NFT").is_none() {
-            return;
-        }
         use std::io::Write;
         let mut child = std::process::Command::new("nft")
             .args(["-c", "-f", "-"])

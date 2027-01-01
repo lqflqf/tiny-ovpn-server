@@ -263,7 +263,8 @@ tovpn config reset <key>          # set the default again
   change needs no new export.
 - If the daemon does not run, `config set` saves the value for the next
   start.
-- `TOVPN_DATA_DIR` (default `/data`) is the directory of `tovpn.db`.
+- The database is always `/data/tovpn.db` in the container. To keep it in a
+  different location on the host, change the volume that you mount at `/data`.
 
 ### First values from the environment
 
@@ -273,6 +274,8 @@ setting. `<KEY>` is the key in upper case with `_` for `.`, for example
 
 - The daemon checks the variables at each start. An invalid value stops the
   container with exit code 100. An empty variable is ignored.
+- If a `TOVPN_` variable is unknown, the daemon ignores it and the log shows a
+  warning. Examine the name for typing errors.
 - After the first start, the variables do not change the settings, and the
   log tells you. Use `tovpn config set`.
 - `config reset` sets the built-in default, not the variable value. The

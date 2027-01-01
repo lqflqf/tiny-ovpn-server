@@ -3,7 +3,11 @@
 //! All configuration is in the SQLite `settings` table. This module defines
 //! the keys, their default values and their validators.
 
+use std::ffi::OsString;
 use std::net::Ipv4Addr;
+
+/// Prefix of the environment variables of the daemon.
+const ENV_PREFIX: &str = "TOVPN_";
 
 /// Type of a setting value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,7 +326,21 @@ pub fn data_ciphers(preferred: &str) -> Option<String> {
 /// setting: `TOVPN_`, then the key in uppercase with `_` for `.`. For
 /// example, `server.udp_port` gives `TOVPN_SERVER_UDP_PORT`.
 pub fn env_name(key: &str) -> String {
-    format!("TOVPN_{}", key.to_ascii_uppercase().replace('.', "_"))
+    format!("{ENV_PREFIX}{}", key.to_ascii_uppercase().replace('.', "_"))
+}
+
+/// The variable names with the prefix `TOVPN_` that the daemon does not read,
+/// in alphabetical order. They are usually typing errors.
+pub fn unknown_env_names(names: impl IntoIterator<Item = OsString>) -> Vec<String> {
+    let mut out: Vec<String> = names
+        .into_iter()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| {
+            name.starts_with(ENV_PREFIX) && !SETTINGS.iter().any(|def| env_name(def.key) == *name)
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// The first values of the settings from the environment ([`env_name`]).
@@ -427,7 +445,6 @@ mod tests {
                 ("TOVPN_LOG_LEVEL", "DEBUG"),
                 ("TOVPN_SERVER_PUBLIC_HOST", "VPN.example.com"),
                 ("TOVPN_SERVER_TCP_PORT", " "),
-                ("TOVPN_DATA_DIR", "/x"),
             ]))
             .unwrap(),
             vec![
@@ -440,6 +457,26 @@ mod tests {
             err.to_string(),
             "invalid value for TOVPN_SERVER_UDP_PORT: use a port from 1 to 65535"
         );
+    }
+
+    #[test]
+    fn unknown_environment_names() {
+        let unknown = |names: &[&str]| unknown_env_names(names.iter().map(OsString::from));
+        let known: Vec<String> = SETTINGS.iter().map(|d| env_name(d.key)).collect();
+        let known: Vec<&str> = known.iter().map(String::as_str).collect();
+        assert!(unknown(&known).is_empty());
+        assert!(unknown(&["PATH", "MY_TOVPN_X", "TOVPN"]).is_empty());
+        assert_eq!(
+            unknown(&["TOVPN_UDP_PORT", "TOVPN_LOG_LEVEL", "TOVPN_PUBLIC_HOST"]),
+            ["TOVPN_PUBLIC_HOST", "TOVPN_UDP_PORT"]
+        );
+    }
+
+    #[test]
+    fn unknown_environment_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let name = OsString::from_vec(b"TOVPN_\xff".to_vec());
+        assert_eq!(unknown_env_names([name]), ["TOVPN_\u{fffd}"]);
     }
 
     #[test]

@@ -99,7 +99,7 @@ impl Default for Tools {
 pub async fn run(opts: Options, log: logging::Handle) -> Result<()> {
     fsutil::set_umask(0o077);
     crate::banner::print();
-    run_with(Paths::from_env(), opts, log, Tools::default()).await
+    run_with(Paths::production(), opts, log, Tools::default()).await
 }
 
 /// Stop an orphaned OpenVPN and delete the key files. The s6 `finish` script runs this.
@@ -120,6 +120,14 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tool
     orphan::remove_temp_files(&paths.run_dir);
     fsutil::ensure_dir(&paths.crl_dir, 0o755).map_err(|e| fatal(format!("{e:#}")))?;
     fsutil::ensure_dir(&paths.dnsmasq_dir, 0o755).map_err(|e| fatal(format!("{e:#}")))?;
+    // `std::env::vars` panics if a variable is not UTF-8.
+    let unknown = settings::unknown_env_names(std::env::vars_os().map(|(name, _)| name));
+    if !unknown.is_empty() {
+        warn!(
+            variables = %unknown.join(","),
+            "unknown environment variables are ignored; examine the names"
+        );
+    }
     let seeds =
         settings::seeds_from(|name| std::env::var(name).ok()).map_err(|e| fatal(format!("{e}")))?;
     let seed_names: Vec<String> = seeds.iter().map(|(k, _)| settings::env_name(k)).collect();
