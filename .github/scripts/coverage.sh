@@ -17,6 +17,7 @@ floors='{
     "src/daemon/auth.rs": 95,
     "src/settings.rs": 95,
     "src/db/pki.rs": 95,
+    "src/db/certs.rs": 95,
     "src/mgmt.rs": 90,
     "src/profiles.rs": 90,
     "src/db/backup.rs": 90
