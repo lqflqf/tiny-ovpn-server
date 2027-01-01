@@ -11,11 +11,11 @@ mod ctl;
 mod dco;
 mod dns;
 mod maint;
+mod run;
 mod startup;
 mod tools;
 
-use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,17 +25,17 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, error, info, trace, warn};
 
 pub use auth::{Decision, auth_decision, connect_decision};
+use run::Run;
 use tools::Tools;
 
 use crate::control::{self, Incoming, Response};
 use crate::db::{self, DbWorker};
 use crate::error::{fatal, is_fatal};
 use crate::mgmt::{self, ClientEventKind, Message};
-use crate::openvpn::{self, DcoState};
+use crate::openvpn;
 use crate::orphan;
 use crate::paths::Paths;
-use crate::settings::{Mtu, Subnet};
-use crate::{dnsmasq, fsutil, logging, nft, render, settings};
+use crate::{dnsmasq, fsutil, logging, settings};
 
 /// Daemon options.
 #[derive(Debug, Default, Clone)]
@@ -256,9 +256,18 @@ impl Inputs {
     }
 }
 
+/// Why an OpenVPN run ends.
 enum Exit {
     ChildExited(String),
     MgmtLost,
+    Restart,
+    Shutdown,
+}
+
+/// Result of [`Daemon::wait_for`].
+enum Waited<T> {
+    Done(T),
+    /// OpenVPN must restart.
     Restart,
     Shutdown,
 }
@@ -269,16 +278,10 @@ struct Daemon {
     log: logging::Handle,
     tools: Tools,
     events: mpsc::Sender<Event>,
-    run_id: i64,
-    mgmt: Option<mgmt::Connection>,
-    child: Option<openvpn::Child>,
-    dco: DcoState,
+    /// The current OpenVPN process. `None` if OpenVPN is stopped.
+    run: Option<Run>,
     dco_failures: dco::Failures,
     disable_dco: bool,
-    /// Expiry of the server certificate that the running OpenVPN uses.
-    running_server_not_after: Option<i64>,
-    /// Tunnel address of the server of the last OpenVPN start.
-    server_ip: Option<Ipv4Addr>,
     last_crl: Instant,
     /// True if the last CRL write after a profile change failed. The hourly
     /// maintenance then writes the CRL again.
@@ -287,10 +290,6 @@ struct Daemon {
     last_purge: Option<Instant>,
     /// Session closes that failed, or did not fit in the DB queue.
     pending_closes: Vec<clients::Close>,
-    /// Byte counts (received, sent) by CID that are not in the DB yet.
-    counts: HashMap<u64, (u64, u64)>,
-    /// Time to store `counts`. `None` if there are no counts.
-    counts_due: Option<tokio::time::Instant>,
     /// True while a maintenance task runs.
     maint_running: bool,
     /// Number of control tasks that did not send their result.
@@ -313,20 +312,13 @@ impl Daemon {
             log,
             tools,
             events,
-            run_id: 0,
-            mgmt: None,
-            child: None,
-            dco: DcoState::default(),
+            run: None,
             dco_failures: dco::Failures::default(),
             disable_dco: false,
-            running_server_not_after: None,
-            server_ip: None,
             last_crl: Instant::now(),
             crl_failed: false,
             last_purge: None,
             pending_closes: Vec::new(),
-            counts: HashMap::new(),
-            counts_due: None,
             maint_running: false,
             ctl_pending: 0,
             settings_lock: Arc::default(),
@@ -351,20 +343,15 @@ impl Daemon {
         let mut backoff = Duration::from_secs(1);
         loop {
             let started = Instant::now();
-            // A shutdown request stops the start-up, so that the daemon
-            // stops before the s6 `timeout-kill`.
-            let start = tokio::select! {
-                r = self.start_openvpn() => Some(r),
-                () = shutdown_requested(&mut inputs.shutdown) => None,
-            };
-            let exit = match start {
-                None => Exit::Shutdown,
-                Some(Ok((mgmt_rx, dco_rx))) => self.supervise(mgmt_rx, dco_rx, &mut inputs).await,
-                Some(Err(e)) if is_fatal(&e) => {
+            let exit = match self.start(&mut inputs).await {
+                Ok(ControlFlow::Continue(mgmt_rx)) => self.supervise(mgmt_rx, &mut inputs).await,
+                Ok(ControlFlow::Break(exit)) => exit,
+                Err(e) if is_fatal(&e) => {
+                    self.finish_ctl(&mut inputs).await;
                     self.stop_openvpn(false).await;
                     return Err(e);
                 }
-                Some(Err(e)) => {
+                Err(e) => {
                     error!("cannot start OpenVPN: {e:#}");
                     Exit::ChildExited("start failed".into())
                 }
@@ -399,7 +386,9 @@ impl Daemon {
                 seconds = backoff.as_secs(),
                 "waiting before the next OpenVPN start"
             );
-            if self.wait(backoff, &mut inputs).await {
+            // A restart request ends the wait.
+            let wait = self.wait_for(tokio::time::sleep(backoff), &mut inputs);
+            if matches!(wait.await, Waited::Shutdown) {
                 info!("stopping");
                 self.finish_ctl(&mut inputs).await;
                 return Ok(());
@@ -408,26 +397,65 @@ impl Daemon {
         }
     }
 
-    /// Wait, but answer control requests. Return true on a shutdown request.
-    async fn wait(&mut self, delay: Duration, inputs: &mut Inputs) -> bool {
-        let sleep = tokio::time::sleep(delay);
-        tokio::pin!(sleep);
+    /// Wait for the result of `f`, but answer the control requests. A restart
+    /// or shutdown request ends the wait and drops `f`.
+    async fn wait_for<T>(&mut self, f: impl Future<Output = T>, inputs: &mut Inputs) -> Waited<T> {
+        tokio::pin!(f);
         loop {
             tokio::select! {
-                () = &mut sleep => return false,
+                result = &mut f => return Waited::Done(result),
                 Some(inc) = inputs.ctl_rx.recv() => {
                     if self.on_ctl(inc) {
-                        return false;
+                        return Waited::Restart;
                     }
                 }
-                // OpenVPN starts again after the wait, so a restart request
-                // from the maintenance has no effect here.
                 Some(ev) = inputs.events_rx.recv() => {
-                    self.on_event(ev).await;
+                    if self.on_event(ev).await {
+                        return Waited::Restart;
+                    }
                 }
-                () = shutdown_requested(&mut inputs.shutdown) => return true,
+                () = shutdown_requested(&mut inputs.shutdown) => return Waited::Shutdown,
             }
         }
+    }
+
+    /// Start OpenVPN and connect to it, and answer the control requests at the
+    /// same time. Return the management messages, or the reason why the run
+    /// ends before it is ready.
+    async fn start(
+        &mut self,
+        inputs: &mut Inputs,
+    ) -> Result<ControlFlow<Exit, mpsc::Receiver<Message>>> {
+        let launch = self.launch();
+        tokio::pin!(launch);
+        let mut restart = false;
+        let launched = loop {
+            match self.wait_for(launch.as_mut(), inputs).await {
+                Waited::Done(result) => break result,
+                // Do not drop `launch`: its thread that stops an orphaned
+                // OpenVPN would continue during the next start.
+                Waited::Restart => restart = true,
+                Waited::Shutdown => return Ok(ControlFlow::Break(Exit::Shutdown)),
+            }
+        };
+        match launched {
+            Ok(run) => self.run = Some(run),
+            Err(e) if restart && !is_fatal(&e) => error!("cannot start OpenVPN: {e:#}"),
+            Err(e) => return Err(e),
+        }
+        let Some(run) = self.run.as_ref().filter(|_| !restart) else {
+            return Ok(ControlFlow::Break(Exit::Restart));
+        };
+        let connect = run::connect(self.paths.mgmt_sock(), run.child.exited.clone());
+        let (conn, mgmt_rx) = match self.wait_for(connect, inputs).await {
+            Waited::Done(result) => result?,
+            Waited::Restart => return Ok(ControlFlow::Break(Exit::Restart)),
+            Waited::Shutdown => return Ok(ControlFlow::Break(Exit::Shutdown)),
+        };
+        if let Some(run) = self.run.as_mut() {
+            run.mgmt = Some(conn);
+        }
+        Ok(ControlFlow::Continue(mgmt_rx))
     }
 
     /// Before a shutdown, wait for the control tasks that run, so that the
@@ -452,10 +480,10 @@ impl Daemon {
         if self.disable_dco {
             return;
         }
-        let Some(child) = self.child.as_mut() else {
+        let Some(run) = self.run.as_mut() else {
             return;
         };
-        if !openvpn::has_dco_error(&child.final_lines().await) {
+        if !openvpn::has_dco_error(&run.child.final_lines().await) {
             return;
         }
         let failures = self.dco_failures.add(Instant::now());
@@ -468,121 +496,35 @@ impl Daemon {
         }
     }
 
-    async fn start_openvpn(
-        &mut self,
-    ) -> Result<(mpsc::Receiver<Message>, mpsc::Receiver<DcoState>)> {
-        let pid_file = self.paths.pid_file();
-        tokio::task::spawn_blocking(move || orphan::kill_orphan(&pid_file)).await??;
-
-        let (row, subnet, mtu) = self
-            .db
-            .call(|c| {
-                let row = db::pki_require(c)?;
-                Ok((
-                    row,
-                    db::get_setting(c, settings::VPN_SUBNET)?,
-                    db::get_setting(c, settings::VPN_MTU)?,
-                ))
-            })
-            .await?;
-        let subnet = Subnet::parse(&subnet)
-            .with_context(|| format!("invalid value of {}: {subnet}", settings::VPN_SUBNET))?;
-        let mtu = Mtu::parse(&mtu)
-            .with_context(|| format!("invalid value of {}: {mtu}", settings::VPN_MTU))?;
-        let p = &self.paths;
-        fsutil::atomic_write(&p.ca_cert(), row.ca_cert.as_bytes(), 0o600)?;
-        fsutil::atomic_write(&p.server_cert(), row.server_cert.as_bytes(), 0o600)?;
-        fsutil::atomic_write(&p.server_key(), row.server_key.as_bytes(), 0o600)?;
-        fsutil::atomic_write(
-            &p.tls_crypt_v2_server_key(),
-            row.tls_crypt_v2_server_key.as_bytes(),
-            0o600,
-        )?;
-        let conf = render::server_conf(p, self.disable_dco, subnet, mtu);
-        fsutil::atomic_write(&p.server_conf(), conf.as_bytes(), 0o600)?;
-
-        self.tools.links.delete(crate::TUN_DEV).await?;
-        nft::apply(&self.tools.nft, subnet, mtu)
-            .await
-            .map_err(|e| fatal(format!("cannot load the nftables rules: {e:#}")))?;
-
-        let (run_id, closed) = self
-            .db
-            .call(|c| {
-                let run_id = db::next_counter(c, RUN_ID_KEY)?;
-                Ok((run_id, db::sessions_close_all(c, crate::now())?))
-            })
-            .await?;
-        self.run_id = run_id;
-        if closed > 0 {
-            debug!(closed, "closed sessions of the previous OpenVPN run");
-        }
-
-        info!(
-            run_id = self.run_id,
-            dco_allowed = !self.disable_dco,
-            %subnet,
-            %mtu,
-            "starting OpenVPN"
-        );
-        let child = openvpn::spawn(&self.tools.openvpn, &self.paths.server_conf())?;
-        let recent = child.recent.clone();
-        let mut exited = child.exited.clone();
-        self.child = Some(child);
-        // Stop at once if OpenVPN stops before its management socket is ready.
-        let mgmt_sock = self.paths.mgmt_sock();
-        let (mut conn, rx) = tokio::select! {
-            r = mgmt::Connection::connect(&mgmt_sock, MGMT_CONNECT_TIMEOUT) => r?,
-            status = exit_status(&mut exited) => {
-                bail!("OpenVPN stopped during start-up ({status})");
-            }
-        };
-        conn.send("bytecount 60").await?;
-        // OpenVPN then tells when the tunnel is ready (`Message::Connected`).
-        conn.send("state on").await?;
-        conn.send("hold release").await?;
-        self.mgmt = Some(conn);
-        self.running_server_not_after = Some(row.server_not_after);
-        self.server_ip = Some(subnet.server_ip());
-
-        Ok((rx, dco::detect(&self.tools, recent, self.disable_dco)))
-    }
-
     async fn supervise(
         &mut self,
         mut mgmt_rx: mpsc::Receiver<Message>,
-        mut dco_rx: mpsc::Receiver<DcoState>,
         inputs: &mut Inputs,
     ) -> Exit {
-        let Some(mut exited) = self.child.as_ref().map(|c| c.exited.clone()) else {
+        let Some(run) = self.run.as_ref() else {
             return Exit::ChildExited("not started".into());
         };
+        let mut exited = run.child.exited.clone();
+        let mut dco_rx = dco::detect(&self.tools, run.child.recent.clone(), self.disable_dco);
         // The end of this function cancels the check, so that it cannot
         // restart dnsmasq in the next OpenVPN run.
         let mut dns_check: Option<dns::Check> = None;
         loop {
-            let counts_due = self.counts_due;
+            let counts_due = self.run.as_ref().and_then(|r| r.counts_due);
             tokio::select! {
                 msg = mgmt_rx.recv() => match msg {
                     Some(Message::Connected) => dns_check = self.dns_check(),
                     Some(m) => self.on_mgmt(m).await,
                     None => {
                         // The socket also closes when OpenVPN stops. Prefer that reason.
-                        if let Some(mut ex) = self.child.as_ref().map(|c| c.exited.clone())
-                            && tokio::time::timeout(
-                                Duration::from_millis(500),
-                                ex.wait_for(Option::is_some),
-                            )
-                            .await
-                            .is_ok()
-                        {
-                            let status = ex.borrow().clone().unwrap_or_default();
-                            return Exit::ChildExited(status);
-                        }
-                        return Exit::MgmtLost;
+                        let wait = run::exit_status(&mut exited);
+                        return match tokio::time::timeout(Duration::from_millis(500), wait).await {
+                            Ok(status) => Exit::ChildExited(status),
+                            Err(_) => Exit::MgmtLost,
+                        };
                     }
                 },
-                status = exit_status(&mut exited) => return Exit::ChildExited(status),
+                status = run::exit_status(&mut exited) => return Exit::ChildExited(status),
                 Some(inc) = inputs.ctl_rx.recv() => {
                     if self.on_ctl(inc) {
                         return Exit::Restart;
@@ -595,7 +537,9 @@ impl Daemon {
                 }
                 Some(state) = dco_rx.recv() => {
                     info!(active = state.active, reason = %state.reason, "DCO state");
-                    self.dco = state;
+                    if let Some(run) = self.run.as_mut() {
+                        run.dco = state;
+                    }
                 }
                 _ = inputs.maint.tick() => self.start_maintenance(),
                 _ = inputs.retry.tick(), if !self.pending_closes.is_empty() => self.retry_closes(),
@@ -606,31 +550,16 @@ impl Daemon {
         }
     }
 
-    // ohmyrust:allow RAW_BOOL_PARAM reason="private method; graceful selects SIGTERM or SIGKILL"
+    /// Stop OpenVPN ([`Run::stop`]), delete the key files and close the sessions.
+    // ohmyrust:allow RAW_BOOL_PARAM reason="private method; graceful selects the management command or SIGTERM"
     async fn stop_openvpn(&mut self, graceful: bool) {
-        if let Some(mut child) = self.child.take()
-            && !child.has_exited()
-        {
-            let deadline = Instant::now() + STOP_TIMEOUT;
-            let mut asked = false;
-            if graceful && let Some(m) = self.mgmt.as_mut() {
-                let ask = tokio::time::timeout(MGMT_WRITE_TIMEOUT, m.send("signal SIGTERM"));
-                asked = matches!(ask.await, Ok(Ok(())));
-            }
-            if !asked {
-                child.signal(libc::SIGTERM);
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if !child.wait_exit(left).await {
-                warn!("OpenVPN did not stop in time; sending SIGKILL");
-                child.signal(libc::SIGKILL);
-                child.wait_exit(KILL_TIMEOUT).await;
-            }
+        let mut last_counts = None;
+        if let Some(mut run) = self.run.take() {
+            run.stop(graceful).await;
+            last_counts = Some((run.id, run.take_counts()));
         }
-        self.mgmt = None;
-        self.dco = DcoState::default();
         remove_key_files(&self.paths);
-        let close = self.close_all_sessions();
+        let close = self.close_all_sessions(last_counts);
         match tokio::time::timeout(CLOSE_SESSIONS_TIMEOUT, close).await {
             Ok(Ok(0)) => {}
             Ok(Ok(n)) => debug!(closed = n, "closed the sessions of the stopped OpenVPN"),
@@ -642,17 +571,18 @@ impl Daemon {
 
     /// Run `write` on the management connection. Return `None` if there is
     /// no connection. If the write fails or does not end in
-    /// [`MGMT_WRITE_TIMEOUT`], close the connection: it is not usable now. OpenVPN then restarts, and the daemon closes all sessions.
+    /// [`MGMT_WRITE_TIMEOUT`], close the connection: it is not usable now.
+    /// OpenVPN then restarts, and the daemon closes all sessions.
     async fn write_mgmt(
         &mut self,
         write: impl AsyncFnOnce(&mut mgmt::Connection) -> Result<()>,
     ) -> Option<Result<()>> {
-        let m = self.mgmt.as_mut()?;
-        let result = tokio::time::timeout(MGMT_WRITE_TIMEOUT, write(m))
+        let run = self.run.as_mut()?;
+        let result = tokio::time::timeout(MGMT_WRITE_TIMEOUT, write(run.mgmt.as_mut()?))
             .await
             .unwrap_or_else(|_| Err(anyhow!("OpenVPN does not read the management commands")));
         if result.is_err() {
-            self.mgmt = None;
+            run.mgmt = None;
         }
         Some(result)
     }
@@ -672,19 +602,15 @@ impl Daemon {
         }
     }
 
-    /// Take the collected byte counts.
-    fn take_counts(&mut self) -> Vec<db::ByteCount> {
-        self.counts_due = None;
-        self.counts
-            .drain()
-            .map(|(cid, (bytes_in, bytes_out))| (cid, bytes_in, bytes_out))
-            .collect()
+    /// Number of the current OpenVPN run.
+    fn run_id(&self) -> Option<i64> {
+        self.run.as_ref().map(|r| r.id)
     }
 
     /// Store the collected byte counts in one DB job.
     fn store_counts(&mut self) {
-        let run_id = self.run_id;
-        let counts = self.take_counts();
+        let Some(run) = self.run.as_mut() else { return };
+        let (run_id, counts) = (run.id, run.take_counts());
         // A lost byte count is not important: the next one comes in 60 s.
         self.db.submit("store the byte counts", move |c| {
             db::sessions_bytes(c, run_id, &counts)
@@ -704,9 +630,9 @@ impl Daemon {
                 bytes_in,
                 bytes_out,
             } => {
-                self.counts.insert(cid, (bytes_in, bytes_out));
-                self.counts_due
-                    .get_or_insert_with(|| tokio::time::Instant::now() + COUNTS_WINDOW);
+                if let Some(run) = self.run.as_mut() {
+                    run.add_counts(cid, (bytes_in, bytes_out));
+                }
             }
             Message::Hold(_) => self.send_logged("hold release").await,
             Message::Error(e) => warn!("management error: {e}"),
@@ -751,17 +677,6 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
-}
-
-/// Wait until OpenVPN stops. Return its exit status text.
-async fn exit_status(exited: &mut watch::Receiver<Option<String>>) -> String {
-    // Copy the value, so that the borrow of the channel ends here.
-    exited
-        .wait_for(Option::is_some)
-        .await
-        .ok()
-        .and_then(|s| s.clone())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

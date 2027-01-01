@@ -79,7 +79,8 @@ impl Daemon {
     }
 
     pub(super) fn on_connect(&self, ev: ClientEvent) {
-        let (run_id, cid, kid) = (self.run_id, ev.cid, ev.kid.unwrap_or(0));
+        let Some(run_id) = self.run_id() else { return };
+        let (cid, kid) = (ev.cid, ev.kid.unwrap_or(0));
         let real = addr(&ev, "untrusted_ip", "untrusted_port");
         let job = auth::Connect {
             run_id,
@@ -108,7 +109,7 @@ impl Daemon {
         real: Option<String>,
         check: Check<(Decision, String)>,
     ) {
-        if run_id != self.run_id {
+        if Some(run_id) != self.run_id() {
             debug!(cid, "check result of an earlier OpenVPN run; not used");
             return;
         }
@@ -136,7 +137,8 @@ impl Daemon {
     }
 
     pub(super) fn on_reauth(&self, ev: ClientEvent) {
-        let (run_id, cid, kid) = (self.run_id, ev.cid, ev.kid.unwrap_or(0));
+        let Some(run_id) = self.run_id() else { return };
+        let (cid, kid) = (ev.cid, ev.kid.unwrap_or(0));
         let env = ev.env;
         self.spawn_check(
             move |c| auth_decision(c, &env, crate::now()),
@@ -156,7 +158,7 @@ impl Daemon {
         kid: u64,
         check: Check<Decision>,
     ) {
-        if run_id != self.run_id {
+        if Some(run_id) != self.run_id() {
             debug!(cid, "check result of an earlier OpenVPN run; not used");
             return;
         }
@@ -179,7 +181,8 @@ impl Daemon {
     }
 
     pub(super) fn on_established(&self, ev: &ClientEvent) {
-        let (run_id, cid) = (self.run_id, ev.cid);
+        let Some(run_id) = self.run_id() else { return };
+        let cid = ev.cid;
         let vpn_ip = ev.env("ifconfig_pool_remote_ip").map(str::to_string);
         let real = addr(ev, "trusted_ip", "trusted_port");
         debug!(
@@ -201,14 +204,15 @@ impl Daemon {
             _ => None,
         };
         // Without final byte counts, use the last sample.
-        let sample = self.counts.remove(&ev.cid);
+        let sample = self.run.as_mut().and_then(|r| r.take_client_counts(ev.cid));
         self.close_session(ev.cid, bytes.or(sample));
     }
 
     /// Close a session of the current OpenVPN run. If this fails, try again.
     fn close_session(&mut self, cid: u64, bytes: Option<(u64, u64)>) {
+        let Some(run_id) = self.run_id() else { return };
         let close = Close {
-            run_id: self.run_id,
+            run_id,
             cid,
             at: crate::now(),
             bytes,
@@ -219,21 +223,25 @@ impl Daemon {
         }
     }
 
-    /// Before OpenVPN starts again: store the byte counts and the closes that
-    /// are not in the DB yet, then close all sessions, in one DB job. Return
-    /// the number of sessions that were still open.
-    pub(super) async fn close_all_sessions(&mut self) -> Result<usize> {
-        let run_id = self.run_id;
-        let counts = self.take_counts();
+    /// After an OpenVPN stop: store the byte counts and the closes that are
+    /// not in the DB yet, then close all sessions, in one DB job. `last` is
+    /// the number and the byte counts of the stopped run. Return the number of
+    /// sessions that were still open.
+    pub(super) async fn close_all_sessions(
+        &mut self,
+        last: Option<(i64, Vec<db::ByteCount>)>,
+    ) -> Result<usize> {
         let closes = std::mem::take(&mut self.pending_closes);
         self.db
             .call(move |c| {
-                if let Err(e) = db::sessions_bytes(c, run_id, &counts) {
-                    warn!("cannot store the last byte counts: {e:#}");
-                }
-                for s in closes.iter().filter(|s| s.run_id == run_id) {
-                    if let Err(e) = db::session_close(c, run_id, s.cid, s.at, s.bytes) {
-                        warn!(cid = s.cid, "cannot close the session: {e:#}");
+                if let Some((run_id, counts)) = last {
+                    if let Err(e) = db::sessions_bytes(c, run_id, &counts) {
+                        warn!("cannot store the last byte counts: {e:#}");
+                    }
+                    for s in closes.iter().filter(|s| s.run_id == run_id) {
+                        if let Err(e) = db::session_close(c, run_id, s.cid, s.at, s.bytes) {
+                            warn!(cid = s.cid, "cannot close the session: {e:#}");
+                        }
                     }
                 }
                 db::sessions_close_all(c, crate::now())
@@ -292,7 +300,7 @@ impl Daemon {
         let mut pending = std::mem::take(&mut self.pending_closes).into_iter();
         while let Some(close) = pending.next() {
             // Each OpenVPN start closes all sessions of the earlier runs.
-            if close.run_id != self.run_id {
+            if Some(close.run_id) != self.run_id() {
                 continue;
             }
             if !self.submit_close(close) {

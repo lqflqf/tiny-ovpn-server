@@ -147,11 +147,11 @@ pub fn sessions_open(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// Number of open sessions.
-pub fn sessions_open_total(conn: &Connection) -> Result<i64> {
+/// Number of open sessions of an OpenVPN run. Without a run, there are none.
+pub fn sessions_open_total(conn: &Connection, run_id: Option<i64>) -> Result<i64> {
     Ok(conn.query_row(
-        "SELECT COUNT(*) FROM sessions WHERE disconnected_at IS NULL",
-        [],
+        "SELECT COUNT(*) FROM sessions WHERE disconnected_at IS NULL AND run_id = ?1",
+        params![run_id],
         |r| r.get(0),
     )?)
 }

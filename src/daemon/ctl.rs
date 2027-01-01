@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 
 use tracing::{debug, error, info, warn};
 
-use super::{Daemon, Event, dco};
+use super::{Daemon, Event, Run, dco};
 
 use crate::control::{Incoming, ProfileChangeResult, Request, Response, StatusInfo};
 use crate::db::{self, DbWorker, Profile, Session};
@@ -34,6 +34,9 @@ pub(super) struct Ctx {
     /// in the DB is the value that applies. The check of the tunnel DNS also
     /// holds it, so that a reload does not disturb a dnsmasq restart.
     pub settings_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The current OpenVPN run. After a crash of the daemon, the DB can have
+    /// open sessions of an earlier run until OpenVPN starts again.
+    pub run_id: Option<i64>,
 }
 
 /// Result of a control task.
@@ -54,13 +57,26 @@ pub(super) enum Outcome {
     KillSession(Session),
 }
 
-/// The state of the main loop that the status shows.
+/// The state of the OpenVPN run that the status shows. The default is for a
+/// stopped OpenVPN.
+#[derive(Default)]
 pub(super) struct Snapshot {
-    pub openvpn_running: bool,
-    pub dco: DcoState,
-    pub running_server_not_after: Option<i64>,
-    /// Tunnel address of the server of the current OpenVPN run.
-    pub server_ip: Option<Ipv4Addr>,
+    openvpn_running: bool,
+    dco: DcoState,
+    server_not_after: Option<i64>,
+    /// Tunnel address of the server.
+    server_ip: Option<Ipv4Addr>,
+}
+
+impl Snapshot {
+    fn new(run: &Run) -> Self {
+        Self {
+            openvpn_running: run.is_up(),
+            dco: run.dco.clone(),
+            server_not_after: Some(run.server_not_after),
+            server_ip: Some(run.server_ip),
+        }
+    }
 }
 
 /// Run a request. The main loop handles `status` and `server_restart`.
@@ -134,7 +150,9 @@ pub(super) async fn run(ctx: Ctx, req: Request) -> Result<Outcome> {
                     if let Some(id) = profile {
                         profiles::get(conn, id)?;
                     }
-                    db::sessions_open(conn, profile, None)
+                    let mut open = db::sessions_open(conn, profile, None)?;
+                    open.retain(|s| Some(s.run_id) == ctx.run_id);
+                    Ok(open)
                 })
                 .await?;
             reply(Response::ok(sessions))
@@ -234,12 +252,12 @@ async fn setting_changed(ctx: &Ctx, key: &str) -> Result<()> {
 pub(super) async fn status(ctx: Ctx, snap: Snapshot) -> Result<StatusInfo> {
     let (stored_not_after, ca_cert, sessions, public_host) = ctx
         .db
-        .call(|conn| {
+        .call(move |conn| {
             let row = db::pki_require(conn)?;
             Ok((
                 row.server_not_after,
                 row.ca_cert,
-                db::sessions_open_total(conn)?,
+                db::sessions_open_total(conn, ctx.run_id)?,
                 db::get_setting(conn, settings::PUBLIC_HOST)?,
             ))
         })
@@ -249,9 +267,7 @@ pub(super) async fn status(ctx: Ctx, snap: Snapshot) -> Result<StatusInfo> {
         Some(ip) => ctx.dnsmasq.listens_on(ip).await,
         None => false,
     };
-    let running = snap
-        .running_server_not_after
-        .filter(|_| snap.openvpn_running);
+    let running = snap.server_not_after.filter(|_| snap.openvpn_running);
     Ok(StatusInfo {
         version: crate::version().to_string(),
         openvpn_running: snap.openvpn_running,
@@ -281,8 +297,8 @@ impl Daemon {
     // ohmyrust:allow RAW_BOOL_PARAM reason="private method; halt adds the HALT keyword of client-kill"
     async fn kill_sessions(&mut self, sessions: &[Session], halt: bool) -> Kills {
         let mut kills = Kills::default();
-        let run_id = self.run_id;
-        for s in sessions.iter().filter(|s| s.run_id == run_id) {
+        let run_id = self.run_id();
+        for s in sessions.iter().filter(|s| Some(s.run_id) == run_id) {
             match self.send(&mgmt::cmd_client_kill(s.mgmt_cid, halt)).await {
                 Ok(()) => kills.sent += 1,
                 Err(e) => {
@@ -296,7 +312,7 @@ impl Daemon {
 
     /// Disconnect one session without HALT.
     async fn kill_session(&mut self, s: &Session) -> Result<()> {
-        if s.disconnected_at.is_some() || s.run_id != self.run_id {
+        if s.disconnected_at.is_some() || Some(s.run_id) != self.run_id() {
             bail!("session {} is not active", s.id);
         }
         self.send(&mgmt::cmd_client_kill(s.mgmt_cid, false))
@@ -314,6 +330,7 @@ impl Daemon {
             dnsmasq: self.dnsmasq_control(),
             log: self.log.clone(),
             settings_lock: Arc::clone(&self.settings_lock),
+            run_id: self.run_id(),
         }
     }
 
@@ -328,13 +345,7 @@ impl Daemon {
                 return true;
             }
             Request::Status => {
-                let snap = Snapshot {
-                    openvpn_running: self.mgmt.is_some()
-                        && self.child.as_ref().is_some_and(|c| !c.has_exited()),
-                    dco: self.dco.clone(),
-                    running_server_not_after: self.running_server_not_after,
-                    server_ip: self.server_ip,
-                };
+                let snap = self.run.as_ref().map(Snapshot::new).unwrap_or_default();
                 let ctx = self.ctl_ctx();
                 tokio::spawn(async move {
                     let response = match status(ctx, snap).await {

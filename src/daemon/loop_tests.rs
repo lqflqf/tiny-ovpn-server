@@ -21,15 +21,15 @@ use crate::profiles::{self, tests::add_req};
 /// The fake programs. Each test has links to them in its own directory `bin`.
 /// Thus the daemon tests cannot use the real programs or network interfaces.
 ///
-/// The fake `openvpn` writes its PID to `fake.pid` and adds a line to
-/// `fake.starts`, in the directory of the config file. If the file
-/// `fake-exit` is in that directory, it stops with exit code 1. If not, it
-/// sleeps. The fake `nft` reads the ruleset and does nothing. The fake
-/// `s6-svc` adds its action to `<service>.calls`. Then it copies the socket
-/// tables in `<service>.next`, if they exist, to `proc-net`. The fake
-/// `s6-svstat` shows that the service is up, or hangs if `<service>.hang`
-/// exists. The fake `ip` adds its arguments
-/// to `bin/ip.calls`.
+/// - `openvpn` writes its PID to `fake.pid` and adds a line to `fake.starts`,
+///   in the directory of the config file. If the file `fake-exit` is in that
+///   directory, it stops with exit code 1. If not, it sleeps.
+/// - `nft` reads the ruleset. If `bin/nft.fail` exists, it fails after 0.5 s.
+/// - `s6-svc` adds its action to `<service>.calls`. Then it copies the socket
+///   tables in `<service>.next`, if they exist, to `proc-net`.
+/// - `s6-svstat` shows that the service is up. If `<service>.hang` exists, it
+///   sleeps.
+/// - `ip` adds its arguments to `bin/ip.calls`.
 fn fake_tools(test_dir: &Path) -> Tools {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get_or_init(|| {
@@ -43,7 +43,10 @@ fn fake_tools(test_dir: &Path) -> Tools {
                  [ -e \"$dir/fake-exit\" ] && exit 1\n\
                  exec sleep 600\n",
             ),
-            ("nft", "cat > /dev/null\n"),
+            (
+                "nft",
+                "cat > /dev/null\n[ ! -e \"$0.fail\" ] || { sleep 0.5; exit 1; }\n",
+            ),
             (
                 "s6-svc",
                 "echo \"$1\" >> \"$2.calls\"\n\
@@ -299,9 +302,9 @@ impl FakeMgmt {
 /// the `ip` program of [`Tools`].
 #[tokio::test]
 async fn start_deletes_the_old_interface() {
-    let (dir, mut daemon, _events) = daemon(true);
+    let (dir, daemon, _events) = daemon(true);
     std::fs::create_dir_all(daemon.tools.links.sys_net.join(crate::TUN_DEV)).unwrap();
-    assert!(daemon.start_openvpn().await.is_err());
+    daemon.launch().await.unwrap();
     let calls = std::fs::read_to_string(dir.path().join("bin/ip.calls")).unwrap();
     assert_eq!(calls, "link delete ovpn0\n");
 }
@@ -319,6 +322,82 @@ async fn shutdown_stops_a_slow_start() {
     let elapsed = h.stop().await;
     assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
     assert!(!alive(pid));
+}
+
+/// The daemon answers requests while it waits for the management socket. The
+/// status does not show the sessions of an earlier run.
+#[tokio::test]
+async fn requests_during_the_start_are_answered() {
+    let h = start(false, false).await;
+    wait_until("fake OpenVPN started", || h.starts() == 1).await;
+    h.db.call(|c| db::session_open(c, 99, 1, 1, "01", None, 0))
+        .await
+        .unwrap();
+    let t = Instant::now();
+    let r = h.request(Request::Status).await;
+    let status: control::StatusInfo = serde_json::from_value(r.data.unwrap()).unwrap();
+    assert!(!status.openvpn_running && !status.healthy);
+    assert_eq!(status.sessions, 0);
+    let r = h.request(Request::SessionList { profile: None }).await;
+    assert_eq!(r.data.unwrap(), serde_json::json!([]));
+    let r = h.request(Request::ProfileDeactivate { id: 1 }).await;
+    assert!(r.ok, "{r:?}");
+    assert!(h.paths.crl().exists());
+
+    // A restart request does not wait for the management socket.
+    let first = fake_pid(&h.paths.run_dir).unwrap();
+    assert!(h.request(Request::ServerRestart).await.ok);
+    wait_until("second start", || h.starts() == 2).await;
+    assert!(!alive(first));
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    h.stop().await;
+}
+
+/// A restart request before the OpenVPN process starts is not lost: OpenVPN
+/// starts again, with the settings of the time of the request.
+#[tokio::test]
+async fn restart_request_before_the_process_starts_is_not_lost() {
+    let (_dir, mut daemon, events_rx) = daemon(false);
+    let run_dir = daemon.paths.run_dir.clone();
+    let (ctl, ctl_rx) = mpsc::channel(8);
+    let (_shutdown, shutdown_rx) = watch::channel(false);
+    let (reply, rx) = oneshot::channel();
+    let request = Request::ServerRestart;
+    ctl.send(Incoming { request, reply }).await.unwrap();
+    daemon.disable_dco = true;
+    let mut inputs = Inputs::new(ctl_rx, events_rx, shutdown_rx);
+    let started = daemon.start(&mut inputs).await.unwrap();
+    assert!(matches!(started, ControlFlow::Break(Exit::Restart)));
+    assert!(rx.await.unwrap().ok);
+    assert!(!daemon.disable_dco);
+    // The daemon has the process, so it can stop it.
+    assert!(daemon.run.is_some());
+    daemon.stop_openvpn(true).await;
+    assert!(fake_pid(&run_dir).is_none_or(|pid| !alive(pid)));
+}
+
+/// A fatal error during the start does not lose the response to a request
+/// that still runs.
+#[tokio::test]
+async fn fatal_start_error_sends_the_responses() {
+    let (_dir, mut daemon, events_rx) = daemon(false);
+    std::fs::write(format!("{}.fail", daemon.tools.nft), "").unwrap();
+    let db = daemon.db.clone();
+    let (ctl, ctl_rx) = mpsc::channel(8);
+    let (_shutdown, shutdown_rx) = watch::channel(false);
+    let inputs = Inputs::new(ctl_rx, events_rx, shutdown_rx);
+    let task = tokio::spawn(async move { daemon.main_loop(inputs).await });
+    // `nft` runs now. The DB job of the request ends after `nft` fails.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    db.submit("hold the DB thread", |_| {
+        std::thread::sleep(Duration::from_millis(700));
+        Ok(())
+    });
+    let (reply, rx) = oneshot::channel();
+    let request = Request::ProfileDeactivate { id: 1 };
+    ctl.send(Incoming { request, reply }).await.unwrap();
+    assert!(is_fatal(&task.await.unwrap().unwrap_err()));
+    assert!(rx.await.unwrap().ok);
 }
 
 /// If OpenVPN stops during the start-up, the daemon does not wait for the
@@ -799,18 +878,20 @@ fn shutdown_in_backoff_sends_the_response() {
 /// A maintenance result for an earlier OpenVPN run does not restart OpenVPN.
 #[tokio::test]
 async fn maintenance_restart_applies_only_to_the_examined_run() {
-    let (conn, _) = pki_db();
-    let dir = tempfile::tempdir().unwrap();
-    let paths = Paths::with_roots(dir.path().join("data"), dir.path());
-    let db = DbWorker::start(conn).unwrap();
-    let tools = fake_tools(dir.path());
-    let (mut daemon, _events) = Daemon::new(paths, db, logging::init(), tools);
-    daemon.running_server_not_after = Some(2_000);
+    let (_dir, mut daemon, _events) = daemon(true);
     let report = |checked| maint::Report {
         restart: true,
         checked_server_not_after: Some(checked),
         ..maint::Report::default()
     };
+    // OpenVPN is stopped.
+    daemon.maint_running = true;
+    assert!(!daemon.on_maintenance_done(report(2_000)));
+    assert!(!daemon.maint_running);
+
+    let mut run = daemon.launch().await.unwrap();
+    run.server_not_after = 2_000;
+    daemon.run = Some(run);
     assert!(!daemon.on_maintenance_done(report(1_000)));
     assert!(daemon.on_maintenance_done(report(2_000)));
 }

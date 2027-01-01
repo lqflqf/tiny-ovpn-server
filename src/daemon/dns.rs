@@ -20,7 +20,7 @@ impl Daemon {
     }
 
     pub(super) fn dns_check(&self) -> Option<Check> {
-        let ip = self.server_ip?;
+        let ip = self.run.as_ref()?.server_ip;
         let dnsmasq = self.dnsmasq_control();
         let lock = Arc::clone(&self.settings_lock);
         Some(Box::pin(async move {

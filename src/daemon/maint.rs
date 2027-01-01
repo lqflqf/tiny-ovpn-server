@@ -103,6 +103,11 @@ fn restart_due(conn: &Connection, running: Option<i64>, now: i64) -> Result<bool
 }
 
 impl Daemon {
+    /// Expiry of the server certificate that the running OpenVPN uses.
+    fn running_server_not_after(&self) -> Option<i64> {
+        self.run.as_ref().map(|r| r.server_not_after)
+    }
+
     /// Start the hourly maintenance on the DB thread, if it does not run.
     pub(super) fn start_maintenance(&mut self) {
         if self.maint_running {
@@ -113,7 +118,7 @@ impl Daemon {
         let due = Due {
             crl: self.crl_failed || self.last_crl.elapsed() >= DAY,
             purge: self.last_purge.is_none_or(|t| t.elapsed() >= DAY),
-            running_server_not_after: self.running_server_not_after,
+            running_server_not_after: self.running_server_not_after(),
         };
         let (db, paths, events) = (self.db.clone(), self.paths.clone(), self.events.clone());
         tokio::spawn(async move {
@@ -143,7 +148,7 @@ impl Daemon {
         if !report.restart {
             return false;
         }
-        if report.checked_server_not_after != self.running_server_not_after {
+        if report.checked_server_not_after != self.running_server_not_after() {
             debug!("the maintenance examined an earlier OpenVPN run; no restart");
             return false;
         }
