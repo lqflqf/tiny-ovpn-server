@@ -124,6 +124,14 @@ pub struct CaKeys {
     pub tc2_server: Zeroizing<String>,
 }
 
+impl CaKeys {
+    /// Stop if a client certificate with a lifetime of `days` from `now` would
+    /// expire after the CA.
+    fn check_lifetime(&self, days: i64, now: i64) -> Result<()> {
+        check_ca_expiry(self.ca_not_after, now + days * crate::SECS_PER_DAY, now)
+    }
+}
+
 fn ca_keys(conn: &Connection) -> Result<CaKeys> {
     let pki = db::pki_require(conn)?;
     Ok(CaKeys {
@@ -176,21 +184,36 @@ fn check_name_free(conn: &Connection, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Prepare a new client certificate with a lifetime of `days`: run `check`, get
+/// the CA keys and make the tls-crypt-v2 client key. This examines the CA
+/// expiry before the slow step. [`store_new_cert`] examines it again.
+async fn prepare(
+    db: &DbWorker,
+    paths: &Paths,
+    openvpn: &str,
+    days: i64,
+    check: impl FnOnce(&Connection) -> Result<()> + Send + 'static,
+) -> Result<(CaKeys, Zeroizing<String>)> {
+    let keys = db
+        .call(move |conn| {
+            check(conn)?;
+            ca_keys(conn)
+        })
+        .await?;
+    keys.check_lifetime(days, crate::now())?;
+    let tc2 = pki::genkey_tls_crypt_v2_client(openvpn, &paths.run_dir, &keys.tc2_server).await?;
+    Ok((keys, tc2))
+}
+
 /// Make a new profile with a client certificate and a tls-crypt-v2 client key.
 pub async fn add(db: &DbWorker, paths: &Paths, openvpn: &str, req: AddRequest) -> Result<Profile> {
     let days = plan(&req)?.days;
     let name = req.name.clone();
-    let keys = db
-        .call(move |conn| {
-            if let Some(name) = &name {
-                check_name_free(conn, name)?;
-            }
-            ca_keys(conn)
-        })
-        .await?;
-    let now = crate::now();
-    check_ca_expiry(keys.ca_not_after, now + days * crate::SECS_PER_DAY, now)?;
-    let tc2 = pki::genkey_tls_crypt_v2_client(openvpn, &paths.run_dir, &keys.tc2_server).await?;
+    let (keys, tc2) = prepare(db, paths, openvpn, days, move |conn| match &name {
+        Some(name) => check_name_free(conn, name),
+        None => Ok(()),
+    })
+    .await?;
     db.call(move |conn| add_with_key(conn, &keys, &req, &tc2))
         .await
 }
@@ -204,7 +227,7 @@ pub fn add_with_key(
 ) -> Result<Profile> {
     let p = plan(req)?;
     let now = crate::now();
-    check_ca_expiry(keys.ca_not_after, now + p.days * crate::SECS_PER_DAY, now)?;
+    keys.check_lifetime(p.days, now)?;
     let tx = conn.unchecked_transaction()?;
     if let Some(name) = p.name {
         check_name_free(&tx, name)?;
@@ -229,17 +252,26 @@ pub fn add_with_key(
         }
         db::profile_set_name(&tx, id, &name)?;
     }
-    let issued = pki::issue_client(&keys.ca_cert, &keys.ca_key, &id.to_string(), p.days)?;
-    check_ca_expiry(keys.ca_not_after, issued.not_after, now)?;
-    store_cert(&tx, id, &issued, tc2)?;
-    db::profile_set_expiry(&tx, id, issued.not_after)?;
+    store_new_cert(&tx, keys, id, p.days, tc2, now)?;
     tx.commit()?;
     get(conn, id)
 }
 
-fn store_cert(conn: &Connection, profile_id: i64, issued: &pki::Issued, tc2: &str) -> Result<()> {
+/// Sign a client certificate for a profile and store it with its keys. The
+/// profile gets the expiry of the certificate. Call this in a transaction.
+fn store_new_cert(
+    tx: &Connection,
+    keys: &CaKeys,
+    profile_id: i64,
+    days: i64,
+    tc2: &str,
+    now: i64,
+) -> Result<()> {
+    let issued = pki::issue_client(&keys.ca_cert, &keys.ca_key, &profile_id.to_string(), days)?;
+    // The real expiry can be later than the one that was examined before.
+    check_ca_expiry(keys.ca_not_after, issued.not_after, now)?;
     db::cert_insert(
-        conn,
+        tx,
         &NewCert {
             serial: &issued.serial,
             fingerprint: &issued.fingerprint,
@@ -249,7 +281,8 @@ fn store_cert(conn: &Connection, profile_id: i64, issued: &pki::Issued, tc2: &st
             tls_crypt_v2_key: tc2,
             not_after: issued.not_after,
         },
-    )
+    )?;
+    db::profile_set_expiry(tx, profile_id, issued.not_after)
 }
 
 fn active_profile(conn: &Connection, id: i64) -> Result<Profile> {
@@ -275,15 +308,10 @@ pub async fn renew(
 ) -> Result<(Profile, Vec<String>)> {
     let days = days.unwrap_or(pki::CLIENT_CERT_DAYS);
     validate_days(days)?;
-    let keys = db
-        .call(move |conn| {
-            active_profile(conn, id)?;
-            ca_keys(conn)
-        })
-        .await?;
-    let now = crate::now();
-    check_ca_expiry(keys.ca_not_after, now + days * crate::SECS_PER_DAY, now)?;
-    let tc2 = pki::genkey_tls_crypt_v2_client(openvpn, &paths.run_dir, &keys.tc2_server).await?;
+    let (keys, tc2) = prepare(db, paths, openvpn, days, move |conn| {
+        active_profile(conn, id).map(|_| ())
+    })
+    .await?;
     db.call(move |conn| renew_with_key(conn, &keys, id, days, &tc2))
         .await
 }
@@ -299,11 +327,9 @@ pub fn renew_with_key(
 ) -> Result<(Profile, Vec<String>)> {
     validate_days(days)?;
     let now = crate::now();
-    check_ca_expiry(keys.ca_not_after, now + days * crate::SECS_PER_DAY, now)?;
+    keys.check_lifetime(days, now)?;
     let tx = conn.unchecked_transaction()?;
-    let profile = active_profile(&tx, id)?;
-    let issued = pki::issue_client(&keys.ca_cert, &keys.ca_key, &profile.id.to_string(), days)?;
-    check_ca_expiry(keys.ca_not_after, issued.not_after, now)?;
+    active_profile(&tx, id)?;
     let old: Vec<String> = db::certs_active(&tx, id)?
         .into_iter()
         .map(|c| c.serial)
@@ -311,8 +337,7 @@ pub fn renew_with_key(
     for serial in &old {
         db::cert_supersede(&tx, serial, now)?;
     }
-    store_cert(&tx, id, &issued, tc2)?;
-    db::profile_set_expiry(&tx, id, issued.not_after)?;
+    store_new_cert(&tx, keys, id, days, tc2, now)?;
     tx.commit()?;
     db::checkpoint(conn);
     Ok((get(conn, id)?, old))
@@ -689,6 +714,13 @@ pub(crate) mod tests {
         let (renewed, _) = renew_with_key(&conn, &keys, p.id, 100, "T2").unwrap();
         assert!((renewed.expires_at - now - 100 * 86_400).abs() < 60);
         assert!(renew_with_key(&conn, &keys, p.id, 0, "T3").is_err());
+
+        // A renewal that fails after it retired the old certificate changes nothing.
+        keys.ca_key = Zeroizing::new("not a key".into());
+        assert!(renew_with_key(&conn, &keys, p.id, 50, "T3").is_err());
+        let active = db::cert_active_keys(&conn, p.id).unwrap().unwrap();
+        assert_eq!(active.tls_crypt_v2_key.as_str(), "T2");
+        assert_eq!(get(&conn, p.id).unwrap(), renewed);
     }
 
     #[test]
