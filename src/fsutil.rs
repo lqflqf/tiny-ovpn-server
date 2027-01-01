@@ -126,11 +126,36 @@ pub fn remove_if_exists(path: &Path) -> Result<()> {
     }
 }
 
+/// Rename a file, but do not replace `to`: then the error kind is
+/// `AlreadyExists`.
+pub fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (from, to) = (c_path(from)?, c_path(to)?);
+    // SAFETY: the two paths are valid C strings. This is not
+    // `libc::renameat2`, because musl does not have that function.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn c_path(path: &Path) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(std::ffi::CString::new(path.as_os_str().as_bytes())?)
+}
+
 /// Return true if `path` is on a tmpfs file system.
 pub fn is_tmpfs(path: &Path) -> Result<bool> {
-    use std::os::unix::ffi::OsStrExt;
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .with_context(|| format!("invalid path {}", path.display()))?;
+    let c_path = c_path(path).with_context(|| format!("invalid path {}", path.display()))?;
     let mut st = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: `c_path` is a valid C string and `st` is a valid buffer for statfs.
     let rc = unsafe { libc::statfs(c_path.as_ptr(), st.as_mut_ptr()) };

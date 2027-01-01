@@ -199,6 +199,11 @@ The backup is one file, `./data/tovpn-backup-<time>.db`. Move it to a
 different disk. As an alternative, stop the container and copy all of
 `./data`.
 
+If you stop a backup before it is complete, its temporary file
+`.tovpn-backup-<id>.tmp` can stay. It contains private keys. The next backup to
+the same directory deletes it. In `./data`, the next start of the server also
+deletes it.
+
 To restore a backup:
 
 ```sh

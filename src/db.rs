@@ -16,7 +16,7 @@ mod backup;
 mod pki;
 mod sessions;
 pub mod worker;
-pub use backup::backup;
+pub use backup::{backup, clean_up as clean_up_backups};
 pub use pki::*;
 pub use sessions::*;
 pub use worker::DbWorker;

@@ -118,6 +118,7 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tool
         .map_err(anyhow::Error::from)
         .and_then(|r| r)
         .map_err(|e| fatal(format!("cannot open the DB: {e:#}")))?;
+    db::clean_up_backups(&paths.data_dir);
     if opened.created && !seed_names.is_empty() {
         info!(variables = %seed_names.join(","), "new DB: used the settings from the environment");
     } else if !seed_names.is_empty() {
