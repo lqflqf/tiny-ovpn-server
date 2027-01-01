@@ -336,8 +336,9 @@ fn now() -> i64 {
 }
 
 fn serve(notify_fd: Option<i32>, log: logging::Handle) -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+    // One thread is sufficient: the daemon mostly waits, and the DB has its own
+    // thread. Slow work on this thread stops all tasks, so use `spawn_blocking`.
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {

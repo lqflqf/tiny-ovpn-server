@@ -62,9 +62,9 @@ The values are almost the same with DCO and with tun:
 
 - I selected Rust, not Go, for `tovpn` to keep the memory use low. Rust does
   not need a garbage collector or a large runtime.
-- `tovpn` is the daemon and the CLI. The daemon has 4 threads and less than
-  1 MB of heap and stack. The remaining RSS is the program file. A CLI
-  command starts, does its work and stops.
+- `tovpn` is the daemon and the CLI. When idle, the daemon has 2 threads
+  and less than 1 MB of heap and stack. The remaining RSS is the program
+  file. A CLI command starts, does its work and stops.
 - SQLite runs in the `tovpn` process. There is no database server, no web
   server and no script interpreter.
 - One OpenVPN process serves UDP and TCP. Each client adds approximately

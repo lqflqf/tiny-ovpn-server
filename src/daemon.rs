@@ -48,8 +48,8 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 /// OpenVPN needs about 2 s to stop (`explicit-exit-notify 1`). SIGKILL after
 /// this time. The daemon must stop before the s6 `timeout-kill` (10 s), so
 /// the sum of the times of a shutdown is smaller: [`DRAIN_TIMEOUT`] with one
-/// [`MGMT_WRITE_TIMEOUT`], this time, [`KILL_TIMEOUT`] and
-/// [`CLOSE_SESSIONS_TIMEOUT`].
+/// [`MGMT_WRITE_TIMEOUT`], this time, [`KILL_TIMEOUT`],
+/// [`CLOSE_SESSIONS_TIMEOUT`] and [`REPLY_TIMEOUT`].
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum time to write a management command. An OpenVPN that hangs does not
 /// read its socket, and must not stop the main loop.
@@ -64,6 +64,9 @@ const DAY: Duration = Duration::from_secs(crate::SECS_PER_DAY.unsigned_abs());
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// At an OpenVPN stop, wait this long for the DB to close the sessions.
 const CLOSE_SESSIONS_TIMEOUT: Duration = Duration::from_secs(1);
+/// After the main loop stops, wait this long until the control responses are
+/// on the socket.
+const REPLY_TIMEOUT: Duration = Duration::from_millis(200);
 const RUN_ID_KEY: &str = "run_id";
 /// Try again the session closes that failed at this interval.
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -157,11 +160,11 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tool
     startup::notify_ready(opts.notify_fd);
 
     let (ctl_tx, ctl_rx) = mpsc::channel(32);
-    control::serve(listener, ctl_tx);
+    let replies = control::serve(listener, ctl_tx);
     let shutdown = shutdown_on_signal()?;
     let (mut daemon, events_rx) = Daemon::new(paths, db, log, tools);
     let result = daemon
-        .main_loop(Inputs::new(ctl_rx, events_rx, shutdown))
+        .run(Inputs::new(ctl_rx, events_rx, shutdown), &replies)
         .await;
     if let Err(e) = fsutil::remove_if_exists(&daemon.paths.ctl_sock()) {
         debug!("{e:#}");
@@ -341,6 +344,19 @@ impl Daemon {
             settings_lock: Arc::default(),
         };
         (daemon, events_rx)
+    }
+
+    /// Run the main loop. Then wait until the CLI has its responses, because
+    /// the runtime stops after this.
+    async fn run(&mut self, inputs: Inputs, replies: &control::OpenReplies) -> Result<()> {
+        let result = self.main_loop(inputs).await;
+        if tokio::time::timeout(REPLY_TIMEOUT, replies.wait_written())
+            .await
+            .is_err()
+        {
+            warn!("some control responses were not sent before the shutdown");
+        }
+        result
     }
 
     async fn main_loop(&mut self, mut inputs: Inputs) -> Result<()> {

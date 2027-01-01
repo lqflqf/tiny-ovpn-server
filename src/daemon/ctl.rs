@@ -201,7 +201,9 @@ async fn setting_changed(ctx: &Ctx, key: &str) -> Result<()> {
         }
         settings::DNS_UPSTREAMS => {
             let upstreams = read(settings::DNS_UPSTREAMS).await?;
-            dnsmasq::write_servers(&ctx.paths, &upstreams)?;
+            // The write waits for the disk, so do not block the runtime.
+            let (paths, servers) = (ctx.paths.clone(), upstreams.clone());
+            tokio::task::spawn_blocking(move || dnsmasq::write_servers(&paths, &servers)).await??;
             ctx.dnsmasq.reload().await?;
             info!(%upstreams, "DNS upstream servers changed");
         }

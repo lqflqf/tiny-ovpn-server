@@ -171,7 +171,11 @@ fn maintenance_jobs_are_independent() {
 fn shutdown_ends_before_the_s6_timeout() {
     let s6 = include_str!("../../docker/rootfs/etc/s6-overlay/s6-rc.d/tovpn/timeout-kill");
     let s6 = Duration::from_millis(s6.trim().parse().unwrap());
-    let longest =
-        DRAIN_TIMEOUT + MGMT_WRITE_TIMEOUT + STOP_TIMEOUT + KILL_TIMEOUT + CLOSE_SESSIONS_TIMEOUT;
+    let longest = DRAIN_TIMEOUT
+        + MGMT_WRITE_TIMEOUT
+        + STOP_TIMEOUT
+        + KILL_TIMEOUT
+        + CLOSE_SESSIONS_TIMEOUT
+        + REPLY_TIMEOUT;
     assert!(longest < s6, "{longest:?} {s6:?}");
 }

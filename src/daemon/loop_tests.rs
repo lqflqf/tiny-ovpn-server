@@ -1,5 +1,6 @@
 //! Tests of the main loop with a fake OpenVPN and a fake management interface.
 
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -104,11 +105,10 @@ struct Harness {
     listener: Option<UnixListener>,
 }
 
-/// Start the main loop. Profile 1 (`alice`) exists. With `mgmt`, the test
-/// makes the management socket. If not, the daemon cannot connect to it.
-/// With `exit`, the fake OpenVPN stops at once.
-// ohmyrust:allow RAW_BOOL_PARAM reason="test helper; the doc comment names each flag"
-async fn start(mgmt: bool, exit: bool) -> Harness {
+/// Make a daemon with the fake programs. Profile 1 (`alice`) exists. With
+/// `exit`, the fake OpenVPN stops at once.
+// ohmyrust:allow RAW_BOOL_PARAM reason="test helper; the doc comment names the flag"
+fn daemon(exit: bool) -> (tempfile::TempDir, Daemon, mpsc::Receiver<Event>) {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::with_roots(dir.path().join("data"), dir.path());
     std::fs::create_dir_all(&paths.run_dir).unwrap();
@@ -116,7 +116,6 @@ async fn start(mgmt: bool, exit: bool) -> Harness {
     if exit {
         std::fs::write(paths.run_dir.join("fake-exit"), "").unwrap();
     }
-    let listener = mgmt.then(|| UnixListener::bind(paths.mgmt_sock()).unwrap());
     let (conn, keys) = pki_db();
     profiles::add_with_key(&conn, &keys, &add_req("alice"), "T").unwrap();
     let db = DbWorker::start(conn).unwrap();
@@ -126,7 +125,17 @@ async fn start(mgmt: bool, exit: bool) -> Harness {
     };
     std::fs::create_dir_all(&tools.proc_net).unwrap();
     std::fs::create_dir_all(dir.path().join("service")).unwrap();
-    let (mut daemon, events_rx) = Daemon::new(paths.clone(), db.clone(), logging::init(), tools);
+    let (daemon, events_rx) = Daemon::new(paths, db, logging::init(), tools);
+    (dir, daemon, events_rx)
+}
+
+/// Start the main loop of [`daemon`]. With `mgmt`, the test makes the
+/// management socket. If not, the daemon cannot connect to it.
+// ohmyrust:allow RAW_BOOL_PARAM reason="test helper; the doc comments name each flag"
+async fn start(mgmt: bool, exit: bool) -> Harness {
+    let (dir, mut daemon, events_rx) = daemon(exit);
+    let (paths, db) = (daemon.paths.clone(), daemon.db.clone());
+    let listener = mgmt.then(|| UnixListener::bind(paths.mgmt_sock()).unwrap());
     let (ctl, ctl_rx) = mpsc::channel(8);
     let (shutdown, shutdown_rx) = watch::channel(false);
     let task = tokio::spawn(async move {
@@ -270,7 +279,7 @@ impl FakeMgmt {
 
 /// A shutdown request stops the start-up. The management socket does not
 /// exist, so the start-up would wait 15 s for it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn shutdown_stops_a_slow_start() {
     let h = start(false, false).await;
     let run_dir = h.paths.run_dir.clone();
@@ -285,7 +294,7 @@ async fn shutdown_stops_a_slow_start() {
 
 /// If OpenVPN stops during the start-up, the daemon does not wait for the
 /// management socket. It starts OpenVPN again after the backoff (1 s).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn stop_during_start_is_found_at_once() {
     let h = start(false, true).await;
     let t = Instant::now();
@@ -294,7 +303,7 @@ async fn stop_during_start_is_found_at_once() {
     h.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn client_events_and_profile_changes() {
     let h = start(true, false).await;
     let mut m = h.accept().await;
@@ -384,7 +393,7 @@ async fn client_events_and_profile_changes() {
 /// The main loop continues while the DB thread is busy. A client check that
 /// does not end in time gives a temporary deny, and the session that the
 /// late check opens is closed again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn busy_db_does_not_stop_the_main_loop() {
     let h = start(true, false).await;
     let mut m = h.accept().await;
@@ -430,7 +439,7 @@ async fn busy_db_does_not_stop_the_main_loop() {
 
 /// If the management connection closes, the daemon stops OpenVPN and starts
 /// it again after the backoff.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn lost_management_connection_restarts_openvpn() {
     let h = start(true, false).await;
     let m = h.accept().await;
@@ -448,7 +457,7 @@ async fn lost_management_connection_restarts_openvpn() {
 
 /// A DISCONNECT right after a CONNECT closes the session that the check of
 /// the CONNECT opens: the DB jobs run in the order of the events.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn disconnect_after_connect_closes_the_session() {
     let h = start(true, false).await;
     let mut m = h.accept().await;
@@ -479,7 +488,7 @@ async fn disconnect_after_connect_closes_the_session() {
 
 /// A DISCONNECT when the DB queue is full is not lost: the daemon closes
 /// the session when the queue has space again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn disconnect_with_a_full_db_queue_closes_the_session() {
     let h = start(true, false).await;
     let mut m = h.accept().await;
@@ -525,7 +534,7 @@ async fn disconnect_with_a_full_db_queue_closes_the_session() {
 
 /// If the DB cannot close a session, the daemon tries again. A DISCONNECT
 /// without byte counts keeps the last sample, also if it is not stored yet.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn failed_session_close_is_done_again() {
     let h = start(true, false).await;
     let mut m = h.accept().await;
@@ -566,7 +575,7 @@ async fn failed_session_close_is_done_again() {
 }
 
 /// A stop of OpenVPN stores the byte counts that are not in the DB yet.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn restart_stores_the_last_byte_counts() {
     let h = start(true, false).await;
     let mut m = h.accept().await;
@@ -641,7 +650,7 @@ fn write_listeners(dir: &Path) {
 
 /// If dnsmasq does not listen on the tunnel address after an OpenVPN start,
 /// the daemon restarts it one time. If it listens, the daemon does nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn dnsmasq_restarts_only_if_it_does_not_listen() {
     let h = start(true, false).await;
     let mut m = h.accept().await;
@@ -663,7 +672,7 @@ async fn dnsmasq_restarts_only_if_it_does_not_listen() {
 }
 
 /// The check of one OpenVPN run does not restart dnsmasq in the next run.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn openvpn_restart_cancels_the_dns_check() {
     let h = start(true, false).await;
     let mut m = h.accept().await;
@@ -679,7 +688,7 @@ async fn openvpn_restart_cancels_the_dns_check() {
 }
 
 /// At a shutdown, a control request that runs gets its result.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn shutdown_waits_for_control_requests() {
     let h = start(true, false).await;
     let _m = h.accept().await;
@@ -695,6 +704,49 @@ async fn shutdown_waits_for_control_requests() {
     h.stop().await;
     let r = rx.await.unwrap();
     assert!(r.ok, "{r:?}");
+}
+
+/// A shutdown during the backoff sends the response of a request that runs to
+/// the CLI. The test drops the runtime when the daemon stops, as `tovpn serve`
+/// does, and the client has its own thread.
+#[test]
+fn shutdown_in_backoff_sends_the_response() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (stop, shutdown) = watch::channel(false);
+    let (_dir, client) = runtime.block_on(async {
+        let (dir, mut daemon, events_rx) = daemon(true);
+        let (paths, db) = (daemon.paths.clone(), daemon.db.clone());
+        let listener = control::listen(&paths.ctl_sock()).unwrap();
+        let (tx, ctl_rx) = mpsc::channel(8);
+        let replies = control::serve(listener, tx);
+        let client = std::thread::spawn(move || {
+            // The first start fails at once, and the backoff is 1 s.
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(paths.run_dir.join("fake.starts").exists());
+            db.submit("hold the DB thread", |_| {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(())
+            });
+            let mut stream = std::os::unix::net::UnixStream::connect(paths.ctl_sock()).unwrap();
+            stream
+                .write_all(b"{\"profile_deactivate\":{\"id\":1}}\n")
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            stop.send_replace(true);
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        });
+        let inputs = Inputs::new(ctl_rx, events_rx, shutdown);
+        daemon.run(inputs, &replies).await.unwrap();
+        (dir, client)
+    });
+    drop(runtime);
+    let response = client.join().unwrap();
+    assert!(response.contains("\"ok\":true"), "{response:?}");
 }
 
 /// A maintenance result for an earlier OpenVPN run does not restart OpenVPN.
