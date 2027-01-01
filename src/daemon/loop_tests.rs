@@ -298,6 +298,26 @@ impl FakeMgmt {
     }
 }
 
+/// A setting that changes during the start of the daemon applies: when the
+/// daemon reads the settings, the CLI can already connect to it.
+#[tokio::test]
+async fn setting_change_during_the_daemon_start_applies() {
+    let (_dir, daemon, _events) = daemon(true);
+    std::fs::create_dir_all(&daemon.paths.dnsmasq_dir).unwrap();
+    let (db, paths, log) = (daemon.db.clone(), daemon.paths.clone(), logging::init());
+    let sock = paths.ctl_sock();
+    // The last job before the daemon reads the settings is a change of the CLI.
+    db.submit("change a setting", move |c| {
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(sock.exists(), "the CLI cannot tell the daemon");
+        db::set_setting(c, settings::DNS_UPSTREAMS, "9.9.9.9")?;
+        Ok(())
+    });
+    let _listener = startup::listen_and_apply(&db, &paths, &log).await.unwrap();
+    let servers = std::fs::read_to_string(paths.dnsmasq_servers()).unwrap();
+    assert_eq!(servers, "server=9.9.9.9\n");
+}
+
 /// An interface of an earlier OpenVPN is deleted before OpenVPN starts, with
 /// the `ip` program of [`Tools`].
 #[tokio::test]

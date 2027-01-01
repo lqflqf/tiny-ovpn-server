@@ -3,14 +3,14 @@
 
 use std::os::fd::FromRawFd;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use tokio::net::UnixListener;
 use tracing::{info, warn};
 
 use crate::db::{self, DbWorker};
 use crate::error::fatal;
-use crate::fsutil;
 use crate::paths::Paths;
-use crate::pki;
+use crate::{control, dnsmasq, fsutil, logging, pki, settings};
 
 /// Stop with a fatal error if the runtime directory is missing or is not a
 /// tmpfs. Then set its mode to 0700.
@@ -57,6 +57,34 @@ pub(super) async fn init_pki(db: &DbWorker, paths: &Paths, bin: &str) -> Result<
     db.call(move |c| db::pki_insert(c, &row))
         .await
         .map_err(|e| fatal(format!("cannot store the PKI: {e:#}")))
+}
+
+/// Make the control socket, then apply the settings that the daemon applies at
+/// once: the log level and the upstream DNS servers.
+///
+/// The sequence is important. If the CLI changes a setting before this reads
+/// it, the new value applies. If the CLI changes it later, the socket exists,
+/// and the daemon gets the request when it accepts the connections. This step
+/// must be short, because the CLI waits.
+pub(super) async fn listen_and_apply(
+    db: &DbWorker,
+    paths: &Paths,
+    log: &logging::Handle,
+) -> Result<UnixListener> {
+    let listener = control::listen(&paths.ctl_sock())?;
+    let (level, upstreams) = db
+        .call(|c| {
+            Ok((
+                db::get_setting(c, settings::LOG_LEVEL)?,
+                db::get_setting(c, settings::DNS_UPSTREAMS)?,
+            ))
+        })
+        .await?;
+    if let Err(e) = log.set_level(&level) {
+        warn!("{e:#}");
+    }
+    dnsmasq::write_servers(paths, &upstreams).context("cannot write the dnsmasq servers file")?;
+    Ok(listener)
 }
 
 /// Tell s6 that the daemon is ready.

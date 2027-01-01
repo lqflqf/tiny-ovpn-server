@@ -127,24 +127,16 @@ async fn run_with(paths: Paths, opts: Options, log: logging::Handle, tools: Tool
         );
     }
     let db = DbWorker::start(opened.conn).map_err(|e| fatal(format!("{e:#}")))?;
-    let level = db.call(|c| db::get_setting(c, settings::LOG_LEVEL)).await?;
-    if let Err(e) = log.set_level(&level) {
-        warn!("{e:#}");
-    }
-
     startup::init_pki(&db, &paths, &tools.openvpn).await?;
     let p = paths.clone();
-    let upstreams = db
-        .call(move |c| {
-            maint::renew_server_cert(c)?;
-            crate::profiles::rebuild_crl(c, &p).context("cannot write the CRL")?;
-            db::get_setting(c, settings::DNS_UPSTREAMS)
-        })
-        .await?;
+    db.call(move |c| {
+        maint::renew_server_cert(c)?;
+        crate::profiles::rebuild_crl(c, &p).context("cannot write the CRL")
+    })
+    .await?;
     dnsmasq::write_conf(&paths).context("cannot write the dnsmasq configuration")?;
-    dnsmasq::write_servers(&paths, &upstreams).context("cannot write the dnsmasq servers file")?;
     // Tell s6 that the daemon is ready only after the control socket exists.
-    let listener = control::listen(&paths.ctl_sock())?;
+    let listener = startup::listen_and_apply(&db, &paths, &log).await?;
     startup::notify_ready(opts.notify_fd);
 
     let (ctl_tx, ctl_rx) = mpsc::channel(32);
