@@ -166,7 +166,8 @@ docker run -d --name tiny-ovpn-server --restart unless-stopped \
 ```
 
 `TOVPN_SERVER_PUBLIC_HOST` is optional. Without it, the daemon gets the public
-IPv4 address from `https://ipv4.icanhazip.com` on the first start.
+IPv4 address from `https://ipv4.icanhazip.com` on the first start. It does not
+use a proxy for this. If the host needs a proxy, set the variable.
 
 ### Requirements
 

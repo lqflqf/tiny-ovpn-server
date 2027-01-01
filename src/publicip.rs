@@ -19,14 +19,20 @@ const TIMEOUT_SECS: &str = "10";
 const MAX_BODY: u64 = 64;
 
 /// Ask icanhazip.com for the public IPv4 address. Use the `wget` of BusyBox,
-/// which is part of the Alpine image and examines the TLS certificate.
+/// which is part of the Alpine image and examines the TLS certificate. It
+/// follows redirects, also to plain HTTP, and has no option to prevent this.
 pub fn detect() -> Result<Ipv4Addr> {
     // `wget -T` has no effect on the DNS query. Thus `timeout` sets the limit
     // for the full request.
+    // `-Y off`: do not use a proxy. BusyBox wget sends an HTTPS request to the
+    // proxy as plain text, so the proxy can give a false address. Also, its
+    // error messages can show the password in the proxy URL.
     let mut child = Command::new("timeout")
         .args([
             TIMEOUT_SECS,
             "wget",
+            "-Y",
+            "off",
             "-T",
             TIMEOUT_SECS,
             "-q",
@@ -43,7 +49,7 @@ pub fn detect() -> Result<Ipv4Addr> {
         .context("cannot run wget")?;
     let mut body = String::new();
     let read = match child.stdout.take() {
-        Some(stdout) => stdout.take(MAX_BODY).read_to_string(&mut body),
+        Some(stdout) => stdout.take(MAX_BODY + 1).read_to_string(&mut body),
         None => Ok(0),
     };
     let status = child.wait().context("cannot wait for wget")?;
@@ -55,6 +61,9 @@ pub fn detect() -> Result<Ipv4Addr> {
 }
 
 fn parse(body: &str) -> Result<Ipv4Addr> {
+    if body.len() as u64 > MAX_BODY {
+        bail!("the response from {URL} is longer than {MAX_BODY} bytes");
+    }
     let body = body.trim();
     body.parse()
         .with_context(|| format!("{URL} did not return an IPv4 address: '{body}'"))
@@ -73,6 +82,14 @@ mod tests {
         assert!(parse("2001:db8::1").is_err());
         assert!(parse("<html></html>").is_err());
         assert!(parse("").is_err());
+    }
+
+    #[test]
+    fn long_response_is_an_error() {
+        let max = usize::try_from(MAX_BODY).unwrap();
+        assert!(parse(&format!("{:max$}", "203.0.113.7")).is_ok());
+        // White space only, so that only the length makes the response wrong.
+        assert!(parse(&format!("{:1$}", "203.0.113.7", max + 1)).is_err());
     }
 
     /// Needs internet access: `cargo test -- --ignored public_ip`.
