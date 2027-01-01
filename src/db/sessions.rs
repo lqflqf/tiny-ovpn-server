@@ -147,6 +147,15 @@ pub fn sessions_open(
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// Number of open sessions.
+pub fn sessions_open_total(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE disconnected_at IS NULL",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 /// Number of open sessions for each profile ID.
 pub fn sessions_open_count(conn: &Connection) -> Result<std::collections::HashMap<i64, i64>> {
     let mut stmt = conn.prepare(

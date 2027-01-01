@@ -11,7 +11,7 @@ use tracing::{debug, error, info, warn};
 use crate::paths::Paths;
 
 const DNS_PORT: u16 = 53;
-/// Maximum time of an `s6-svc` command.
+/// Maximum time of an `s6-svc` or `s6-svstat` command.
 const SVC_TIMEOUT: Duration = Duration::from_secs(2);
 /// After the start of the tunnel, dnsmasq listens in much less than this time.
 const SETTLE_TIME: Duration = Duration::from_secs(1);
@@ -72,16 +72,24 @@ impl Control {
         Ok(())
     }
 
-    /// The state of the service from `s6-svstat`.
+    /// The state of the service from `s6-svstat`. If there is no answer in
+    /// [`SVC_TIMEOUT`], the state is not known.
     pub async fn state(&self) -> ServiceState {
-        match Command::new(&self.s6_svstat)
+        let output = Command::new(&self.s6_svstat)
             .args(["-o", "up"])
             .arg(&self.service)
-            .output()
-            .await
-        {
-            Ok(out) => parse_state(out.status.success(), &out.stdout),
-            Err(_) => ServiceState::Unknown,
+            .kill_on_drop(true)
+            .output();
+        match tokio::time::timeout(SVC_TIMEOUT, output).await {
+            Ok(Ok(out)) => parse_state(out.status.success(), &out.stdout),
+            Ok(Err(e)) => {
+                debug!("cannot run s6-svstat: {e}");
+                ServiceState::Unknown
+            }
+            Err(_) => {
+                warn!("s6-svstat: timeout");
+                ServiceState::Unknown
+            }
         }
     }
 

@@ -94,7 +94,7 @@ pub struct StatusInfo {
     /// True if dnsmasq listens on the tunnel address of the server.
     pub dns_listening: bool,
     /// Number of open sessions.
-    pub sessions: usize,
+    pub sessions: i64,
     /// Expiry of the server certificate that OpenVPN uses. If OpenVPN does
     /// not run, the expiry of the certificate in the DB.
     pub server_cert_not_after: i64,

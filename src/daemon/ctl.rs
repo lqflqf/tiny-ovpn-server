@@ -239,7 +239,7 @@ pub(super) async fn status(ctx: Ctx, snap: Snapshot) -> Result<StatusInfo> {
             Ok((
                 row.server_not_after,
                 row.ca_cert,
-                db::sessions_open(conn, None, None)?.len(),
+                db::sessions_open_total(conn)?,
                 db::get_setting(conn, settings::PUBLIC_HOST)?,
             ))
         })

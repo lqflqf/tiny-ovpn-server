@@ -301,11 +301,13 @@ fn session_lifecycle() {
     assert_eq!(open[0].vpn_ip.as_deref(), Some("10.13.20.2"));
     assert_eq!(open[0].profile_name, "alice");
     assert_eq!(sessions_open_count(&conn).unwrap().get(&a), Some(&1));
+    assert_eq!(sessions_open_total(&conn).unwrap(), 1);
     // A disconnect for an unknown CID (a denied client) does nothing.
     assert!(!session_close(&conn, 1, 8, 20, None).unwrap());
     assert!(session_close(&conn, 1, 7, 20, Some((300, 400))).unwrap());
     assert!(sessions_open(&conn, None, None).unwrap().is_empty());
     assert!(sessions_open_count(&conn).unwrap().is_empty());
+    assert_eq!(sessions_open_total(&conn).unwrap(), 0);
     assert_eq!(
         session_by_id(&conn, open[0].id).unwrap().unwrap().bytes_in,
         300

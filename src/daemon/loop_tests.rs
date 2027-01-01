@@ -15,6 +15,7 @@ use super::tests::pki_db;
 use super::*;
 use crate::control::{ProfileChangeResult, Request};
 use crate::db::{CertRow, Session};
+use crate::dnsmasq::ServiceState;
 use crate::profiles::{self, tests::add_req};
 
 /// The fake programs. Each test has links to them in its own directory `bin`.
@@ -26,7 +27,8 @@ use crate::profiles::{self, tests::add_req};
 /// sleeps. The fake `nft` reads the ruleset and does nothing. The fake
 /// `s6-svc` adds its action to `<service>.calls`. Then it copies the socket
 /// tables in `<service>.next`, if they exist, to `proc-net`. The fake
-/// `s6-svstat` shows that the service is up. The fake `ip` adds its arguments
+/// `s6-svstat` shows that the service is up, or hangs if `<service>.hang`
+/// exists. The fake `ip` adds its arguments
 /// to `bin/ip.calls`.
 fn fake_tools(test_dir: &Path) -> Tools {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -47,7 +49,10 @@ fn fake_tools(test_dir: &Path) -> Tools {
                 "echo \"$1\" >> \"$2.calls\"\n\
                  [ ! -d \"$2.next\" ] || cp \"$2.next\"/* \"$(dirname \"$2\")/../proc-net/\"\n",
             ),
-            ("s6-svstat", "echo true\n"),
+            (
+                "s6-svstat",
+                "[ -e \"$3.hang\" ] && exec sleep 600\necho true\n",
+            ),
             ("ip", "echo \"$*\" >> \"$0.calls\"\n"),
         ] {
             let path = dir.join(name);
@@ -708,6 +713,24 @@ async fn openvpn_restart_cancels_the_dns_check() {
     let _m = h.accept().await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(h.svc_calls().is_empty(), "{:?}", h.svc_calls());
+    h.stop().await;
+}
+
+/// A program that hangs does not stop the status: the health check of Docker
+/// waits at most 10 s.
+#[tokio::test]
+async fn status_answers_if_s6_svstat_hangs() {
+    let h = start(true, false).await;
+    let _m = h.accept().await;
+    let status = async || {
+        let r = h.request(Request::Status).await;
+        serde_json::from_value::<control::StatusInfo>(r.data.unwrap()).unwrap()
+    };
+    assert_eq!(status().await.dnsmasq, ServiceState::Up);
+    std::fs::write(h.paths.dnsmasq_service.with_extension("hang"), "").unwrap();
+    let t = Instant::now();
+    assert_eq!(status().await.dnsmasq, ServiceState::Unknown);
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     h.stop().await;
 }
 
