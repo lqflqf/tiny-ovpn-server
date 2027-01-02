@@ -18,7 +18,7 @@
 <p align="center">
   <a href="https://github.com/lqflqf/tiny-ovpn-server/actions/workflows/main.yml"><img alt="Build" src="https://img.shields.io/github/actions/workflow/status/lqflqf/tiny-ovpn-server/main.yml?branch=main&label=build"></a>
   <a href="https://github.com/lqflqf/tiny-ovpn-server/pkgs/container/tiny-ovpn-server"><img alt="Package" src="https://img.shields.io/badge/package-ghcr.io-blue?logo=docker&logoColor=white"></a>
-  <a href="https://github.com/lqflqf/tiny-ovpn-server/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/lqflqf/tiny-ovpn-server?display_name=tag&label=release"></a>
+  <a href="https://github.com/lqflqf/tiny-ovpn-server/releases/latest"><img alt="Release" src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Frepos%2Flqflqf%2Ftiny-ovpn-server%2Freleases%2Flatest&query=%24.tag_name&label=release&color=blue"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/github/license/lqflqf/tiny-ovpn-server"></a>
 </p>
 
